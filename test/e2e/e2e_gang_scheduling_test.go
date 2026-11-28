@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	volcanov1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -158,6 +159,126 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 			// Verify final state: still 2 PodGroups exist with updated configuration
 			// ExpectValidPodGroups automatically uses current revision, ensuring new PodGroups are validated
 			testing.ExpectValidPodGroups(ctx, k8sClient, schedulerprovider.Volcano, lws, 2)
+		})
+
+		expectTotalVolcanoPodGroups := func(target *leaderworkerset.LeaderWorkerSet, expectedCount int) {
+			gomega.Eventually(func(g gomega.Gomega) {
+				podGroups := &volcanov1beta1.PodGroupList{}
+				g.Expect(k8sClient.List(ctx, podGroups,
+					client.InNamespace(target.Namespace),
+					client.MatchingLabels{leaderworkerset.SetNameLabelKey: target.Name},
+				)).To(gomega.Succeed())
+				g.Expect(podGroups.Items).To(gomega.HaveLen(expectedCount))
+			}, timeout, interval).Should(gomega.Succeed())
+		}
+
+		ginkgo.It("Should schedule and garbage-collect leader-owned PodGroups across rolling updates and scale-downs with spec.scheduling", func() {
+			lws = wrappers.BuildLeaderWorkerSet(ns.Name).
+				Replica(2).
+				Size(2).
+				SchedulerName("volcano").
+				Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{}
+
+			testing.MustCreateLws(ctx, k8sClient, lws)
+			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+			gomega.Eventually(func() (bool, error) {
+				return testing.CheckLeaderWorkerSetHasCondition(ctx, k8sClient, lws, metav1.Condition{
+					Type:   string(leaderworkerset.LeaderWorkerSetWorkloadSchedulingCreated),
+					Status: metav1.ConditionTrue,
+				})
+			}, timeout, interval).Should(gomega.BeTrue())
+			testing.ExpectValidPodGroups(ctx, k8sClient, schedulerprovider.Volcano, lws, 2)
+			expectTotalVolcanoPodGroups(lws, 2)
+			pods := &corev1.PodList{}
+			testing.ExpectValidPods(ctx, k8sClient, lws, pods)
+
+			ginkgo.By("verifying rolling update replaces PodGroups and garbage-collects old revisions")
+			testing.UpdateWorkerTemplate(ctx, k8sClient, lws)
+			testing.ExpectValidLeaderStatefulSet(ctx, k8sClient, lws, 2)
+			testing.ExpectValidWorkerStatefulSets(ctx, lws, k8sClient, true)
+			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+			testing.ExpectValidPodGroups(ctx, k8sClient, schedulerprovider.Volcano, lws, 2)
+			expectTotalVolcanoPodGroups(lws, 2)
+
+			ginkgo.By("verifying scale-down garbage-collects removed ordinal PodGroups")
+			testing.UpdateReplicaCount(ctx, k8sClient, lws, 1)
+			testing.ExpectValidLeaderStatefulSet(ctx, k8sClient, lws, 1)
+			testing.ExpectValidWorkerStatefulSets(ctx, lws, k8sClient, true)
+			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+			testing.ExpectValidPodGroups(ctx, k8sClient, schedulerprovider.Volcano, lws, 1)
+			expectTotalVolcanoPodGroups(lws, 1)
+		})
+
+		ginkgo.It("Should recreate the leader-owned PodGroup when a group restarts in place with spec.scheduling", func() {
+			lws = wrappers.BuildLeaderWorkerSet(ns.Name).
+				Replica(1).
+				Size(2).
+				SchedulerName("volcano").
+				RestartPolicy(v1.RecreateGroupOnPodRestart).
+				Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{}
+
+			testing.MustCreateLws(ctx, k8sClient, lws)
+			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+			testing.ExpectValidPodGroups(ctx, k8sClient, schedulerprovider.Volcano, lws, 1)
+
+			leaderKey := types.NamespacedName{Namespace: ns.Name, Name: lws.Name + "-0"}
+			initialLeader := &corev1.Pod{}
+			gomega.Expect(k8sClient.Get(ctx, leaderKey, initialLeader)).To(gomega.Succeed())
+			pgName := initialLeader.Annotations[volcanov1beta1.KubeGroupNameAnnotationKey]
+			gomega.Expect(pgName).NotTo(gomega.BeEmpty())
+
+			pgKey := types.NamespacedName{Namespace: ns.Name, Name: pgName}
+			initialPG := &volcanov1beta1.PodGroup{}
+			gomega.Expect(k8sClient.Get(ctx, pgKey, initialPG)).To(gomega.Succeed())
+			gomega.Expect(metav1.IsControlledBy(initialPG, initialLeader)).To(gomega.BeTrue())
+
+			ginkgo.By("deleting a worker pod to trigger in-place group recreation")
+			workerPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: ns.Name,
+					Name:      lws.Name + "-0-1",
+				},
+			}
+			gomega.Expect(k8sClient.Delete(ctx, workerPod)).To(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				currentLeader := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, leaderKey, currentLeader)).To(gomega.Succeed())
+				g.Expect(currentLeader.UID).NotTo(gomega.Equal(initialLeader.UID))
+				g.Expect(currentLeader.DeletionTimestamp).To(gomega.BeNil())
+				g.Expect(currentLeader.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+
+				currentPG := &volcanov1beta1.PodGroup{}
+				g.Expect(k8sClient.Get(ctx, pgKey, currentPG)).To(gomega.Succeed())
+				g.Expect(currentPG.UID).NotTo(gomega.Equal(initialPG.UID))
+				g.Expect(currentPG.DeletionTimestamp).To(gomega.BeNil())
+				g.Expect(metav1.IsControlledBy(currentPG, currentLeader)).To(gomega.BeTrue())
+
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{leaderworkerset.SetNameLabelKey: lws.Name},
+				)).To(gomega.Succeed())
+				g.Expect(pods.Items).To(gomega.HaveLen(2))
+				for _, pod := range pods.Items {
+					g.Expect(pod.DeletionTimestamp).To(gomega.BeNil())
+					g.Expect(pod.Spec.NodeName).NotTo(gomega.BeEmpty())
+					g.Expect(pod.Annotations[volcanov1beta1.KubeGroupNameAnnotationKey]).To(gomega.Equal(pgName))
+					ready := false
+					for _, cond := range pod.Status.Conditions {
+						if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+							ready = true
+						}
+					}
+					g.Expect(ready).To(gomega.BeTrue(), "Pod %s must be Ready", pod.Name)
+				}
+			}, timeout, interval).Should(gomega.Succeed())
+
+			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+			testing.ExpectValidPodGroups(ctx, k8sClient, schedulerprovider.Volcano, lws, 1)
+			expectTotalVolcanoPodGroups(lws, 1)
 		})
 	})
 
