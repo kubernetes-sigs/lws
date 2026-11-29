@@ -1313,7 +1313,7 @@ func TestScalingDuringRolloutExecutorPolicies(t *testing.T) {
 		objects = append(objects, revisionLWSObjects(revision, [2]int32{5, 3}, [2]int32{5, 3}, [2]int32{5, 3}, time.Now())...)
 		c := newTestClient(objects...)
 		r := newTestReconciler(c)
-		_, err := r.reconcileSlice(context.Background(), r.createRollingUpdateExecutor(), ds, 0, revision, resolveDesiredReplicasByRole(ds, nil))
+		_, _, err := r.reconcileSlice(context.Background(), r.createRollingUpdateExecutor(), ds, 0, revision, resolveDesiredReplicasByRole(ds, nil))
 		require.NoError(t, err)
 		want := [2]int32{5, 3}
 		if scaleDownDuringRolloutEnabled(ds) {

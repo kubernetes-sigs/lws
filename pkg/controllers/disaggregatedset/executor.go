@@ -68,6 +68,7 @@ type RollingUpdateExecutor struct {
 	rollingSlices, heldSlices int
 	canaryMessage             string
 	canaryMessageBlocking     bool
+	prefetchedReadiness       cachedReadiness
 }
 
 // A later slice may defer demand or retain a singleton pair, but that must not
@@ -300,7 +301,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 }
 
 func (e *RollingUpdateExecutor) prepareRolloutInputs(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, old disaggregatedsetutils.RevisionRolesList, target disaggregatedsetutils.RevisionRoles, desired map[string]int) (rolloutInputs, error) {
-	observed, err := e.LWSManager.collectRolloutObservations(ctx, ds, old, target, desired)
+	observed, err := e.LWSManager.collectRolloutObservationsWithCache(ctx, ds, old, target, desired, e.prefetchedReadiness)
 	if err != nil {
 		return rolloutInputs{}, err
 	}
@@ -995,7 +996,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 				if maps.Equal(before, current) {
 					continue
 				}
-				state, err := executor.LWSManager.syncSubRoles(ctx, ds, lws, subRoleUpdate{target: current, rolloutStrategy: strategy})
+				state, err := executor.LWSManager.syncSubRoles(ctx, ds, lws, subRoleUpdate{target: current, rolloutStrategy: strategy, rollout: true})
 				if err != nil {
 					// Accepted targets can proceed independently. Missing observations,
 					// label repairs and unrelated metadata writes still require a retry.
@@ -1026,7 +1027,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 		}
 
 		log.Info(action, "lws", lws.Name, "from_spec", currentSpec, "to", desiredSpec)
-		if err := executor.LWSManager.scale(ctx, ds, lws, desiredSpec, strategy); err != nil {
+		if err := executor.LWSManager.scaleForRollout(ctx, ds, lws, desiredSpec, strategy); err != nil {
 			return fmt.Errorf("failed to scale %s: %w", lws.Name, err)
 		}
 		executor.Record.Eventf(ds, nil, corev1.EventTypeNormal, eventReason,

@@ -18213,6 +18213,16 @@ spec:
                           minimum: 0
                           type: integer
                       type: object
+                    maxConcurrentSlices:
+                      anyOf:
+                        - type: integer
+                        - type: string
+                      description: |-
+                        MaxConcurrentSlices limits how many slices can roll out in parallel.
+                        Accepts an integer >= 1 or a percentage ("1%".."100%") of spec.slices,
+                        rounded down with a minimum of 1. Omitted means unlimited, rolling all
+                        slices in parallel.
+                      x-kubernetes-int-or-string: true
                   type: object
                 scalingPolicy:
                   description: |-

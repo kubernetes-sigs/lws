@@ -312,11 +312,19 @@ const (
 	CanaryDimensionSlices CanaryDimension = "Slices"
 )
 
-// DisaggregatedSetRolloutStrategy configures a set-wide canary hold.
+// DisaggregatedSetRolloutStrategy configures set-wide rollout pacing and canary holds.
 type DisaggregatedSetRolloutStrategy struct {
 	// Canary configures the new revision's requested share during a rollout.
 	// +optional
 	Canary *DisaggregatedSetCanary `json:"canary,omitempty"`
+
+	// MaxConcurrentSlices limits how many slices can roll out in parallel.
+	// Accepts an integer >= 1 or a percentage ("1%".."100%") of spec.slices,
+	// rounded down with a minimum of 1. Omitted means unlimited, rolling all
+	// slices in parallel.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	MaxConcurrentSlices *intstr.IntOrString `json:"maxConcurrentSlices,omitempty"`
 }
 
 // DisaggregatedSetCanary configures a percentage-based canary rollout.

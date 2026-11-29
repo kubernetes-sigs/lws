@@ -186,6 +186,86 @@ func TestCanaryWaitsForFinalization(t *testing.T) {
 	}
 }
 
+func TestValidateMaxConcurrentSlices(t *testing.T) {
+	tests := []struct {
+		name    string
+		slices  int32
+		value   *intstr.IntOrString
+		wantErr string
+	}{
+		{name: "unset", slices: 4, value: nil},
+		{name: "int 1", slices: 4, value: ptr.To(intstr.FromInt32(1))},
+		{name: "int equal to slices", slices: 4, value: ptr.To(intstr.FromInt32(4))},
+		{name: "int greater than slices", slices: 2, value: ptr.To(intstr.FromInt32(10))},
+		{name: "int 0 rejected", slices: 4, value: ptr.To(intstr.FromInt32(0)), wantErr: "must be greater than 0"},
+		{name: "negative int rejected", slices: 4, value: ptr.To(intstr.FromInt32(-2)), wantErr: "greater than or equal to 0"},
+		{name: "1% accepted even when rounding down to 0", slices: 1, value: ptr.To(intstr.FromString("1%"))},
+		{name: "10% of 5 slices accepted", slices: 5, value: ptr.To(intstr.FromString("10%"))},
+		{name: "50% accepted", slices: 4, value: ptr.To(intstr.FromString("50%"))},
+		{name: "100% accepted", slices: 4, value: ptr.To(intstr.FromString("100%"))},
+		{name: "0% rejected", slices: 4, value: ptr.To(intstr.FromString("0%")), wantErr: "must be greater than 0%"},
+		{name: "00% rejected", slices: 4, value: ptr.To(intstr.FromString("00%")), wantErr: "must be greater than 0%"},
+		{name: "101% rejected", slices: 4, value: ptr.To(intstr.FromString("101%")), wantErr: "greater than 100%"},
+		{name: "overflow percent rejected", slices: 4, value: ptr.To(intstr.FromString("999999999999999999999999%")), wantErr: "greater than 100%"},
+		{name: "negative percent rejected", slices: 4, value: ptr.To(intstr.FromString("-10%")), wantErr: "maxConcurrentSlices"},
+		{name: "missing percent sign rejected", slices: 4, value: ptr.To(intstr.FromString("50")), wantErr: "maxConcurrentSlices"},
+		{name: "decimal percent rejected", slices: 4, value: ptr.To(intstr.FromString("50.5%")), wantErr: "maxConcurrentSlices"},
+		{name: "empty string rejected", slices: 4, value: ptr.To(intstr.FromString("")), wantErr: "maxConcurrentSlices"},
+		{name: "non-numeric string rejected", slices: 4, value: ptr.To(intstr.FromString("abc")), wantErr: "maxConcurrentSlices"},
+		{name: "unknown IntOrString type rejected", slices: 4, value: &intstr.IntOrString{Type: intstr.Type(99)}, wantErr: "maxConcurrentSlices"},
+	}
+
+	webhook := &DisaggregatedSetWebhook{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := &disaggv1.DisaggregatedSet{
+				Spec: disaggv1.DisaggregatedSetSpec{
+					Slices: ptr.To(tc.slices),
+					Roles:  []disaggv1.DisaggregatedRoleSpec{{Name: "model"}},
+				},
+			}
+			if tc.value != nil {
+				ds.Spec.RolloutStrategy = &disaggv1.DisaggregatedSetRolloutStrategy{
+					MaxConcurrentSlices: tc.value,
+				}
+			}
+			_, createErr := webhook.ValidateCreate(t.Context(), ds)
+			old := ds.DeepCopy()
+			old.Spec.RolloutStrategy = nil
+			_, updateErr := webhook.ValidateUpdate(t.Context(), old, ds)
+			for _, err := range []error{createErr, updateErr} {
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+
+	t.Run("changing maxConcurrentSlices during partial canary is allowed", func(t *testing.T) {
+		old := &disaggv1.DisaggregatedSet{
+			Spec: disaggv1.DisaggregatedSetSpec{
+				Slices: ptr.To[int32](8),
+				Roles:  []disaggv1.DisaggregatedRoleSpec{{Name: "model"}},
+				RolloutStrategy: &disaggv1.DisaggregatedSetRolloutStrategy{
+					Canary:              &disaggv1.DisaggregatedSetCanary{Percent: ptr.To[int32](25), Dimension: disaggv1.CanaryDimensionSlices},
+					MaxConcurrentSlices: ptr.To(intstr.FromInt32(1)),
+				},
+			},
+		}
+		raised := old.DeepCopy()
+		raised.Spec.RolloutStrategy.MaxConcurrentSlices = ptr.To(intstr.FromString("50%"))
+		_, err := webhook.ValidateUpdate(t.Context(), old, raised)
+		require.NoError(t, err)
+
+		cleared := old.DeepCopy()
+		cleared.Spec.RolloutStrategy.MaxConcurrentSlices = nil
+		_, err = webhook.ValidateUpdate(t.Context(), old, cleared)
+		require.NoError(t, err)
+	})
+}
+
 func TestChildAdmissionConstraints(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
