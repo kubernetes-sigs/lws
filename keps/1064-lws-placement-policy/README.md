@@ -40,6 +40,7 @@
   - [Alternative 4: Wait for exclusive placement in kube-scheduler](#alternative-4-wait-for-exclusive-placement-in-kube-scheduler)
   - [Alternative 5: Nest the policy in leaderWorkerTemplate and subGroupPolicy](#alternative-5-nest-the-policy-in-leaderworkertemplate-and-subgrouppolicy)
   - [Alternative 6: A separate scope field next to type](#alternative-6-a-separate-scope-field-next-to-type)
+  - [Alternative 7: topologySpreadConstraints with ScheduleAnyway for Preferred](#alternative-7-topologyspreadconstraints-with-scheduleanyway-for-preferred)
 <!-- /toc -->
 
 ## Summary
@@ -51,11 +52,11 @@ top-level field, `spec.placementPolicy`, with replica-level placement on the
 policy itself and subgroup-level placement in `spec.placementPolicy.subGroup`.
 
 It extends the policy with the two dimensions the annotations never had. An
-`enforcement` — `Required` (the default) or `Preferred` — decides what happens
+`enforcement`, `Required` (the default) or `Preferred`, decides what happens
 when no free domain remains: wait for one, or share a replica's domain. A
-`scope` — `All` (the default) or `Own` — decides which pods the exclusivity
+`scope`, `All` (the default) or `Own`, decides which pods the exclusivity
 repels: every LeaderWorkerSet, or only this LeaderWorkerSet's own replicas, so
-unrelated LeaderWorkerSets can share the domains
+LeaderWorkerSets that do not repel each other can share the domains
 (kubernetes-sigs/lws#1311).
 
 The field keeps the annotations' semantics exactly. It follows the shape of the
@@ -194,9 +195,9 @@ racks while free ones remain, and the fourth replica co-locates instead of
 staying Pending, so the pool serves at full capacity. The racks' remaining
 resources are used, and a rack failure displaces the replicas on it only for the
 minutes Kubernetes takes to rebuild them on the surviving racks. With
-`ExclusiveTopology`, keeping the replicas apart would also lock unrelated
-workloads out of the racks, and with `Required` the fourth replica would sit
-Pending while capacity is idle.
+`scope: All`, keeping the replicas apart would also lock other LeaderWorkerSets
+out of the racks, and with `Required` the fourth replica would sit Pending while
+capacity is idle.
 
 ### Notes/Constraints/Caveats
 
@@ -212,11 +213,12 @@ Pending while capacity is idle.
   replica and therefore `Required`; the capacity-first case is what
   `scope: Own` is for.
 - `Preferred` makes the replica-level anti-affinity a weighted preference
-  (weight 100). The scheduler keeps replicas apart while a free domain remains;
-  once every domain holds a replica, every domain is penalized equally and the
-  next replica co-locates with whichever sibling the remaining scores pick. This
-  is best-effort repulsion, not a guaranteed even split — the replicas may land
-  together rather than in a balanced packing.
+  (weight 100). The term matches every pod of the other groups, workers
+  included, and the inter-pod affinity plugin subtracts the weight once per
+  matching pod. A domain with fewer sibling pods scores higher, so the scheduler
+  keeps replicas apart while a free domain remains and then leans toward the
+  least loaded domain. Other score plugins can still outweigh it, so this is a
+  preference, not a guaranteed even split.
 - The replica's own pods stay co-located by the required affinity at every
   enforcement; that term does not soften.
 - `Preferred` and `scope: Own` are only expressible through the field, never
@@ -417,6 +419,14 @@ LeaderWorkerSet's own replicas: the selector repels pods whose group-key label
 exists and is not this group's, and additionally carries this set's name label,
 so replicas of other LeaderWorkerSets are not repelled.
 
+The repulsion is symmetric, because kube-scheduler also applies the
+anti-affinity of pods already in a domain to a pod it places there. Every
+LeaderWorkerSet pod carries the group-key label, so a `scope: All` group still
+repels a `scope: Own` group, in both directions. A `scope: Own` group shares a
+domain only with LeaderWorkerSet pods that have no exclusive placement, with
+groups of other LeaderWorkerSets that also use `scope: Own`, and with pods that
+carry no LeaderWorkerSet labels.
+
 `enforcement` chooses the list the anti-affinity term lands in, not its
 contents, at both levels:
 
@@ -437,9 +447,7 @@ the annotation second, into the revision (see
 the effective topology key into the leader pod template annotations it
 propagates today, plus an `exclusive-scope` annotation when the scope is `Own`,
 an `exclusive-enforcement` annotation when the enforcement is `Preferred`, and
-the subgroup forms when `subGroup` is set — the non-default
-values only, so an upgrade or a migration between the annotation and the field
-does not change the template. The pod controller copies the keys from the
+the subgroup forms when `subGroup` is set. The pod controller copies the keys from the
 group's leader pod into the worker StatefulSet template, since the leader was
 created from the group's own revision. The pod webhook builds the affinity terms
 from those pod annotations: the scope decides the selector and the enforcement
@@ -447,8 +455,8 @@ decides the target list.
 
 The annotations are part of the leader pod template, so a scope or enforcement
 change is a template change and rolls out through a new revision, like a
-topology change. Default values are never stamped, so an upgrade or a migration
-between the annotation and the field does not change the template.
+topology change. Only non-default values are stamped, so an upgrade or a
+migration between the annotation and the field does not change the template.
 
 Every other reader of the LeaderWorkerSet annotations moves to the same
 resolver:
@@ -466,7 +474,7 @@ resolver:
 | --- | --- |
 | `type: ExclusiveTopology` at either level | `topology` must be a valid label key. |
 | `type: None` or unset at either level | `topology` must be empty, `scope` must be unset or `All`, and `enforcement` must be unset or `Required`. |
-| `exclusive-scope`, `exclusive-enforcement`, or their subgroup forms set by a user in the pod templates | Rejected. The controller manages these annotations; a user-set value could silently relax the guarantee the policy asks for. A value unchanged from the previous template is allowed so objects that already carry one remain updatable. |
+| `exclusive-scope`, `exclusive-enforcement`, or their subgroup forms set by a user in the pod templates | Rejected. The controller manages these annotations, and a user-set value could silently relax the guarantee the policy asks for. No release before this change reads them, so no existing object needs an exception. |
 | The same internal annotations on a DisaggregatedSet role's pod templates | Rejected by the DisaggregatedSet webhook, so a DisaggregatedSet cannot admit a role whose child LeaderWorkerSet admission would then reject. |
 | `placementPolicy.subGroup` without subgroups defined | Rejected, as the annotation is today without `subGroupSize`. See [Interaction With SubGroup Placement](#interaction-with-subgroup-placement). |
 | Both levels set | The two `topology` keys must differ, because one domain cannot hold a replica exclusively and each of its subgroups exclusively. Checked only when `placementPolicy` is set, so an object that sets both levels through the annotations alone is validated as before and an existing one stays updatable. |
@@ -604,6 +612,10 @@ annotation. Both sources produce the same revision, so:
    labels on pods and StatefulSets do not move, and no group is replaced.
    Reading the leader template rather than the live annotation means that an
    annotation changed while the controller was being upgraded still rolls out.
+   The `exclusive-scope` and `exclusive-enforcement` annotations are read from
+   the same template. A controller from before this change never wrote them, so
+   their absence resolves as `All` and `Required` and the recorded placement
+   hashes as before.
 3. Changing the effective placement, through either source, creates a new
    revision and rolls out under `maxUnavailable` and `maxSurge`, replacing the
    untracked rollout above.
@@ -657,12 +669,7 @@ Each question has a proposed answer for reviewers to confirm.
 5. **Combining with Kueue TAS.** Warn at admission. Rejecting would make LWS
    validation depend on Kueue's annotation names, and a warning is enough while
    the combination stays unsupported.
-6. **Preferred anti-affinity vs `topologySpreadConstraints` `ScheduleAnyway`.**
-   The preferred anti-affinity is chosen for now, with a fixed weight of 100.
-   The difference shows up exactly when domains run out: a soft anti-affinity
-   may pile several replicas onto one domain, while `ScheduleAnyway` spread aims
-   for a bounded skew. Happy to reshape per review.
-7. **Configurable weight.** Not in this iteration. A fixed 100 is the maximum
+6. **Configurable weight.** Not in this iteration. A fixed 100 is the maximum
    weight the inter-pod affinity plugin supports, so spreading is the strongest
    preference that plugin can express; it is a preference, not a guarantee
    against the other plugins' scores. Exposing the knob can follow if a use case
@@ -696,9 +703,11 @@ None identified.
   `spec.placementPolicy` sets, changes or clears exclusive placement or its
   scope, and keeps the existing hash for roles without exclusive placement.
 - `pkg/webhooks`: the injected terms for both scopes and both enforcements,
-  including the set-scoped selector and the preferred weight; the guard
-  recognizes injected required and preferred terms by their selector and does
-  not skip the injection for user-declared terms on the same topology key.
+  including the set-scoped selector and the preferred weight. The guard
+  recognizes an injected term in the required or the preferred list by its
+  topology key and `podAffinityKey`, as kubernetes-sigs/lws#1328 does for the
+  required list, and does not skip the injection for user-declared terms on the
+  same topology key.
 - `pkg/utils/revision`: the annotation and the field produce the same revision;
   a LeaderWorkerSet without placement keeps its revision; a revision created
   before this change still matches after the upgrade; changing the effective
@@ -737,13 +746,16 @@ workload.
 
 - API, validation, propagation, revision handling and the DisaggregatedSet check
   implemented.
+- `scope` and `enforcement` at both levels, since the field has not shipped in a
+  release yet.
 - Concept docs and API reference updated, with the annotations marked deprecated.
 - Unit and integration tests above.
 
 **Beta**
 
 - Open questions resolved.
-- e2e coverage for both levels.
+- e2e coverage for both levels, including the scope and enforcement matrix in
+  the e2e tests above.
 
 ## Implementation History
 
@@ -773,6 +785,10 @@ workload.
   its default semantics stay unchanged, so no existing object or manifest
   changes; switching to `scope: Own` requires removing the same level's
   annotation.
+- 2026-11-29: Stated the symmetry of the `scope: Own` repulsion, corrected how
+  the `Preferred` weight scores domains, aligned the webhook guard with
+  kubernetes-sigs/lws#1328, moved `topologySpreadConstraints` to the
+  alternatives, and added scope and enforcement to the graduation criteria.
 
 ## Drawbacks
 
@@ -838,3 +854,17 @@ and rejected as a larger change: it renames a value already in main for no
 behavioral gain, and `Cluster` is inaccurate because the repulsion is
 namespace-scoped. Because the API has not shipped in a release, this is the
 cheapest time to settle the shape.
+
+### Alternative 7: topologySpreadConstraints with ScheduleAnyway for Preferred
+
+Express `Preferred` as a `topologySpreadConstraints` entry on the leaders with
+`maxSkew: 1` and `whenUnsatisfiable: ScheduleAnyway`, instead of moving the
+anti-affinity term to the preferred list.
+
+**Rejected because** the pod webhook already injects and recognizes the
+anti-affinity terms for both levels, and a spread constraint would add a second
+injection path with its own guard and selector. Once domains
+run out it bounds the skew more tightly than the preferred anti-affinity, which
+only leans toward the least loaded domain. If that difference matters in
+practice, `Preferred` can move to a spread constraint later without changing
+the API.
