@@ -499,9 +499,9 @@ func TestCanaryExistingRolesCanResize(t *testing.T) {
 			}
 			assertRevisionReplicas(t, c, "old", tc.wantOld)
 			assertRevisionReplicas(t, c, "new", tc.wantNew)
-			statuses, _, _, err := executor.LWSManager.collectRoleStatuses(t.Context(), ds, testRoleNames(), "new", resolveDesiredReplicasByRole(ds, nil))
+			observed, err := executor.LWSManager.collectRoleStatuses(t.Context(), ds, testRoleNames(), "new", resolveDesiredReplicasByRole(ds, nil))
 			require.NoError(t, err)
-			for i, status := range statuses {
+			for i, status := range observed.roles {
 				require.Equal(t, tc.wantOld[i]+tc.wantNew[i], status.AvailableReplicas)
 			}
 			if tc.desired[0] == 1 {

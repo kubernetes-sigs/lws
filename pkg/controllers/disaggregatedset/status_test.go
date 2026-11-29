@@ -18,13 +18,16 @@ package disaggregatedset
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -842,8 +845,9 @@ func TestCanaryServingUsesAdmittedDemand(t *testing.T) {
 			if tc.restoreBaseline {
 				target = "A"
 			}
-			statuses, _, _, err := manager.collectRoleStatuses(t.Context(), ds, testRoleNames(), target, desired)
+			observed, err := manager.collectRoleStatuses(t.Context(), ds, testRoleNames(), target, desired)
 			require.NoError(t, err)
+			statuses := observed.roles
 			require.Equal(t, tc.available, statuses[0].AvailableReplicas)
 			setMinAvailableReplicas(ds, statuses, desired, 1)
 			condition := minimumReplicasAvailableCondition(ds, statuses)
@@ -906,8 +910,9 @@ func TestCollectRoleStatusesUsesRecordedLayout(t *testing.T) {
 		f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{withMaxUnavailable(staticRole("model"), intstr.FromInt32(1))}
 		create(t, f, "model", "new", 2, 0)
 		desired := map[string]int{"model": 2}
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "new", desired)
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "new", desired)
 		require.NoError(t, err)
+		statuses := observed.roles
 		assert.EqualValues(t, 1, statuses[0].ReadyReplicas)
 		assert.Zero(t, statuses[0].AvailableReplicas, "neither revision can serve")
 
@@ -918,19 +923,19 @@ func TestCollectRoleStatusesUsesRecordedLayout(t *testing.T) {
 		f := setUp(t, true)
 		f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{staticRole("model")}
 		create(t, f, "model", "new", 2, 0)
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "new", map[string]int{"model": 2})
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "new", map[string]int{"model": 2})
 		require.NoError(t, err)
-		assert.EqualValues(t, 2, statuses[0].AvailableReplicas)
+		assert.EqualValues(t, 2, observed.roles[0].AvailableReplicas)
 	})
 	t.Run("a removed partitioned role still needs every old child Ready", func(t *testing.T) {
 		f := setUp(t, false)
 		f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{staticRole("prefill")}
 		// The fixture's revision label is its workload name.
 		create(t, f, "prefill", "model", 1, 1, 1)
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"prefill"}, "new", map[string]int{"prefill": 1})
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"prefill"}, "new", map[string]int{"prefill": 1})
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, statuses[0].ReadyReplicas)
-		assert.Zero(t, statuses[0].AvailableReplicas, "the old revision cannot serve without old child b")
+		assert.EqualValues(t, 1, observed.roles[0].ReadyReplicas)
+		assert.Zero(t, observed.roles[0].AvailableReplicas, "the old revision cannot serve without old child b")
 	})
 
 	annotate := func(t *testing.T, f *subRoleFixture, annotations map[string]string) {
@@ -957,33 +962,33 @@ func TestCollectRoleStatusesUsesRecordedLayout(t *testing.T) {
 	t.Run("dropping sub-roles in place counts the current workload as one role", func(t *testing.T) {
 		f := setUp(t, false)
 		f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{staticRole("model")}
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 2})
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 2})
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, statuses[0].AvailableReplicas)
+		assert.EqualValues(t, 1, observed.roles[0].AvailableReplicas)
 	})
 	t.Run("removing a child in place does not require it on the current revision", func(t *testing.T) {
 		f := setUp(t, true)
 		f.ds.Spec.Roles = partitioned("a")
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 1, "model/a": 1})
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 1, "model/a": 1})
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, statuses[0].AvailableReplicas)
-		assert.EqualValues(t, 1, statuses[0].SubRoleStatuses[0].AvailableReplicas)
+		assert.EqualValues(t, 1, observed.roles[0].AvailableReplicas)
+		assert.EqualValues(t, 1, observed.roles[0].SubRoleStatuses[0].AvailableReplicas)
 	})
 	t.Run("gaining sub-roles in place does not require the parent", func(t *testing.T) {
 		f := setUp(t, true)
 		annotate(t, f, map[string]string{subRoleReplicasAnnotation: "", disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey: ""})
 		f.ds.Spec.Roles = partitioned("a", "b")
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 2, "model/a": 1, "model/b": 1})
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 2, "model/a": 1, "model/b": 1})
 		require.NoError(t, err)
-		assert.EqualValues(t, 2, statuses[0].AvailableReplicas)
+		assert.EqualValues(t, 2, observed.roles[0].AvailableReplicas)
 	})
 	t.Run("a current child with a positive target is still required", func(t *testing.T) {
 		f := setUp(t, false)
 		f.ds.Spec.Roles = partitioned("a", "b")
-		statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 2, "model/a": 1, "model/b": 1})
+		observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, "model", map[string]int{"model": 2, "model/a": 1, "model/b": 1})
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, statuses[0].ReadyReplicas)
-		assert.Zero(t, statuses[0].AvailableReplicas, "child b has no Ready group")
+		assert.EqualValues(t, 1, observed.roles[0].ReadyReplicas)
+		assert.Zero(t, observed.roles[0].AvailableReplicas, "child b has no Ready group")
 	})
 
 	// Without a valid issued layout, groups cannot be matched to the frozen children.
@@ -993,9 +998,9 @@ func TestCollectRoleStatusesUsesRecordedLayout(t *testing.T) {
 				f := setUp(t, false)
 				annotate(t, f, map[string]string{subRoleReplicasAnnotation: issued})
 				f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{staticRole("model")}
-				statuses, _, _, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, revision, map[string]int{"model": 2})
+				observed, err := f.manager.collectRoleStatuses(t.Context(), f.ds, []string{"model"}, revision, map[string]int{"model": 2})
 				require.NoError(t, err)
-				assert.EqualValues(t, 1, statuses[0].AvailableReplicas)
+				assert.EqualValues(t, 1, observed.roles[0].AvailableReplicas)
 			})
 		}
 	}
@@ -1158,4 +1163,424 @@ func TestUpdateStatusReplicaGroupsPending(t *testing.T) {
 
 	err := r.updateStatus(t.Context(), ds, []string{"prefill"}, "current", map[string]int{"prefill": 1}, nil, ptr.To(false), "")
 	require.ErrorIs(t, err, errReplicaGroupsPending)
+}
+
+func TestCountSliceProgress(t *testing.T) {
+	now := metav1.Now()
+	makeDS := func(slices int32, canary *disaggregatedsetv1.DisaggregatedSetCanary) *disaggregatedsetv1.DisaggregatedSet {
+		ds := newDSWithRoles("ds", staticRole("prefill"), staticRole("decode"))
+		if slices > 0 {
+			ds.Spec.Slices = ptr.To(slices)
+		}
+		if canary != nil {
+			ds.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{Canary: canary}
+		}
+		return ds
+	}
+	pair := func(ds *disaggregatedsetv1.DisaggregatedSet, slice, rev string, spec, ready int32) []*leaderworkersetv1.LeaderWorkerSet {
+		return []*leaderworkersetv1.LeaderWorkerSet{
+			servingLWS(ds, "prefill", slice, rev, spec, ready),
+			servingLWS(ds, "decode", slice, rev, spec, ready),
+		}
+	}
+	markStable := func(list []*leaderworkersetv1.LeaderWorkerSet) []*leaderworkersetv1.LeaderWorkerSet {
+		for _, lws := range list {
+			if lws.Annotations == nil {
+				lws.Annotations = map[string]string{}
+			}
+			lws.Annotations[canaryStableAnnotation] = "true"
+		}
+		return list
+	}
+	markTerminating := func(list []*leaderworkersetv1.LeaderWorkerSet) []*leaderworkersetv1.LeaderWorkerSet {
+		for _, lws := range list {
+			lws.DeletionTimestamp = ptr.To(now)
+		}
+		return list
+	}
+
+	for _, tc := range []struct {
+		name      string
+		ds        *disaggregatedsetv1.DisaggregatedSet
+		workloads func(*disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet
+		want      sliceProgress
+	}{
+		{
+			name:      "initial creation with empty slices",
+			ds:        makeDS(3, nil),
+			workloads: func(*disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet { return nil },
+			want:      sliceProgress{updated: 0, updating: 0},
+		},
+		{
+			name: "initial creation with only one role created",
+			ds:   makeDS(2, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				return []*leaderworkersetv1.LeaderWorkerSet{
+					servingLWS(ds, "prefill", "0", "v2", 2, 0),
+				}
+			},
+			want: sliceProgress{updated: 0, updating: 0},
+		},
+		{
+			name: "all slices converged on target revision regardless of readiness",
+			ds:   makeDS(3, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, pair(ds, "0", "v2", 2, 2)...)
+				all = append(all, pair(ds, "1", "v2", 2, 0)...) // Unready still counts as revision-updated.
+				all = append(all, pair(ds, "2", "v2", 0, 0)...) // Paused at zero still counts as revision-updated.
+				return all
+			},
+			want: sliceProgress{updated: 3, updating: 0},
+		},
+		{
+			name: "mixed rollout with updated, updating, and waiting slices",
+			ds:   makeDS(3, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, pair(ds, "0", "v2", 2, 2)...)
+				all = append(all, pair(ds, "1", "v1", 1, 1)...)
+				all = append(all, pair(ds, "1", "v2", 1, 1)...)
+				all = append(all, pair(ds, "2", "v1", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 1, updating: 1},
+		},
+		{
+			name: "normal rollout retained zero-replica old LWS stays updating until deleted",
+			ds:   makeDS(2, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, pair(ds, "0", "v1", 0, 0)...) // Retained waiting for v2 Ready.
+				all = append(all, pair(ds, "0", "v2", 2, 1)...)
+				all = append(all, pair(ds, "1", "v2", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 1, updating: 1},
+		},
+		{
+			name: "normal rollout with newly created zero-replica target alongside old revision counts as updating",
+			ds:   makeDS(2, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, pair(ds, "0", "v1", 2, 2)...)
+				all = append(all, servingLWS(ds, "prefill", "0", "v2", 0, 0)) // Partial target created.
+				all = append(all, pair(ds, "1", "v1", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 0, updating: 1},
+		},
+		{
+			name: "terminating old LWS objects are ignored",
+			ds:   makeDS(2, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, markTerminating(pair(ds, "0", "v1", 2, 2))...)
+				all = append(all, pair(ds, "0", "v2", 2, 2)...)
+				all = append(all, markTerminating(pair(ds, "1", "v1", 0, 0))...)
+				all = append(all, pair(ds, "1", "v2", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 2, updating: 0},
+		},
+		{
+			name: "terminating target LWS does not satisfy current roles",
+			ds:   makeDS(1, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				decode := servingLWS(ds, "decode", "0", "v2", 2, 2)
+				decode.DeletionTimestamp = ptr.To(now)
+				return []*leaderworkersetv1.LeaderWorkerSet{
+					servingLWS(ds, "prefill", "0", "v2", 2, 2),
+					decode,
+				}
+			},
+			want: sliceProgress{updated: 0, updating: 0},
+		},
+		{
+			name: "multi-old-revision slice without target counts as updating",
+			ds:   makeDS(2, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, pair(ds, "0", "v0", 1, 1)...)
+				all = append(all, pair(ds, "0", "v1", 1, 1)...)
+				all = append(all, pair(ds, "1", "v1", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 0, updating: 1},
+		},
+		{
+			name: "settled Slices canary counts selected slices as updated and unselected slices as waiting",
+			ds:   makeDS(8, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](25), Dimension: disaggregatedsetv1.CanaryDimensionSlices}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				for slice := range 8 {
+					s := strconv.Itoa(slice)
+					if slice < 2 {
+						// Selected slices keep zero-replica canary-stable baseline LWS objects.
+						all = append(all, markStable(pair(ds, s, "v1", 0, 0))...)
+						all = append(all, pair(ds, s, "v2", 4, 4)...)
+					} else {
+						// Unselected slices keep baseline replicas and zero-replica target LWS objects.
+						all = append(all, markStable(pair(ds, s, "v1", 4, 4))...)
+						all = append(all, pair(ds, s, "v2", 0, 0)...)
+					}
+				}
+				return all
+			},
+			want: sliceProgress{updated: 2, updating: 0},
+		},
+		{
+			name: "Slices canary zero-spec baseline with terminating replicas stays updating",
+			ds:   makeDS(2, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](50), Dimension: disaggregatedsetv1.CanaryDimensionSlices}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				baseline := markStable(pair(ds, "0", "v1", 0, 0))
+				baseline[0].Status.Replicas = 1 // Old Pod still terminating.
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, baseline...)
+				all = append(all, pair(ds, "0", "v2", 2, 2)...)
+				all = append(all, markStable(pair(ds, "1", "v1", 2, 2))...)
+				all = append(all, pair(ds, "1", "v2", 0, 0)...)
+				return all
+			},
+			want: sliceProgress{updated: 0, updating: 1},
+		},
+		{
+			name: "Slices canary B to C replacement keeps non-baseline drained revision updating until cleaned up",
+			ds:   makeDS(4, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](50), Dimension: disaggregatedsetv1.CanaryDimensionSlices}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				// Slice 0: settled on target v2 with retained zero-replica canary-stable v0.
+				all = append(all, markStable(pair(ds, "0", "v0", 0, 0))...)
+				all = append(all, pair(ds, "0", "v2", 2, 2)...)
+				// Slice 1: still draining non-baseline v1 (at 0, not yet deleted) alongside v2.
+				all = append(all, markStable(pair(ds, "1", "v0", 0, 0))...)
+				all = append(all, pair(ds, "1", "v1", 0, 0)...)
+				all = append(all, pair(ds, "1", "v2", 2, 1)...)
+				// Slices 2..3: unselected on v0 baseline.
+				all = append(all, markStable(pair(ds, "2", "v0", 2, 2))...)
+				all = append(all, pair(ds, "2", "v2", 0, 0)...)
+				all = append(all, markStable(pair(ds, "3", "v0", 2, 2))...)
+				return all
+			},
+			want: sliceProgress{updated: 1, updating: 1},
+		},
+		{
+			name: "finalizing canary at 100 percent treats retained zero-replica old LWS as updating until deleted",
+			ds:   makeDS(2, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](100), Dimension: disaggregatedsetv1.CanaryDimensionSlices}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, markStable(pair(ds, "0", "v1", 0, 0))...)
+				all = append(all, pair(ds, "0", "v2", 2, 1)...)
+				all = append(all, markTerminating(markStable(pair(ds, "1", "v1", 0, 0)))...)
+				all = append(all, pair(ds, "1", "v2", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 1, updating: 1},
+		},
+		{
+			name: "zero percent canary hold reports all slices waiting",
+			ds:   makeDS(4, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](0), Dimension: disaggregatedsetv1.CanaryDimensionGroups}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				for slice := range 4 {
+					s := strconv.Itoa(slice)
+					all = append(all, markStable(pair(ds, s, "v1", 4, 4))...)
+					all = append(all, pair(ds, s, "v2", 0, 0)...)
+				}
+				return all
+			},
+			want: sliceProgress{updated: 0, updating: 0},
+		},
+		{
+			name: "Groups canary counts mixed baseline and target slices as updating",
+			ds:   makeDS(2, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](25), Dimension: disaggregatedsetv1.CanaryDimensionGroups}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				for slice := range 2 {
+					s := strconv.Itoa(slice)
+					all = append(all, markStable(pair(ds, s, "v1", 3, 3))...)
+					all = append(all, pair(ds, s, "v2", 1, 1)...)
+				}
+				return all
+			},
+			want: sliceProgress{updated: 0, updating: 2},
+		},
+		{
+			name: "single slice default steady state",
+			ds:   makeDS(0, nil), // Nil spec.slices defaults to 1.
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				return pair(ds, "0", "v2", 2, 2)
+			},
+			want: sliceProgress{updated: 1, updating: 0},
+		},
+		{
+			name: "single slice rollout",
+			ds:   makeDS(1, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				return append(pair(ds, "0", "v1", 1, 1), pair(ds, "0", "v2", 1, 1)...)
+			},
+			want: sliceProgress{updated: 0, updating: 1},
+		},
+		{
+			name: "out-of-range and invalid slice labels are ignored",
+			ds:   makeDS(2, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, pair(ds, "0", "v2", 2, 2)...)
+				all = append(all, pair(ds, "1", "v1", 2, 2)...)
+				// Out-of-range slices must not inflate updatedSlices or updatingSlices.
+				all = append(all, pair(ds, "2", "v2", 2, 2)...)
+				all = append(all, pair(ds, "3", "v1", 1, 1)...)
+				all = append(all, pair(ds, "3", "v2", 1, 1)...)
+				all = append(all, pair(ds, "-1", "v2", 2, 2)...)
+				all = append(all, pair(ds, "bad", "v2", 2, 2)...)
+				return all
+			},
+			want: sliceProgress{updated: 1, updating: 0},
+		},
+		{
+			name: "removed role still live on old revision keeps slice updating",
+			ds:   makeDS(1, nil),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				return append(pair(ds, "0", "v2", 2, 2), servingLWS(ds, "encode", "0", "v1", 1, 1))
+			},
+			want: sliceProgress{updated: 0, updating: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := countSliceProgress(tc.ds, []string{"prefill", "decode"}, "v2", tc.workloads(tc.ds))
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestUpdateStatusPublishesSliceProgressAndTargetRevision(t *testing.T) {
+	ds := newDSWithRoles("ds", staticRole("prefill"), staticRole("decode"))
+	ds.Spec.Slices = ptr.To[int32](3)
+	ds.Generation = 1
+
+	base := newTestClient(ds)
+	key := client.ObjectKeyFromObject(ds)
+	writes := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			return c.SubResource(subresource).Update(ctx, obj, opts...)
+		},
+	})
+	r := newTestReconciler(c)
+	desired := map[string]int{"prefill": 2, "decode": 2}
+	roles := []string{"prefill", "decode"}
+
+	update := func(revision string) {
+		t.Helper()
+		require.NoError(t, base.Get(t.Context(), key, ds))
+		require.NoError(t, r.updateStatus(t.Context(), ds, roles, revision, desired, nil, ptr.To(false), ""))
+		require.NoError(t, base.Get(t.Context(), key, ds))
+	}
+
+	// Initial creation: targetRevision is populated; empty slices do not count as updated.
+	// Zero counts stay serialized so kubectl print columns render 0 instead of blank cells.
+	update("rev-a")
+	assert.Equal(t, "rev-a", ds.Status.TargetRevision)
+	assert.EqualValues(t, 0, ds.Status.UpdatedSlices)
+	assert.EqualValues(t, 0, ds.Status.UpdatingSlices)
+	rawStatus, err := json.Marshal(ds.Status)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawStatus), `"updatedSlices":0`)
+	assert.Contains(t, string(rawStatus), `"updatingSlices":0`)
+	assert.Equal(t, 1, writes)
+
+	// Unchanged status must not issue a redundant status write.
+	update("rev-a")
+	assert.Equal(t, 1, writes)
+
+	// TargetRevision change alone triggers a status write.
+	update("rev-b")
+	assert.Equal(t, "rev-b", ds.Status.TargetRevision)
+	assert.Equal(t, 2, writes)
+
+	// Mixed rollout: slice 0 updated, slice 1 updating, slice 2 waiting.
+	for _, lws := range []*leaderworkersetv1.LeaderWorkerSet{
+		servingLWS(ds, "prefill", "0", "rev-b", 2, 2),
+		servingLWS(ds, "decode", "0", "rev-b", 2, 2),
+		servingLWS(ds, "prefill", "1", "rev-a", 1, 1),
+		servingLWS(ds, "decode", "1", "rev-a", 1, 1),
+		servingLWS(ds, "prefill", "1", "rev-b", 1, 1),
+		servingLWS(ds, "decode", "1", "rev-b", 1, 1),
+		servingLWS(ds, "prefill", "2", "rev-a", 2, 2),
+		servingLWS(ds, "decode", "2", "rev-a", 2, 2),
+	} {
+		require.NoError(t, base.Create(t.Context(), lws))
+	}
+	update("rev-b")
+	assert.Equal(t, "rev-b", ds.Status.TargetRevision)
+	assert.EqualValues(t, 1, ds.Status.UpdatedSlices)
+	assert.EqualValues(t, 1, ds.Status.UpdatingSlices)
+	assert.Equal(t, 3, writes)
+
+	// No-op write check after mixed state.
+	update("rev-b")
+	assert.Equal(t, 3, writes)
+}
+
+func TestReconcileSettledSlicesCanaryReportsSliceProgress(t *testing.T) {
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{})
+	ds.Spec.Slices = ptr.To[int32](4)
+	ds.Annotations = map[string]string{disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion}
+	setCanaryPercent(ds, 25)
+	ds.Spec.RolloutStrategy.Canary.Dimension = disaggregatedsetv1.CanaryDimensionSlices
+	for i := range ds.Spec.Roles {
+		ds.Spec.Roles[i].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers = []corev1.Container{{Name: "worker", Image: "v2"}}
+	}
+
+	objects := []client.Object{ds}
+	for slice := range 4 {
+		for _, role := range testRoleNames() {
+			lws := revisionLWS("stable", role, 2, 2, time.Unix(1, 0), 2)
+			lws.Name = fmt.Sprintf("test-%d-stable-%s", slice, role)
+			lws.UID = types.UID(lws.Name)
+			lws.Labels[disaggregatedsetv1.SliceLabelKey] = strconv.Itoa(slice)
+			objects = append(objects, lws)
+		}
+	}
+
+	c := newTestClient(objects...)
+	r := newTestReconciler(c)
+	r.Record = &events.FakeRecorder{}
+	key := client.ObjectKeyFromObject(ds)
+	target := disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds)
+
+	settled := false
+	for range 50 {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+		require.NoError(t, err)
+		settled = advanceCanaryReadiness(t, c, func(lws *leaderworkersetv1.LeaderWorkerSet) int32 {
+			slice, err := strconv.Atoi(lws.Labels[disaggregatedsetv1.SliceLabelKey])
+			require.NoError(t, err)
+			if lws.Labels[disaggregatedsetv1.RevisionLabelKey] == "stable" {
+				if slice == 0 {
+					return 0
+				}
+				return 2
+			}
+			lws.Status.UpdatedReplicas = getLWSReplicas(lws)
+			if slice == 0 {
+				return 2
+			}
+			return 0
+		})
+		if settled {
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			break
+		}
+	}
+	require.True(t, settled)
+	require.NoError(t, c.Get(t.Context(), key, ds))
+	assert.Equal(t, target, ds.Status.TargetRevision)
+	assert.EqualValues(t, 1, ds.Status.UpdatedSlices)
+	assert.EqualValues(t, 0, ds.Status.UpdatingSlices)
+	require.NotNil(t, ds.Status.Canary)
+	assert.True(t, ds.Status.Canary.Settled)
 }

@@ -47,10 +47,11 @@ import (
 // settled at the canary percentage in this reconcile. Nil means observation
 // is pending, so only an unchanged, previously verified hold can be retained.
 func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int, scalers map[string]*disaggregatedsetv1.DisaggregatedSetRoleScaler, canaryHeld *bool, canaryMessage string) error {
-	roleStatuses, assigned, canary, err := r.LWSManager.collectRoleStatuses(ctx, ds, roleNames, revision, desiredReplicasByRole)
+	observed, err := r.LWSManager.collectRoleStatuses(ctx, ds, roleNames, revision, desiredReplicasByRole)
 	if err != nil {
 		return err
 	}
+	roleStatuses, assigned, canary, progress := observed.roles, observed.assigned, observed.canary, observed.sliceProgress
 	// Availability is judged against the published targets, so set them first.
 	sliceCount := disaggregatedsetutils.GetSlices(ds)
 	setDesiredReplicas(roleStatuses, desiredReplicasByRole, sliceCount)
@@ -85,6 +86,18 @@ func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disag
 	holdStarted := condition.Reason == reasonCanaryHeld && progressingReason(ds) != reasonCanaryHeld
 	changed = setDisaggregatedSetCondition(ds, condition) || changed
 	changed = setDisaggregatedSetCondition(ds, minimumReplicasAvailableCondition(ds, roleStatuses)) || changed
+	if ds.Status.TargetRevision != revision {
+		ds.Status.TargetRevision = revision
+		changed = true
+	}
+	if ds.Status.UpdatedSlices != progress.updated {
+		ds.Status.UpdatedSlices = progress.updated
+		changed = true
+	}
+	if ds.Status.UpdatingSlices != progress.updating {
+		ds.Status.UpdatingSlices = progress.updating
+		changed = true
+	}
 	if ds.Status.ObservedGeneration != ds.Generation {
 		ds.Status.ObservedGeneration = ds.Generation
 		changed = true
@@ -151,13 +164,25 @@ func (r *DisaggregatedSetReconciler) publishStatus(ctx context.Context, ds *disa
 	return nil
 }
 
+type sliceProgress struct {
+	updated  int32
+	updating int32
+}
+
+type observedStatus struct {
+	roles         []disaggregatedsetv1.RoleStatus
+	assigned      bool
+	canary        *disaggregatedsetv1.DisaggregatedSetCanaryStatus
+	sliceProgress sliceProgress
+}
+
 // collectRoleStatuses aggregates all slices and revisions. Only current roles
 // and children are published, in spec order; removed children still count toward
 // their parent's total while their old groups drain.
-func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int) ([]disaggregatedsetv1.RoleStatus, bool, *disaggregatedsetv1.DisaggregatedSetCanaryStatus, error) {
+func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int) (observedStatus, error) {
 	all, err := m.ListAll(ctx, ds, "")
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("failed to list LWS for status: %w", err)
+		return observedStatus{}, fmt.Errorf("failed to list LWS for status: %w", err)
 	}
 	byRole := make(map[string][]*leaderworkersetv1.LeaderWorkerSet)
 	for _, lws := range all {
@@ -176,7 +201,7 @@ func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *di
 			var assigned bool
 			status, assigned, err = m.subRoleStatus(ctx, config, workloads, revision, capacity)
 			if err != nil {
-				return nil, false, nil, err
+				return observedStatus{}, err
 			}
 			allAssigned = allAssigned && assigned
 		} else {
@@ -187,7 +212,7 @@ func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *di
 					status.UpdatedReplicas += lws.Status.UpdatedReplicas
 				}
 				if err := m.observeServingLayout(ctx, capacity, lws, role, revision); err != nil {
-					return nil, false, nil, err
+					return observedStatus{}, err
 				}
 			}
 		}
@@ -198,13 +223,119 @@ func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *di
 	for role, workloads := range byRole {
 		for _, lws := range workloads {
 			if err := m.observeServingLayout(ctx, capacity, lws, role, revision); err != nil {
-				return nil, false, nil, err
+				return observedStatus{}, err
 			}
 		}
 	}
 	capacity.requireTargets(ds, revision, desiredReplicasByRole, all)
 	capacity.setAvailableReplicas(statuses)
-	return statuses, allAssigned, observedCanaryStatus(ds, revision, all), nil
+	return observedStatus{
+		roles:         statuses,
+		assigned:      allAssigned,
+		canary:        observedCanaryStatus(ds, revision, all),
+		sliceProgress: countSliceProgress(ds, roleNames, revision, all),
+	}, nil
+}
+
+// countSliceProgress classifies each slice in [0, spec.slices) into updated,
+// updating, or waiting (the remainder) from the already-listed owned workloads.
+// It ignores terminating workloads and slices outside [0, spec.slices).
+//
+// A slice counts as updated when every current role has a live target-revision
+// LeaderWorkerSet and no active old-revision LeaderWorkerSet remains. During a
+// partial canary, cleanupDrainedLWS retains zero-replica canary-stable baseline
+// workloads even after a slice converges on the target revision, so those
+// workloads do not block updatedSlices. Outside a partial canary, a retained
+// zero-replica old workload keeps the rollout active until the target becomes
+// Ready and cleanup deletes it, so that slice stays in updatingSlices.
+//
+// A slice counts as updating when it holds at least two active old revisions,
+// or holds an active old revision alongside target-revision activity. During a
+// partial canary, ensureDesiredRevision creates zero-replica target workloads
+// on unselected and 0% slices too, so only positive target replicas count as
+// target-revision activity while a partial canary is configured.
+func countSliceProgress(
+	ds *disaggregatedsetv1.DisaggregatedSet,
+	roleNames []string,
+	targetRevision string,
+	all []*leaderworkersetv1.LeaderWorkerSet,
+) sliceProgress {
+	sliceCount := int(disaggregatedsetutils.GetSlices(ds))
+	roleCount := len(roleNames)
+	if sliceCount <= 0 || roleCount == 0 {
+		return sliceProgress{}
+	}
+
+	_, partialCanary := canaryPercent(ds)
+
+	type sliceState struct {
+		targetRoleCount   int
+		hasAnyTarget      bool
+		hasPositiveTarget bool
+		hasActiveOld      bool
+		firstActiveOldRev string
+		multipleActiveOld bool
+	}
+	states := make([]sliceState, sliceCount)
+	seenTargetRoles := make([]bool, sliceCount*roleCount)
+
+	for _, lws := range all {
+		if !lws.DeletionTimestamp.IsZero() {
+			continue
+		}
+		sliceIdx, err := strconv.Atoi(lws.Labels[disaggregatedsetv1.SliceLabelKey])
+		if err != nil || sliceIdx < 0 || sliceIdx >= sliceCount {
+			continue
+		}
+		st := &states[sliceIdx]
+		rev := lws.Labels[disaggregatedsetv1.RevisionLabelKey]
+		replicas := getLWSReplicas(lws)
+
+		if rev == targetRevision {
+			st.hasAnyTarget = true
+			if replicas > 0 {
+				st.hasPositiveTarget = true
+			}
+			if idx := slices.Index(roleNames, lws.Labels[disaggregatedsetv1.RoleLabelKey]); idx >= 0 {
+				offset := sliceIdx*roleCount + idx
+				if !seenTargetRoles[offset] {
+					seenTargetRoles[offset] = true
+					st.targetRoleCount++
+				}
+			}
+			continue
+		}
+
+		// Zero-replica canary-stable baseline workloads stay retained during a
+		// partial canary even after a slice settles on the target revision.
+		// Wait until status.replicas also reaches zero so terminating baseline
+		// Pods keep the slice in updatingSlices until they exit.
+		if partialCanary && replicas == 0 && lws.Status.Replicas == 0 && lws.Annotations[canaryStableAnnotation] == "true" {
+			continue
+		}
+		if !st.hasActiveOld {
+			st.hasActiveOld = true
+			st.firstActiveOldRev = rev
+		} else if st.firstActiveOldRev != rev {
+			st.multipleActiveOld = true
+		}
+	}
+
+	var progress sliceProgress
+	for i := range states {
+		st := &states[i]
+		if !st.hasActiveOld {
+			if st.targetRoleCount == roleCount {
+				progress.updated++
+			}
+			continue
+		}
+		targetActive := st.hasPositiveTarget || (!partialCanary && st.hasAnyTarget)
+		if st.multipleActiveOld || targetActive {
+			progress.updating++
+		}
+	}
+	return progress
 }
 
 // Reuse the owned LWS list already read for role counts. Only published markers
