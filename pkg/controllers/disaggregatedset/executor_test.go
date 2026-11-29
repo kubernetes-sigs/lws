@@ -156,9 +156,10 @@ func buildTestLWS(name, namespace, role, revision string) *wrappers.LeaderWorker
 		OwnerReference(testDSOwnerRef)
 }
 
-func revisionLWS(revision, role string, replicas, ready int32, createdAt time.Time, initial ...int32) *leaderworkersetv1.LeaderWorkerSet {
-	lws := buildTestLWS(fmt.Sprintf("test-0-%s-%s", revision, role), testNamespace, role, revision).
+func sliceRevisionLWS(slice int, revision, role string, replicas, ready int32, createdAt time.Time, initial ...int32) *leaderworkersetv1.LeaderWorkerSet {
+	lws := buildTestLWS(fmt.Sprintf("test-%d-%s-%s", slice, revision, role), testNamespace, role, revision).
 		Replica(int(replicas)).StatusReplicas(replicas).ReadyReplicas(ready).CreationTimestamp(createdAt).Obj()
+	lws.Labels[disaggregatedsetv1.SliceLabelKey] = strconv.Itoa(slice)
 	lws.UID = types.UID(lws.Name)
 	if len(initial) > 0 {
 		setInitialReplicasAnnotation(lws, int(initial[0]))
@@ -166,12 +167,20 @@ func revisionLWS(revision, role string, replicas, ready int32, createdAt time.Ti
 	return lws
 }
 
-func revisionLWSObjects(revision string, replicas, ready, initial [2]int32, createdAt time.Time) []client.Object {
+func revisionLWS(revision, role string, replicas, ready int32, createdAt time.Time, initial ...int32) *leaderworkersetv1.LeaderWorkerSet {
+	return sliceRevisionLWS(0, revision, role, replicas, ready, createdAt, initial...)
+}
+
+func sliceRevisionLWSObjects(slice int, revision string, replicas, ready, initial [2]int32, createdAt time.Time) []client.Object {
 	objects := make([]client.Object, 0, len(testRoleNames()))
 	for i, role := range testRoleNames() {
-		objects = append(objects, revisionLWS(revision, role, replicas[i], ready[i], createdAt, initial[i]))
+		objects = append(objects, sliceRevisionLWS(slice, revision, role, replicas[i], ready[i], createdAt, initial[i]))
 	}
 	return objects
+}
+
+func revisionLWSObjects(revision string, replicas, ready, initial [2]int32, createdAt time.Time) []client.Object {
+	return sliceRevisionLWSObjects(0, revision, replicas, ready, initial, createdAt)
 }
 
 func podWithSchedulingCondition(
@@ -336,7 +345,7 @@ func reconcileExistingForTest(
 	require.NoError(t, err)
 	require.NotNil(t, target)
 	result, complete, err := executor.reconcileExistingRollout(
-		context.Background(), ds, old, *target, resolveDesiredReplicasByRole(ds, nil))
+		context.Background(), ds, 0, old, *target, resolveDesiredReplicasByRole(ds, nil))
 	require.NoError(t, err)
 	return result, complete
 }
@@ -557,7 +566,7 @@ func TestDisjointSurplusReconcileUsesGuardedTargetOnlyWrites(t *testing.T) {
 				oldRevisions, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "new")
 				require.NoError(t, err)
 				require.NotNil(t, target)
-				result, complete, err := executor.reconcileExistingRollout(t.Context(), ds, oldRevisions, *target,
+				result, complete, err := executor.reconcileExistingRollout(t.Context(), ds, 0, oldRevisions, *target,
 					map[string]int{testRolePrefill: 2, testRoleDecode: 2})
 				if concurrentWrite && attempt == 0 {
 					require.NoError(t, err, "the raced scale should requeue without an error")
@@ -1170,7 +1179,7 @@ func TestReconcileExistingRolloutDoesNotReuseReadyCapacityFromPendingDrain(t *te
 		require.NoError(t, err)
 		require.NotNil(t, currentRevision)
 		_, complete, err := executor.reconcileExistingRollout(
-			ctx, ds, oldRevisions, *currentRevision, map[string]int{testRolePrefill: 6},
+			ctx, ds, 0, oldRevisions, *currentRevision, map[string]int{testRolePrefill: 6},
 		)
 		require.NoError(t, err)
 		assert.False(t, complete)
@@ -1336,6 +1345,7 @@ func TestReconcileExistingRolloutBootstrapsThenWaitsForReadiness(t *testing.T) {
 	assert.Contains(t, eventsSeen, EventReasonScalingUp)
 	assert.Contains(t, eventsSeen, EventReasonBootstrapSurge)
 	assert.Contains(t, eventsSeen, testRolePrefill)
+	assert.Contains(t, eventsSeen, "for slice 0")
 	assert.NotContains(t, eventsSeen, EventReasonRevisionDrainBlocked)
 
 	// The emergency replica exists but is not Ready. Even immediate repeated
@@ -1347,7 +1357,9 @@ func TestReconcileExistingRolloutBootstrapsThenWaitsForReadiness(t *testing.T) {
 		assertRevisionReplicas(t, fakeClient, "hashB", [2]int32{2, 4})
 		assertRevisionReplicas(t, fakeClient, "hashC", [2]int32{1, 1})
 		require.Len(t, recorder.Events, 1)
-		assert.Contains(t, <-recorder.Events, EventReasonRevisionDrainBlocked)
+		event := <-recorder.Events
+		assert.Contains(t, event, EventReasonRevisionDrainBlocked)
+		assert.Contains(t, event, "Waiting to retire an old revision for slice 0:")
 	}
 }
 
@@ -1364,6 +1376,7 @@ func TestReconcileExistingRolloutBootstrapsPastOccupiedSurge(t *testing.T) {
 	eventsSeen := (<-recorder.Events) + (<-recorder.Events)
 	assert.Contains(t, eventsSeen, EventReasonBootstrapSurge)
 	assert.Contains(t, eventsSeen, testRolePrefill)
+	assert.Contains(t, eventsSeen, "for slice 0")
 }
 
 func TestReconcileExistingRolloutReleasesCapacityForUnschedulableBootstrap(t *testing.T) {
@@ -1415,6 +1428,7 @@ func TestReconcileExistingRolloutReleasesCapacityForUnschedulableBootstrap(t *te
 	}
 	assert.Contains(t, eventsSeen, EventReasonAvailabilityFallback)
 	assert.Contains(t, eventsSeen, testRolePrefill)
+	assert.Contains(t, eventsSeen, "while retiring revision hashB for slice 0")
 }
 
 func TestPodIsPersistentlyUnschedulable(t *testing.T) {
@@ -2116,7 +2130,7 @@ func TestExternalScaleDownPersistsClampedRolloutTarget(t *testing.T) {
 	}
 
 	_, _, err := executor.reconcileExistingRollout(
-		ctx, ds, old, target, map[string]int{testRolePrefill: 1},
+		ctx, ds, 0, old, target, map[string]int{testRolePrefill: 1},
 	)
 	require.NoError(t, err)
 
@@ -2154,7 +2168,7 @@ func TestCanaryGitRevertPreservesDeferredTarget(t *testing.T) {
 				wantTarget, wantOld = 2, 0
 			}
 			require.Equal(t, RoleReplicaState{wantTarget}, inputs.targetReplicas)
-			_, _, err = executor.reconcileExistingRollout(t.Context(), ds, old, *target, desired)
+			_, _, err = executor.reconcileExistingRollout(t.Context(), ds, 0, old, *target, desired)
 			require.NoError(t, err)
 			require.Equal(t, wantOld, getTestLWSReplicas(c, testNamespace, b.Name))
 		})
@@ -3117,7 +3131,7 @@ func TestSubRoleMigrationFromOrdinaryToOrdinal(t *testing.T) {
 			executor := newTestExecutor(f.manager.client)
 			executor.LWSManager = f.manager
 			for range 2 {
-				result, complete, err := executor.reconcileExistingRollout(t.Context(), f.ds, disaggregatedsetutils.RevisionRolesList{oldRevision()}, f.revision("target"), desired)
+				result, complete, err := executor.reconcileExistingRollout(t.Context(), f.ds, 0, disaggregatedsetutils.RevisionRolesList{oldRevision()}, f.revision("target"), desired)
 				require.NoError(t, err)
 				require.False(t, complete, "an unready target must not complete the rollout")
 				require.Positive(t, result.RequeueAfter)
@@ -3129,7 +3143,7 @@ func TestSubRoleMigrationFromOrdinaryToOrdinal(t *testing.T) {
 			}
 			complete := false
 			for range 2 {
-				_, complete, err = executor.reconcileExistingRollout(t.Context(), f.ds, disaggregatedsetutils.RevisionRolesList{oldRevision()}, f.revision("target"), desired)
+				_, complete, err = executor.reconcileExistingRollout(t.Context(), f.ds, 0, disaggregatedsetutils.RevisionRolesList{oldRevision()}, f.revision("target"), desired)
 				require.NoError(t, err)
 			}
 			require.True(t, complete)
@@ -3522,7 +3536,7 @@ func TestSubRolePendingBarrierResumesEveryAcceptedAssignment(t *testing.T) {
 	require.NoError(t, blocked.manager.client.Status().Update(t.Context(), leader))
 	executor := newTestExecutor(blocked.manager.client)
 	for range 3 {
-		result, complete, err := executor.reconcileExistingRollout(t.Context(), blocked.ds,
+		result, complete, err := executor.reconcileExistingRollout(t.Context(), blocked.ds, 0,
 			disaggregatedsetutils.RevisionRolesList{blocked.revision("blocked"), healthy.revision("healthy")}, target.revision("target"), map[string]int{"model/a": 2, "model/b": 3})
 		require.NoError(t, err)
 		require.False(t, complete)
@@ -5066,7 +5080,7 @@ func TestSubRoleRolloutAppliesEveryParent(t *testing.T) {
 			step := ComputeNextStep(state)
 			require.NotNil(t, step)
 			require.Equal(t, tc.bootstrap, step.Kind == BootstrapSurgeStep)
-			err := executor.applyRolloutStep(t.Context(), old[0].ds, subRoleParentRevision(target), rolloutInputs{allRoleNames: []string{"prefill/pool", "decode/pool"}}, subRoleParentRevision(old), state, step)
+			err := executor.applyRolloutStep(t.Context(), old[0].ds, 0, subRoleParentRevision(target), rolloutInputs{allRoleNames: []string{"prefill/pool", "decode/pool"}}, subRoleParentRevision(old), state, step)
 			require.NoError(t, err)
 			for i := range target {
 				require.EqualValues(t, step.New[i], getLWSReplicas(target[i].observe().LWS), "accept both parents before waiting")
@@ -5088,6 +5102,9 @@ func TestSubRoleRolloutAppliesEveryParent(t *testing.T) {
 				}
 			}
 			require.Equal(t, tc.bootstrap, strings.Contains(emitted, EventReasonBootstrapSurge), "accepted bootstrap growth must be observable")
+			if tc.bootstrap {
+				require.Contains(t, emitted, "for slice 0")
+			}
 		})
 	}
 }
@@ -5103,7 +5120,7 @@ func TestSubRoleRolloutStopsOnFailedSiblingWrite(t *testing.T) {
 		},
 	})
 	state := rolloutState([]int{2, 2}, []int{2, 2}, []int{2, 2}, nil, nil, []int{0, 0}, []int{0, 0}, []int{2, 2}, configs([]int{1, 1}, []int{1, 1}))
-	err := executor.applyRolloutStep(t.Context(), old[0].ds, subRoleParentRevision(target), rolloutInputs{allRoleNames: []string{"prefill/pool", "decode/pool"}}, subRoleParentRevision(old), state, ComputeNextStep(state))
+	err := executor.applyRolloutStep(t.Context(), old[0].ds, 0, subRoleParentRevision(target), rolloutInputs{allRoleNames: []string{"prefill/pool", "decode/pool"}}, subRoleParentRevision(old), state, ComputeNextStep(state))
 	require.ErrorContains(t, err, "injected sibling write failure")
 	require.EqualValues(t, 1, getLWSReplicas(target[0].observe().LWS))
 	require.Zero(t, getLWSReplicas(target[1].observe().LWS))
@@ -5200,4 +5217,125 @@ func TestCurrentRevisionKeepsEarliestSubRoleRequeue(t *testing.T) {
 	result, err := r.reconcileCurrentRevision(t.Context(), f.ds, 0, "current", current, desired)
 	require.NoError(t, err)
 	require.Equal(t, time.Second, result.RequeueAfter, "ordinary pending work retries before the longer timer")
+}
+
+func TestRolloutEventsIncludeSliceIndex(t *testing.T) {
+	t.Parallel()
+
+	drainEvents := func(recorder *events.FakeRecorder) []string {
+		var out []string
+		for len(recorder.Events) > 0 {
+			out = append(out, <-recorder.Events)
+		}
+		return out
+	}
+
+	for _, sliceCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("started and completed slices=%d", sliceCount), func(t *testing.T) {
+			t.Parallel()
+			ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0})
+			ds.Annotations = map[string]string{
+				disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion,
+			}
+			ds.Spec.Slices = ptr.To(int32(sliceCount))
+			targetRevision := disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds)
+
+			createdAt := time.Now()
+			objects := []client.Object{ds}
+			for slice := range sliceCount {
+				objects = append(objects, sliceRevisionLWSObjects(slice, "oldrev", [2]int32{2, 2}, [2]int32{2, 2}, [2]int32{2, 2}, createdAt)...)
+			}
+			fakeClient := newTestClient(objects...)
+			reconciler := newTestReconciler(fakeClient)
+			recorder := reconciler.Record.(*events.FakeRecorder)
+
+			var allEvents []string
+			completed := false
+			for range 20 {
+				result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+				require.NoError(t, err)
+				allEvents = append(allEvents, drainEvents(recorder)...)
+				simulateAllReady(fakeClient)
+				if result.RequeueAfter == 0 {
+					completed = true
+					break
+				}
+			}
+			require.True(t, completed, "rollout should complete for all slices")
+
+			joined := strings.Join(allEvents, "\n")
+			assert.Equal(t, sliceCount, strings.Count(joined, EventReasonRollingUpdateStarted))
+			assert.Equal(t, sliceCount, strings.Count(joined, EventReasonRollingUpdateCompleted))
+			for slice := range sliceCount {
+				assert.Contains(t, joined, fmt.Sprintf("%s Started rolling update to revision %s for slice %d", EventReasonRollingUpdateStarted, targetRevision, slice))
+				assert.Contains(t, joined, fmt.Sprintf("%s Completed rolling update to revision %s for slice %d", EventReasonRollingUpdateCompleted, targetRevision, slice))
+			}
+		})
+	}
+
+	t.Run("bootstrap surge, drain blocked, and availability fallback across slices", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 4}, [2]int{1, 1}, [2]int{0, 0})
+		ds.Spec.Slices = ptr.To(int32(2))
+		createdAt := time.Now()
+		initial := [2]int32{1, 4}
+
+		var objects []client.Object
+		for slice := range 2 {
+			objects = append(objects, sliceRevisionLWSObjects(slice, "hashA", [2]int32{1, 3}, [2]int32{1, 3}, initial, createdAt)...)
+			objects = append(objects, sliceRevisionLWSObjects(slice, "hashB", [2]int32{1, 1}, [2]int32{1, 1}, initial, createdAt.Add(time.Hour))...)
+			objects = append(objects, sliceRevisionLWSObjects(slice, "hashC", [2]int32{0, 1}, [2]int32{0, 1}, initial, createdAt.Add(2*time.Hour))...)
+		}
+		fakeClient := newTestClient(objects...)
+		recorder := events.NewFakeRecorder(100)
+		executor := &RollingUpdateExecutor{LWSManager: newTestLWSManager(fakeClient), Record: recorder}
+		desired := resolveDesiredReplicasByRole(ds, nil)
+
+		reconcileSlice := func(slice int) {
+			t.Helper()
+			old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, slice, "hashC")
+			require.NoError(t, err)
+			require.NotNil(t, target)
+			_, complete, err := executor.ReconcileRevisionTransition(t.Context(), ds, slice, "hashC", old, target, desired)
+			require.NoError(t, err)
+			require.False(t, complete)
+		}
+
+		for slice := range 2 {
+			// Step 1: occupied surge triggers BootstrapSurge for this slice.
+			reconcileSlice(slice)
+			bootstrapEvents := strings.Join(drainEvents(recorder), "\n")
+			assert.Contains(t, bootstrapEvents, fmt.Sprintf("%s Created one bootstrap replica for roles [prefill] without a free maxSurge slot to preserve revision completeness for slice %d", EventReasonBootstrapSurge, slice))
+			if slice > 0 {
+				assert.NotContains(t, bootstrapEvents, "for slice 0")
+			}
+
+			// Step 2: retry while unready triggers RevisionDrainBlocked for this slice.
+			reconcileSlice(slice)
+			blockedEvents := strings.Join(drainEvents(recorder), "\n")
+			assert.Contains(t, blockedEvents, fmt.Sprintf("%s Waiting to retire an old revision for slice %d: no feasible replica change is currently available within the rollout constraints", EventReasonRevisionDrainBlocked, slice))
+			if slice > 0 {
+				assert.NotContains(t, blockedEvents, "for slice 0")
+			}
+
+			// Step 3: persistently Unschedulable target Pod triggers AvailabilityFallback for this slice.
+			pod := podWithSchedulingCondition(
+				corev1.PodPending,
+				corev1.ConditionFalse,
+				corev1.PodReasonUnschedulable,
+				metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)),
+			)
+			pod.Name = fmt.Sprintf("hash-c-prefill-slice-%d", slice)
+			pod.Namespace = testNamespace
+			pod.Labels = map[string]string{leaderworkersetv1.SetNameLabelKey: fmt.Sprintf("test-%d-hashC-prefill", slice)}
+			require.NoError(t, fakeClient.Create(t.Context(), pod))
+
+			reconcileSlice(slice)
+			fallbackEvents := strings.Join(drainEvents(recorder), "\n")
+			assert.Contains(t, fallbackEvents, fmt.Sprintf("%s Temporarily relaxed availability by at most one replica per role while retiring revision hashB for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles [prefill]", EventReasonAvailabilityFallback, slice))
+			if slice > 0 {
+				assert.NotContains(t, fallbackEvents, "for slice 0")
+			}
+		}
+	})
 }

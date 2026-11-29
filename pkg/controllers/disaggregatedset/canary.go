@@ -312,7 +312,7 @@ func canaryRoleLayout(state *RolloutState) {
 // before the current target. The ordinary forward planner handles promotion,
 // including B -> C while A keeps its own share.
 func (executor *RollingUpdateExecutor) reconcileCanaryRestoration(
-	ctx context.Context, ds *disaggv1.DisaggregatedSet,
+	ctx context.Context, ds *disaggv1.DisaggregatedSet, slice int,
 	old disaggutils.RevisionRolesList, target disaggutils.RevisionRoles,
 	desired map[string]int, inputs rolloutInputs,
 ) (ctrl.Result, bool, error) {
@@ -401,7 +401,7 @@ func (executor *RollingUpdateExecutor) reconcileCanaryRestoration(
 		// forward planner find any safe progress while its other roles load.
 		return ctrl.Result{}, false, nil
 	}
-	return ctrl.Result{RequeueAfter: time.Second}, true, executor.applyCanaryRestoration(ctx, ds, selected, stable, inputs, selectedState, selectedStep)
+	return ctrl.Result{RequeueAfter: time.Second}, true, executor.applyCanaryRestoration(ctx, ds, slice, selected, stable, inputs, selectedState, selectedStep)
 }
 
 // Reverse direction using concrete revisions: A grows, one canary drains, and
@@ -439,7 +439,7 @@ func canaryRestorationStep(state RolloutState) *UpdateStep {
 	return step
 }
 
-func (executor *RollingUpdateExecutor) applyCanaryRestoration(ctx context.Context, ds *disaggv1.DisaggregatedSet, draining, growing disaggutils.RevisionRoles, inputs rolloutInputs, state RolloutState, step *UpdateStep) error {
+func (executor *RollingUpdateExecutor) applyCanaryRestoration(ctx context.Context, ds *disaggv1.DisaggregatedSet, slice int, draining, growing disaggutils.RevisionRoles, inputs rolloutInputs, state RolloutState, step *UpdateStep) error {
 	if err := validateUpdateStep(state, step); err != nil {
 		return fmt.Errorf("invalid canary restoration step: %w", err)
 	}
@@ -449,14 +449,14 @@ func (executor *RollingUpdateExecutor) applyCanaryRestoration(ctx context.Contex
 	}
 	if step.Kind == BootstrapSurgeStep {
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, state, step)
-		executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v while restoring the stable canary share", roles)
+		executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v while restoring the stable canary share for slice %d", roles, slice)
 	}
 	if err := executor.scaleRevision(ctx, ds, draining, inputs.allRoleNames, step.Past, scaleDown); err != nil {
 		return err
 	}
 	if step.Kind == UnavailableFallbackStep {
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, state, step)
-		executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s to release excess bootstrap capacity for scheduler-unschedulable stable roles %v", draining.Revision, roles)
+		executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable stable roles %v", draining.Revision, slice, roles)
 	}
 	return nil
 }
