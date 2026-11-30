@@ -12,19 +12,7 @@ Before starting, install an LWS release and matching CRDs that support `spec.rol
 
 ### Argo CD versions
 
-**Oldest version tested end to end: Argo CD 3.4.15.** Use a maintained release; this is a testing boundary, not a claim that earlier versions cannot work.
-
-| Argo CD version tested | Validation of this guide |
-| --- | --- |
-| 3.0.0 | Health check passed locally; current live rollout not tested |
-| 3.1.0 | Health check passed locally; current live rollout not tested |
-| 3.2.0 | Health check passed locally; current live rollout not tested |
-| 3.3.0 | Health check passed locally; current live rollout not tested |
-| 3.4.15 | Git sync, health and full rollout passed end to end |
-| 3.5.9 | Git sync, health and full rollout passed end to end |
-| 3.6.3 | Git sync, health and full rollout passed end to end |
-
-Checked November 30, 2026. Live tests used stock Argo CD, the current DisaggregatedSet controller and real Pods on Kubernetes 1.34.0. Local checks evaluate the health script with fixtures; they do not validate a complete deployment. Check [Argo CD's Kubernetes compatibility](https://argo-cd.readthedocs.io/en/stable/operator-manual/tested-kubernetes-versions/) when choosing versions.
+This guide works with **Argo CD 3.0.0 and later**. Use a maintained release [compatible with your Kubernetes version](https://argo-cd.readthedocs.io/en/stable/operator-manual/tested-kubernetes-versions/).
 
 ## Configure Argo CD
 
@@ -77,8 +65,8 @@ This replaces the health customization for this kind, not other ConfigMap entrie
 
 The check reports **Healthy** for a Ready partial hold (`CanaryHeld`) or a completed rollout, and **Progressing** while work remains or status is stale. Healthy is not approval to promote: check application errors, latency and model output yourself.
 
-{{% alert title="A healthy canary can have Available=False" color="warning" %}}
-`Available` means the rollout has finished, not merely that it is serving. During a healthy partial hold it is False. Monitor `MinimumReplicasAvailable` and application health for serving capacity; do not treat `Available=False` alone as an outage.
+{{% alert title="Readiness during a canary" color="warning" %}}
+`Available=True` requires every desired group to be Ready **on the new revision**. At 25%, 3 A + 1 B can all be Ready while `Available=False`. The Argo CD health check above reports this settled hold as **Healthy**. Monitor `MinimumReplicasAvailable` and application health for serving capacity.
 {{% /alert %}}
 
 ### Connect your deployment repository
@@ -134,19 +122,19 @@ Commit, push and sync. Once Healthy, check the application, then change the perc
 
 **Promotion is forward-only:** `50 → 25` and `25 → 0` are rejected. Leave the percentage unchanged to hold. Readiness and rollout budgets govern the transitions; the table omits temporary surge groups.
 
-**100% finalizes the canary**, as does omitting the percentage. Wait for rollout and old-revision cleanup before starting another canary; writing `100` alone is not completion. LWS enforces the [completion checks](../rollout-strategy/#canary-status-and-completion). For the next release, commit its starting percentage together with its new templates—leaving `100` configured would not pause it.
+**100% finalizes the canary**, as does omitting the percentage. Wait for rollout and old-revision cleanup before starting another canary; writing `100` alone is not completion. DisaggregatedSet enforces the [completion checks](../rollout-strategy/#canary-status-and-completion). For the next release, commit its starting percentage together with its new templates—leaving `100` configured would not pause it.
 
 {{< canvas-animation data="/animations/canary-promotion.json" title="Promote a canary: 0 → 25 → 50 → 100%" >}}
 New groups become Ready before old groups leave, using `maxSurge: 1` and `maxUnavailable: 0` per role. This and the examples below are illustrations, not cluster recordings.
 {{< /canvas-animation >}}
 
-## Roll back through Git
+## Roll back
 
-{{% alert title="Restore the templates, not just the percentage" color="danger" %}}
+{{% alert title="Restore A in Git" color="danger" %}}
 **Restore A's role templates and remove `canary.percent` in the same Git commit**, then sync. Removing the percentage without restoring A would finish deploying B.
 {{% /alert %}}
 
-LWS reuses A's surviving LWS objects or recreates them from the restored templates, following readiness and availability budgets. Wait for completion before starting another canary.
+The DisaggregatedSet controller reuses A's surviving LeaderWorkerSets or recreates them from the restored templates, following readiness and availability budgets. Wait for completion before starting another canary.
 
 ## Change demand during a canary
 

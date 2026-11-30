@@ -137,7 +137,7 @@ class Scene {
 const promotion = new Scene('Promote a canary · 0 → 25 → 50 → 100%');
 const promote = (percent, a, b, action, pending = [0, 0], seconds = .75, cue = 'Wait for Ready replacements, then remove old groups.') =>
   promotion.frame({percent, counts: [a, b], ready: [a, b.map((n, i) => n - pending[i])], seconds, action, cue});
-promote(0, [4, 8], [0, 0], 'Commit templates B and the initial hold together.', [0, 0], 3, 'Argo CD applies Git; LWS keeps the requested share.');
+promote(0, [4, 8], [0, 0], 'Commit templates B and the initial hold together.', [0, 0], 3, 'Argo CD applies Git; DisaggregatedSet keeps the requested share.');
 promote(25, [4, 8], [1, 1], 'Set 25%: start B in both roles.', [1, 1], 1.5);
 promote(25, [4, 8], [1, 1], 'B becomes Ready in both roles.');
 promote(25, [3, 7], [1, 1], 'Remove the replaced A groups.');
