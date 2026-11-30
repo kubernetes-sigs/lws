@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -899,7 +900,14 @@ func TestMaxConcurrentSlicesMidRolloutDynamics(t *testing.T) {
 			cachedObjs[i] = obj.DeepCopyObject().(client.Object)
 		}
 
-		base := newTestClient(baseObjs...)
+		base := interceptor.NewClient(newTestClient(baseObjs...), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if obj.GetUID() == "" {
+					obj.SetUID(types.UID(obj.GetName()))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
 		cached := newTestClient(cachedObjs...)
 		r := newTestReconciler(base)
 		r.Record = &events.FakeRecorder{}
@@ -913,6 +921,8 @@ func TestMaxConcurrentSlicesMidRolloutDynamics(t *testing.T) {
 			}
 		}
 
+		fakeClock := clocktesting.NewFakeClock(time.Unix(100, 0))
+		r.LWSManager.clock = fakeClock
 		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
 		// Reconcile 1 (target v1): slice 1 is admitted and creates ds-1-v1-* in base,
 		// NOT YET delivered to cached!
@@ -926,8 +936,10 @@ func TestMaxConcurrentSlicesMidRolloutDynamics(t *testing.T) {
 		rev2 := setDSImage(ds, "img:v2")
 		require.NoError(t, base.Update(t.Context(), ds))
 
-		// Reconcile 2 (target v2): slice 1's uncached creation MUST reserve the 1 slot
-		// so slice 0 is NOT admitted into v2 alongside slice 1.
+		// Reconcile 2 (target v2): even after >1 minute with slice 1's creation
+		// still unobserved (NotFound in cache), the reservation must not expire
+		// and slice 0 must NOT be admitted alongside slice 1.
+		fakeClock.Step(61 * time.Second)
 		_, err = r.Reconcile(t.Context(), req)
 		require.NoError(t, err)
 		baseBySlice := lwsRevisionsBySlice(t, base)
@@ -937,6 +949,103 @@ func TestMaxConcurrentSlicesMidRolloutDynamics(t *testing.T) {
 		// Verify forget cleans up pending creates when the DS disappears.
 		r.LWSManager.pending.forget(client.ObjectKeyFromObject(ds))
 		require.Empty(t, r.LWSManager.pending.creates)
+	})
+
+	t.Run("admission snapshot includes creates cleared after initial LIST", func(t *testing.T) {
+		t.Parallel()
+		ds := newMultiSliceDS(3, [2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0}, "img:v0")
+		setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+		rev0 := disaggutils.ComputeDisaggregatedSetRevision(ds)
+
+		dsV1 := ds.DeepCopy()
+		rev1 := setDSImage(dsV1, "img:v1")
+
+		baseObjs := []client.Object{dsV1.DeepCopy()}
+		for _, role := range testRoleNames() {
+			s0 := revisionLWS(rev1, role, 2, 2, time.Unix(2, 0), 2)
+			s0.Name = disaggutils.GenerateName(ds.Name, 0, rev1, role)
+			s0.UID = types.UID(s0.Name)
+			s0.Labels[disaggv1.SliceLabelKey] = "0"
+			baseObjs = append(baseObjs, s0)
+			for _, s := range []int{1, 2} {
+				old := revisionLWS(rev0, role, 2, 2, time.Unix(1, 0), 2)
+				old.Name = disaggutils.GenerateName(ds.Name, s, rev0, role)
+				old.UID = types.UID(old.Name)
+				old.Labels[disaggv1.SliceLabelKey] = strconv.Itoa(s)
+				baseObjs = append(baseObjs, old)
+			}
+		}
+		cachedObjs := make([]client.Object, len(baseObjs))
+		for i, obj := range baseObjs {
+			cachedObjs[i] = obj.DeepCopyObject().(client.Object)
+		}
+
+		base := interceptor.NewClient(newTestClient(baseObjs...), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if obj.GetUID() == "" {
+					obj.SetUID(types.UID(obj.GetName()))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+		cached := newTestClient(cachedObjs...)
+		deliverAfterInitialList := false
+		delivered := false
+		racingReader := interceptor.NewClient(cached, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				if err != nil || !deliverAfterInitialList || delivered {
+					return err
+				}
+				if _, isLWS := list.(*leaderv1.LeaderWorkerSetList); !isLWS {
+					return nil
+				}
+				// Deliver slice 1's v1 children into the informer cache right after
+				// Reconcile's initial LIST snapshot returns, before syncMaxUnavailable
+				// calls pending.observed and clears pending.creates.
+				delivered = true
+				for _, lws := range lwsRevisionsBySlice(t, base)[1][rev1] {
+					copyObj := lws.DeepCopy()
+					copyObj.ResourceVersion = ""
+					if createErr := cached.Create(ctx, copyObj); createErr != nil {
+						return createErr
+					}
+				}
+				return nil
+			},
+		})
+
+		r := newTestReconciler(base)
+		r.Record = &events.FakeRecorder{}
+		r.LWSManager.reader = racingReader
+		r.LWSManager.pending = testPendingWrites(racingReader)
+		r.LWSManager.pending.initialized = map[types.UID]client.ObjectKey{}
+		for _, obj := range baseObjs {
+			if lws, ok := obj.(*leaderv1.LeaderWorkerSet); ok {
+				r.LWSManager.pending.initialized[lws.UID] = client.ObjectKeyFromObject(ds)
+			}
+		}
+
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
+		// Reconcile 1 (target v1): creates slice 1 v1 in base while cached lags.
+		_, err := r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		require.Contains(t, lwsRevisionsBySlice(t, base)[1], rev1)
+		require.NotContains(t, lwsRevisionsBySlice(t, cached)[1], rev1)
+
+		// Switch to v2 and deliver slice 1's v1 LWS right after initial LIST.
+		require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(ds), ds))
+		rev2 := setDSImage(ds, "img:v2")
+		require.NoError(t, base.Update(t.Context(), ds))
+		deliverAfterInitialList = true
+
+		_, err = r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		require.True(t, delivered)
+		baseBySlice := lwsRevisionsBySlice(t, base)
+		require.NotContains(t, baseBySlice[0], rev2, "slice 0 must NOT start v2 when slice 1 v1 arrived after initial LIST")
+		require.NotContains(t, baseBySlice[2], rev2, "slice 2 must NOT start v2")
+		require.Contains(t, baseBySlice[1], rev2, "slice 1 must keep the single rollout slot")
 	})
 
 	t.Run("unlimited DisaggregatedSet does not accumulate pending creates", func(t *testing.T) {
@@ -971,9 +1080,9 @@ func TestMaxConcurrentSlicesMidRolloutDynamics(t *testing.T) {
 		require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: ds.Namespace, Name: lwsName}, created))
 		require.NoError(t, r.LWSManager.deleteInForeground(t.Context(), created))
 
-		// Even immediately after deletion (well inside pendingCreateTTL), slice 1
-		// must not be falsely flagged as having a pending rollout creation.
-		pending := r.LWSManager.pending.pendingRolloutSlices(t.Context(), ds.UID, r.LWSManager.clock.Now())
+		// Immediately after deletion, slice 1 must not be falsely flagged as
+		// having a pending rollout creation.
+		pending := r.LWSManager.pending.pendingRolloutSlices(t.Context(), ds.UID)
 		require.False(t, pending.Has("1"), "deleted LWS must not retain a pending-create slot reservation")
 		require.Empty(t, r.LWSManager.pending.creates)
 	})
@@ -1573,4 +1682,182 @@ func TestMaxConcurrentSlicesHotPathAvoidsRedundantReads(t *testing.T) {
 			require.Equal(t, 1, observeCalls[name], "admitted canary LWS %s must be observed once per reconcile", name)
 		}
 	}
+}
+
+func TestMaxConcurrentSlicesDecreasingCanaryPercentPacesRestoration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Slices canary 50 to 0 restores previously selected slices one at a time", func(t *testing.T) {
+		t.Parallel()
+		for _, budget := range []struct {
+			name           string
+			surge, unavail [2]int
+		}{
+			{name: "surge=2 unavail=0", surge: [2]int{2, 2}, unavail: [2]int{0, 0}},
+			{name: "surge=0 unavail=1", surge: [2]int{0, 0}, unavail: [2]int{1, 1}},
+		} {
+			t.Run(budget.name, func(t *testing.T) {
+				t.Parallel()
+				const sliceCount = 4
+				ds := newMultiSliceDS(sliceCount, [2]int32{2, 2}, budget.surge, budget.unavail, "img:A")
+				setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+				setCanaryPercent(ds, 0)
+				ds.Spec.RolloutStrategy.Canary.Dimension = disaggv1.CanaryDimensionSlices
+				revA := disaggutils.ComputeDisaggregatedSetRevision(ds)
+				revB := setDSImage(ds, "img:B")
+
+				// Seed a settled 50% Slices canary: slices 0..1 on B=2, A=0; slices 2..3 on A=2, B=0.
+				objects := []client.Object{ds}
+				for s := range sliceCount {
+					specA, specB := int32(2), int32(0)
+					if s < 2 {
+						specA, specB = 0, 2
+					}
+					for _, role := range testRoleNames() {
+						lwsA := revisionLWS(revA, role, specA, specA, time.Unix(1, 0), 2)
+						lwsA.Name = disaggutils.GenerateName(ds.Name, s, revA, role)
+						lwsA.UID = types.UID(lwsA.Name)
+						lwsA.Labels[disaggv1.SliceLabelKey] = strconv.Itoa(s)
+						lwsA.Annotations[canaryStableAnnotation] = "true"
+						lwsA.Annotations[canaryDemandAnnotation] = `{"":2}`
+						lwsA.Status.UpdatedReplicas = specA
+						objects = append(objects, lwsA)
+
+						lwsB := revisionLWS(revB, role, specB, specB, time.Unix(2, 0), 2)
+						lwsB.Name = disaggutils.GenerateName(ds.Name, s, revB, role)
+						lwsB.UID = types.UID(lwsB.Name)
+						lwsB.Labels[disaggv1.SliceLabelKey] = strconv.Itoa(s)
+						lwsB.Status.UpdatedReplicas = specB
+						objects = append(objects, lwsB)
+					}
+				}
+
+				c := newTestClient(objects...)
+				r := newTestReconciler(c)
+				r.Record = &events.FakeRecorder{}
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
+
+				restoredOrder := []int{}
+				settled := false
+				for step := range 80 {
+					_, err := r.Reconcile(t.Context(), req)
+					require.NoError(t, err, "step %d", step)
+
+					bySlice := lwsRevisionsBySlice(t, c)
+					moving := 0
+					allSettled := true
+					for s := range sliceCount {
+						specA := getLWSReplicas(bySlice[s][revA][testRolePrefill])
+						readyA := bySlice[s][revA][testRolePrefill].Status.ReadyReplicas
+						specB := getLWSReplicas(bySlice[s][revB][testRolePrefill])
+						readyB := bySlice[s][revB][testRolePrefill].Status.ReadyReplicas
+						if s < 2 && (specA > 0 || specB < 2) && !slices.Contains(restoredOrder, s) {
+							restoredOrder = append(restoredOrder, s)
+						}
+						if specA != 2 || readyA != 2 || specB != 0 || readyB != 0 {
+							allSettled = false
+							if specA > 0 || specB < 2 {
+								moving++
+							}
+						}
+					}
+					require.LessOrEqual(t, moving, 1, "step %d: restoring slices %d exceeded maxConcurrentSlices=1", step, moving)
+					if step == 0 {
+						// Very first reconcile must leave slice 1 untouched on B=2, A=0.
+						require.EqualValues(t, 0, getLWSReplicas(bySlice[1][revA][testRolePrefill]))
+						require.EqualValues(t, 2, getLWSReplicas(bySlice[1][revB][testRolePrefill]))
+					}
+
+					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(ds), ds))
+					if !allSettled && ds.Status.Canary != nil {
+						require.False(t, ds.Status.Canary.Settled, "step %d: CanaryHeld must stay false while restoring slices", step)
+					}
+					if allSettled && ds.Status.Canary != nil && ds.Status.Canary.Settled {
+						settled = true
+						break
+					}
+					syncAllLWSReady(t, c)
+				}
+				require.True(t, settled, "50% -> 0% restoration did not settle")
+				require.Equal(t, []int{0, 1}, restoredOrder, "previously selected slices must restore in ascending order")
+			})
+		}
+	})
+
+	t.Run("Groups canary 50 to 25 to 0 restores one slice at a time", func(t *testing.T) {
+		t.Parallel()
+		const sliceCount = 3
+		ds := newMultiSliceDS(sliceCount, [2]int32{4, 4}, [2]int{2, 2}, [2]int{0, 0}, "img:A")
+		setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+		setCanaryPercent(ds, 50)
+		ds.Spec.RolloutStrategy.Canary.Dimension = disaggv1.CanaryDimensionGroups
+		revA := disaggutils.ComputeDisaggregatedSetRevision(ds)
+		revB := setDSImage(ds, "img:B")
+
+		objects := []client.Object{ds}
+		for _, obj := range seedMultiSliceLWS(ds, revA, [2]int32{2, 2}, time.Unix(1, 0)) {
+			lws := obj.(*leaderv1.LeaderWorkerSet)
+			setInitialReplicasAnnotation(lws, 4)
+			lws.Annotations[canaryStableAnnotation] = "true"
+			lws.Annotations[canaryDemandAnnotation] = `{"":4}`
+			objects = append(objects, lws)
+		}
+		for _, obj := range seedMultiSliceLWS(ds, revB, [2]int32{2, 2}, time.Unix(2, 0)) {
+			lws := obj.(*leaderv1.LeaderWorkerSet)
+			setInitialReplicasAnnotation(lws, 4)
+			objects = append(objects, lws)
+		}
+
+		c := newTestClient(objects...)
+		r := newTestReconciler(c)
+		r.Record = &events.FakeRecorder{}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
+
+		for _, phase := range []struct {
+			percent       int32
+			startA, wantA int32
+			wantB         int32
+		}{
+			{percent: 25, startA: 2, wantA: 3, wantB: 1},
+			{percent: 0, startA: 3, wantA: 4, wantB: 0},
+		} {
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(ds), ds))
+			setCanaryPercent(ds, phase.percent)
+			require.NoError(t, c.Update(t.Context(), ds))
+
+			order := []int{}
+			settled := false
+			for step := range 80 {
+				_, err := r.Reconcile(t.Context(), req)
+				require.NoError(t, err)
+				bySlice := lwsRevisionsBySlice(t, c)
+				moving := 0
+				allSettled := true
+				for s := range sliceCount {
+					specA := getLWSReplicas(bySlice[s][revA][testRolePrefill])
+					readyA := bySlice[s][revA][testRolePrefill].Status.ReadyReplicas
+					specB := getLWSReplicas(bySlice[s][revB][testRolePrefill])
+					readyB := bySlice[s][revB][testRolePrefill].Status.ReadyReplicas
+					if specA != phase.startA && !slices.Contains(order, s) {
+						order = append(order, s)
+					}
+					if specA != phase.wantA || readyA != phase.wantA || specB != phase.wantB || readyB != phase.wantB {
+						allSettled = false
+						if specA != phase.startA || readyA != specA {
+							moving++
+						}
+					}
+				}
+				require.LessOrEqual(t, moving, 1, "percent=%d step=%d: moving=%d exceeded 1", phase.percent, step, moving)
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(ds), ds))
+				if allSettled && ds.Status.Canary != nil && ds.Status.Canary.Settled {
+					settled = true
+					break
+				}
+				syncAllLWSReady(t, c)
+			}
+			require.True(t, settled, "percent=%d did not settle", phase.percent)
+			require.Equal(t, []int{0, 1, 2}, order, "percent=%d must restore slices in ascending order", phase.percent)
+		}
+	})
 }

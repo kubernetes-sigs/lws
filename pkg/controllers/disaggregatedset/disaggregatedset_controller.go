@@ -192,7 +192,10 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if err := r.syncMaxUnavailable(ctx, disaggregatedSet, desiredReplicasByRole); err != nil {
 			return ctrl.Result{}, err
 		}
-		admitted, hasWaiting, sliceStates, bySlice := r.admitSlices(ctx, executor, disaggregatedSet, allLWS, sliceCount, revision, desiredReplicasByRole)
+		admitted, hasWaiting, sliceStates, bySlice, err := r.admitSlices(ctx, executor, disaggregatedSet, sliceCount, revision, desiredReplicasByRole)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		keepCurrentComputeDomains = admitted
 		slotReleased := false
 		for slice := range sliceCount {

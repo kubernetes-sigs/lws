@@ -25,7 +25,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -522,7 +521,7 @@ func (manager *LeaderWorkerSetManager) Create(
 		if getErr := manager.reader.Get(ctx, types.NamespacedName{Name: lwsName, Namespace: disaggregatedSet.Namespace}, existing); getErr != nil {
 			if apierrors.IsNotFound(getErr) {
 				if manager.pending != nil && shouldRecordRolloutCreate(disaggregatedSet, slice) {
-					manager.pending.recordCreate(disaggregatedSet, slice, leaderWorkerSet, manager.clock.Now())
+					manager.pending.recordCreate(disaggregatedSet, slice, leaderWorkerSet)
 				}
 				return errReplicaGroupsPending
 			}
@@ -535,7 +534,7 @@ func (manager *LeaderWorkerSetManager) Create(
 	}
 	if manager.pending != nil {
 		if shouldRecordRolloutCreate(disaggregatedSet, slice) {
-			manager.pending.recordCreate(disaggregatedSet, slice, leaderWorkerSet, manager.clock.Now())
+			manager.pending.recordCreate(disaggregatedSet, slice, leaderWorkerSet)
 		}
 		if leaderWorkerSet.UID != "" {
 			// This successful creation supplied a new UID: no previous leader
@@ -1069,16 +1068,15 @@ func isUnscaledCreation(lws *leaderworkersetv1.LeaderWorkerSet) bool {
 	return getLWSReplicas(lws) == 0 && strings.HasPrefix(lws.Annotations[observationReceiptAnnotation], unscaledReceiptPrefix)
 }
 
-const pendingCreateTTL = time.Minute
-
 // pendingWrites remembers conditional mutations until the informer observes them.
 // Every such write in a slice must be observed before its next rollout step.
 // Unobserved rollout creations are also tracked so slice concurrency admission
 // cannot over-admit past maxConcurrentSlices while the informer catches up.
 type pendingWrites struct {
 	client.Reader
-	mu     sync.Mutex
-	writes map[client.ObjectKey]*pendingWrite
+	mu            sync.Mutex
+	writes        map[client.ObjectKey]*pendingWrite
+	nextCreateSeq uint64
 	// Unobserved creations recorded for slice concurrency admission.
 	creates map[client.ObjectKey]*pendingCreate
 	// UIDs created here or whose writes were observed; restart repeats takeover.
@@ -1087,10 +1085,10 @@ type pendingWrites struct {
 }
 
 type pendingCreate struct {
-	owner     types.UID
-	parent    client.ObjectKey
-	slice     string
-	createdAt time.Time
+	owner  types.UID
+	parent client.ObjectKey
+	slice  string
+	seq    uint64
 }
 
 type pendingWrite struct {
@@ -1108,17 +1106,18 @@ type pendingWrite struct {
 	retry func(context.Context) error
 }
 
-func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, slice int, lws *leaderworkersetv1.LeaderWorkerSet, now time.Time) {
+func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, slice int, lws *leaderworkersetv1.LeaderWorkerSet) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.creates == nil {
 		o.creates = make(map[client.ObjectKey]*pendingCreate)
 	}
+	o.nextCreateSeq++
 	o.creates[client.ObjectKeyFromObject(lws)] = &pendingCreate{
-		owner:     ds.UID,
-		parent:    client.ObjectKeyFromObject(ds),
-		slice:     strconv.Itoa(slice),
-		createdAt: now,
+		owner:  ds.UID,
+		parent: client.ObjectKeyFromObject(ds),
+		slice:  strconv.Itoa(slice),
+		seq:    o.nextCreateSeq,
 	}
 }
 
@@ -1126,7 +1125,7 @@ func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, sl
 // unobserved rollout creation or rollout scale mutation waiting to enter the
 // informer cache. Acquires the ledger mutex once per reconcile rather than per
 // slice.
-func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UID, now time.Time) sets.Set[string] {
+func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UID) sets.Set[string] {
 	o.mu.Lock()
 	var creates map[client.ObjectKey]pendingCreate
 	for key, created := range o.creates {
@@ -1159,17 +1158,16 @@ func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UI
 			continue
 		}
 		lws := &leaderworkersetv1.LeaderWorkerSet{}
-		err := o.Get(ctx, key, lws)
-		if err == nil || (apierrors.IsNotFound(err) && now.Sub(created.createdAt) > pendingCreateTTL) {
+		if err := o.Get(ctx, key, lws); err == nil {
 			o.mu.Lock()
-			if current := o.creates[key]; current != nil && current.createdAt.Equal(created.createdAt) && current.owner == created.owner {
+			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
 				delete(o.creates, key)
 			}
 			o.mu.Unlock()
 			continue
 		}
-		// Conservatively retain the slot on NotFound within TTL or read error so
-		// the slice reconciles without over-admitting past maxConcurrentSlices.
+		// Retain the reservation until the informer observes the object (or
+		// mutate/forget clears it), never on cached NotFound plus elapsed time.
 		pending.Insert(created.slice)
 	}
 
@@ -1300,7 +1298,7 @@ func (o *pendingWrites) observed(ctx context.Context, owner types.UID, slice str
 		lws := &leaderworkersetv1.LeaderWorkerSet{}
 		if err := o.Get(ctx, key, lws); err == nil {
 			o.mu.Lock()
-			if current := o.creates[key]; current != nil && current.createdAt.Equal(created.createdAt) && current.owner == created.owner {
+			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
 				delete(o.creates, key)
 			}
 			o.mu.Unlock()

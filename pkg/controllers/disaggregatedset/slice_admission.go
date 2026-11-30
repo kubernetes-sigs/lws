@@ -149,25 +149,32 @@ func (r *DisaggregatedSetReconciler) admitSlices(
 	ctx context.Context,
 	executor *RollingUpdateExecutor,
 	ds *disaggregatedsetv1.DisaggregatedSet,
-	allLWS []*leaderworkersetv1.LeaderWorkerSet,
 	sliceCount int,
 	revision string,
 	desiredReplicasByRole map[string]int,
-) ([]bool, bool, []sliceAdmissionState, []sliceWorkloads) {
+) ([]bool, bool, []sliceAdmissionState, []sliceWorkloads, error) {
 	admitted := make([]bool, sliceCount)
 	limit, limited := resolveMaxConcurrentSlices(ds, sliceCount)
 	if !limited || limit >= sliceCount {
 		for i := range admitted {
 			admitted[i] = true
 		}
-		return admitted, false, nil, nil
+		return admitted, false, nil, nil, nil
 	}
 
-	bySlice := groupLWSBySlice(allLWS, sliceCount, revision)
+	// Resolve pending ledger entries before taking the cached LWS snapshot so
+	// any creation or rollout-write receipt cleared earlier in this reconcile
+	// (for example via syncMaxUnavailable -> pending.observed) or during
+	// pendingRolloutSlices is guaranteed to appear in currentLWS.
 	var pendingSlices sets.Set[string]
 	if r.LWSManager.pending != nil {
-		pendingSlices = r.LWSManager.pending.pendingRolloutSlices(ctx, ds.UID, r.LWSManager.clock.Now())
+		pendingSlices = r.LWSManager.pending.pendingRolloutSlices(ctx, ds.UID)
 	}
+	currentLWS, err := r.LWSManager.ListAll(ctx, ds, "")
+	if err != nil {
+		return nil, false, nil, nil, fmt.Errorf("failed to list LWS for slice admission: %w", err)
+	}
+	bySlice := groupLWSBySlice(currentLWS, sliceCount, revision)
 	states := make([]sliceAdmissionState, sliceCount)
 	active := 0
 	for s := range sliceCount {
@@ -192,7 +199,7 @@ func (r *DisaggregatedSetReconciler) admitSlices(
 			}
 		}
 	}
-	return admitted, hasWaiting, states, bySlice
+	return admitted, hasWaiting, states, bySlice, nil
 }
 
 func (r *DisaggregatedSetReconciler) classifySlice(
@@ -213,10 +220,14 @@ func (r *DisaggregatedSetReconciler) classifySlice(
 	hasCanaryMarker := slices.ContainsFunc(workloads.old, isCanaryStable) || revertingToBaseline
 	noBaseline := !hasCanaryMarker && !anyRevisionHasPositiveSpec(workloads.old)
 	activePartialCanary := partialCanary && !revertingToBaseline && !noBaseline
+	unselected := activePartialCanary && isUnselectedCanarySlice(ds, slice)
 
-	// Unselected slices in a partial canary target 0% new replicas, so they hold
-	// no rollout slot and stay on the baseline.
-	if activePartialCanary && isUnselectedCanarySlice(ds, slice) {
+	// Fresh unselected slices (no canary rollout marker yet and no positive
+	// target replicas) only create zero-replica target shells and hold no slot.
+	// Previously selected slices returning to baseline after canary.percent
+	// decreases fall through so their restoration is paced by maxConcurrentSlices.
+	if unselected && !hasCanaryMarker && len(workloads.old) == 1 &&
+		(workloads.new == nil || !revisionHasPositiveSpec(*workloads.new)) {
 		return sliceAdmittedNoSlot
 	}
 
@@ -232,7 +243,7 @@ func (r *DisaggregatedSetReconciler) classifySlice(
 		return sliceWaiting
 	}
 
-	return r.classifyCanarySlice(ctx, executor, ds, workloads, desired, hasCanaryMarker)
+	return r.classifyCanarySlice(ctx, executor, ds, workloads, desired, hasCanaryMarker, unselected)
 }
 
 func (r *DisaggregatedSetReconciler) classifyCanarySlice(
@@ -242,14 +253,19 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 	workloads sliceWorkloads,
 	desired map[string]int,
 	hasCanaryMarker bool,
+	unselected bool,
 ) sliceAdmissionState {
 	nonStableOld := 0
+	hasPositiveNonStableOld := false
 	var markedStable disaggregatedsetutils.RevisionRoles
 	for _, rev := range workloads.old {
 		if isCanaryStable(rev) {
 			markedStable = rev
 		} else {
 			nonStableOld++
+			if revisionHasPositiveSpec(rev) {
+				hasPositiveNonStableOld = true
+			}
 		}
 	}
 	if workloads.new != nil && isCanaryStable(*workloads.new) {
@@ -283,8 +299,11 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 		desiredRoles, oldRoles := collectDesiredAndOldRoles(targetRoleNames, workloads.old, readiness)
 		removedRoleNames := sets.List(oldRoles.Difference(desiredRoles))
 		allRoleNames := append(slices.Clone(targetRoleNames), removedRoleNames...)
-		if sliceCanaryInTransition(ds, workloads, markedStable, readiness, allRoleNames) {
+		if sliceCanaryInTransition(ds, workloads, markedStable, readiness, allRoleNames, nil, unselected) {
 			return sliceRolling
+		}
+		if unselected && !hasPositiveNonStableOld {
+			return sliceAdmittedNoSlot
 		}
 		return sliceWaiting
 	}
@@ -323,7 +342,11 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 				return sliceAdmittedNoSlot
 			}
 		}
-		return canarySliceRollingOrWaiting(ds, workloads, stable, readiness, inputs.allRoleNames, hasCanaryMarker, oldPlan, newPlan, nonStableOld > 0)
+		stableQuotas := make(map[string]int, len(inputs.allRoleNames))
+		for i, name := range inputs.allRoleNames {
+			stableQuotas[name] = inputs.config[i].CanaryOldReplicas
+		}
+		return canarySliceRollingOrWaiting(ds, workloads, stable, readiness, inputs.allRoleNames, stableQuotas, hasCanaryMarker, oldPlan, newPlan, nonStableOld > 0, unselected)
 	}
 
 	// Canary finalization (50 -> 100 or omitted) or Git rollback to baseline.
@@ -339,7 +362,7 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 	if isCanaryStable(*workloads.new) {
 		extraOldRevisions = len(workloads.old) > 1
 	}
-	return canarySliceRollingOrWaiting(ds, workloads, markedStable, readiness, inputs.allRoleNames, hasCanaryMarker, oldPlan, newPlan, extraOldRevisions)
+	return canarySliceRollingOrWaiting(ds, workloads, markedStable, readiness, inputs.allRoleNames, nil, hasCanaryMarker, oldPlan, newPlan, extraOldRevisions, false)
 }
 
 func canarySliceRollingOrWaiting(
@@ -348,18 +371,24 @@ func canarySliceRollingOrWaiting(
 	stable disaggregatedsetutils.RevisionRoles,
 	readiness rolloutReadiness,
 	allRoleNames []string,
-	hasCanaryMarker, oldPlan, newPlan, extraOldRevisions bool,
+	stableQuotas map[string]int,
+	hasCanaryMarker, oldPlan, newPlan, extraOldRevisions, unselected bool,
 ) sliceAdmissionState {
 	if newPlan || !hasCanaryMarker || extraOldRevisions {
 		return sliceRolling
 	}
-	if canaryDimension(ds) == disaggregatedsetv1.CanaryDimensionSlices && revisionHasPositiveSpec(*workloads.new) {
+	// A settled Slices canary slice runs entirely on either stable or target.
+	// Only a slice currently split across both revisions is mid-transition; a
+	// previously selected slice resting fully on target must wait for a slot
+	// when canary.percent decreases and restores it to baseline.
+	if canaryDimension(ds) == disaggregatedsetv1.CanaryDimensionSlices &&
+		revisionHasPositiveSpec(stable) && revisionHasPositiveSpec(*workloads.new) {
 		return sliceRolling
 	}
 	if oldPlan && canaryDimension(ds) != disaggregatedsetv1.CanaryDimensionSlices {
 		return sliceRolling
 	}
-	if sliceCanaryInTransition(ds, workloads, stable, readiness, allRoleNames) {
+	if sliceCanaryInTransition(ds, workloads, stable, readiness, allRoleNames, stableQuotas, unselected) {
 		return sliceRolling
 	}
 	return sliceWaiting
@@ -390,6 +419,8 @@ func sliceCanaryInTransition(
 	stable disaggregatedsetutils.RevisionRoles,
 	readiness rolloutReadiness,
 	allRoleNames []string,
+	stableQuotas map[string]int,
+	unselected bool,
 ) bool {
 	if stable.Revision == "" {
 		return true
@@ -411,7 +442,8 @@ func sliceCanaryInTransition(
 			}
 			continue
 		}
-		stableSpec := readiness.role(stable, name).spec
+		stableObs := readiness.role(stable, name)
+		stableSpec := stableObs.spec
 		otherSpec := totalSpec - stableSpec
 		holdTotal := expected
 		if expected == 1 && stableSpec == 1 && otherSpec == 1 {
@@ -419,6 +451,13 @@ func sliceCanaryInTransition(
 			holdTotal = 2
 		}
 		if totalSpec != holdTotal {
+			return true
+		}
+		quota := stableQuotas[name]
+		if stableQuotas == nil && unselected {
+			quota = expected
+		}
+		if quota > 0 && stableObs.committed < min(stableSpec, quota) {
 			return true
 		}
 		if workloads.new != nil {
