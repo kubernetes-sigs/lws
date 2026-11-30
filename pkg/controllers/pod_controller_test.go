@@ -3350,7 +3350,10 @@ func TestHandleRestartPolicyMetrics(t *testing.T) {
 
 // TestHandleRestartPolicyMetricsStaleLeader checks that a reconcile reading
 // the leader from before the first reconcile's writes, as a lagging cache
-// does, acts on the leader again but does not count it again.
+// does, does not count the group a second time. Delete paths act on that
+// stale leader again. The backoff path conflicts: MergeFromWithOptimisticLock
+// rejects the second GroupRecreatePendingAnnotationKey patch with 409 before
+// it reaches r.counted.first("backoff", leader.UID).
 func TestHandleRestartPolicyMetricsStaleLeader(t *testing.T) {
 	tests := []struct {
 		name string

@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/test/wrappers"
@@ -559,21 +560,20 @@ func TestHandleRestartPolicyStaleLWSCacheDoesNotBypassBudgetOrDropCharge(t *test
 	}
 }
 
-// TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS covers an informer
-// snapshot that still has neither maxGroupRestarts nor restartBackoff while
-// the live LWS has just enabled one of them. Existing stale-cache tests set
-// the limit or backoff on the same object passed to handleRestartPolicy, so
-// they never reach this nil-to-configured gate.
-func TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS(t *testing.T) {
+// TestHandleRestartPolicyUnsetCachedBudgetSkipsLiveEvaluation covers an informer
+// snapshot that still has neither maxGroupRestarts nor restartBackoff while the
+// live LWS has just enabled one of them. The cached fields gate chargeGroupRestart,
+// so this reconcile recreates the leader. The informer update enforces the new
+// setting on the next reconcile.
+func TestHandleRestartPolicyUnsetCachedBudgetSkipsLiveEvaluation(t *testing.T) {
 	for _, tc := range []struct {
-		name                       string
-		limit                      *int32
-		backoff                    *leaderworkerset.RestartBackoff
-		leaderAge                  time.Duration
-		wantExhausted, wantBackoff bool
+		name      string
+		limit     *int32
+		backoff   *leaderworkerset.RestartBackoff
+		leaderAge time.Duration
 	}{
-		{name: "maxGroupRestarts zero enabled on the live LWS", limit: ptr.To[int32](0), wantExhausted: true},
-		{name: "restartBackoff enabled on the live LWS", backoff: &leaderworkerset.RestartBackoff{BaseSeconds: ptr.To[int32](10), CapSeconds: ptr.To[int32](300)}, leaderAge: 2 * time.Second, wantBackoff: true},
+		{name: "maxGroupRestarts zero enabled only on the live LWS", limit: ptr.To[int32](0)},
+		{name: "restartBackoff enabled only on the live LWS", backoff: &leaderworkerset.RestartBackoff{BaseSeconds: ptr.To[int32](10), CapSeconds: ptr.To[int32](300)}, leaderAge: 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cached := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
@@ -591,7 +591,8 @@ func TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS(t *testing.T) {
 			leader := podCtrlRestartedLeader(live, age)
 			leader.UID, leader.Finalizers = "current-leader", []string{"test.lws/retain"}
 			base := fake.NewClientBuilder().WithScheme(restartBudgetTestScheme(t)).WithObjects(live, leader).Build()
-			// r.Get follows the informer. apiReader sees the LWS that just enabled the budget.
+			reads := &restartBudgetGetCounter{Reader: base}
+			// r.Get follows the informer, which has not yet observed the new budget or backoff.
 			cli := interceptor.NewClient(base, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if target, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok {
@@ -601,9 +602,12 @@ func TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				},
 			})
-			deleted, result, err := (&PodReconciler{Client: cli, apiReader: base, Record: fakeEventRecorder{}}).handleRestartPolicy(t.Context(), *leader, *cached)
+			deleted, result, err := (&PodReconciler{Client: cli, apiReader: reads, Record: fakeEventRecorder{}}).handleRestartPolicy(t.Context(), *leader, *cached)
 			if err != nil {
 				t.Fatalf("handleRestartPolicy() error = %v", err)
+			}
+			if reads.lws != 0 || reads.pods != 0 {
+				t.Fatalf("unset cached budget consulted the live reader: lwsGets=%d podGets=%d", reads.lws, reads.pods)
 			}
 			gotLWS := mustGet(t, base, client.ObjectKeyFromObject(live), &leaderworkerset.LeaderWorkerSet{})
 			if diff := cmp.Diff(tc.limit, gotLWS.Spec.LeaderWorkerTemplate.MaxGroupRestarts); diff != "" {
@@ -614,18 +618,146 @@ func TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS(t *testing.T) {
 			}
 			assertRestartBudgetState(t, gotLWS, map[string]int32{}, map[string]types.UID{})
 			got := mustGet(t, base, client.ObjectKeyFromObject(leader), &corev1.Pod{})
-			switch {
-			case tc.wantExhausted:
-				if !deleted || got.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" || got.DeletionTimestamp == nil {
-					t.Fatalf("expected exhausted termination, not an immediate recreation: deleted=%t result=%+v ann=%+v del=%v", deleted, result, got.Annotations, got.DeletionTimestamp)
-				}
-			case tc.wantBackoff:
-				if deleted || result.RequeueAfter <= 0 || got.DeletionTimestamp != nil || got.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] == "" {
-					t.Fatalf("expected backoff pending without delete: deleted=%t result=%+v ann=%+v", deleted, result, got.Annotations)
-				}
+			if !deleted || result.RequeueAfter != 0 || got.DeletionTimestamp == nil ||
+				got.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "" ||
+				got.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] != "" {
+				t.Fatalf("expected an immediate recreation while the cache has neither field: deleted=%t result=%+v ann=%+v del=%v", deleted, result, got.Annotations, got.DeletionTimestamp)
 			}
 		})
 	}
+}
+
+// TestHandleRestartPolicyExhaustedLiveLeaderUsesCurrentResourceVersion covers a
+// cached leader that does not yet show the exhausted annotation while the live
+// Pod does. terminateExhaustedGroup must patch the live resourceVersion.
+func TestHandleRestartPolicyExhaustedLiveLeaderUsesCurrentResourceVersion(t *testing.T) {
+	lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
+		RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).MaxGroupRestarts(3).Obj()
+	leader := podCtrlRestartedLeader(lws, 5*time.Minute)
+	leader.UID, leader.Finalizers = "current-leader", []string{"test.lws/retain"}
+	base := fake.NewClientBuilder().WithScheme(restartBudgetTestScheme(t)).WithObjects(lws, leader).Build()
+	key := client.ObjectKeyFromObject(leader)
+	stale := mustGet(t, base, key, &corev1.Pod{})
+	live := stale.DeepCopy()
+	if live.Annotations == nil {
+		live.Annotations = map[string]string{}
+	}
+	live.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] = "true"
+	if err := base.Update(t.Context(), live); err != nil {
+		t.Fatal(err)
+	}
+	live = mustGet(t, base, key, &corev1.Pod{})
+	if stale.ResourceVersion == live.ResourceVersion || live.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" {
+		t.Fatalf("fixture resourceVersion did not advance: stale=%s live=%s", stale.ResourceVersion, live.ResourceVersion)
+	}
+	var patchedRV string
+	cli := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if pod, ok := obj.(*corev1.Pod); ok && key == client.ObjectKeyFromObject(stale) {
+				stale.DeepCopyInto(pod)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				patchedRV = obj.GetResourceVersion()
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	deleted, result, err := (&PodReconciler{Client: cli, apiReader: base, Record: fakeEventRecorder{}}).handleRestartPolicy(t.Context(), *stale, *lws)
+	if err != nil {
+		t.Fatalf("handleRestartPolicy() error = %v, want the live resourceVersion to patch", err)
+	}
+	if patchedRV != live.ResourceVersion {
+		t.Fatalf("patched resourceVersion = %q, want live %q (stale %q)", patchedRV, live.ResourceVersion, stale.ResourceVersion)
+	}
+	got := mustGet(t, base, key, &corev1.Pod{})
+	if !deleted || result.RequeueAfter != 0 || got.DeletionTimestamp == nil ||
+		got.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" ||
+		!controllerutil.ContainsFinalizer(got, leaderworkerset.GroupRestartBudgetCleanupFinalizer) {
+		t.Fatalf("expected exhausted termination of the live leader: deleted=%t result=%+v ann=%+v del=%v finalizers=%v", deleted, result, got.Annotations, got.DeletionTimestamp, got.Finalizers)
+	}
+}
+
+// TestChargeGroupRestartReadsCachedLWSUntilConflict checks that a backoff
+// reconcile does not GET the LeaderWorkerSet from the live reader, and that a
+// conflict retries against it.
+func TestChargeGroupRestartReadsCachedLWSUntilConflict(t *testing.T) {
+	t.Run("backoff does not read the live LWS", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
+			RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).RestartBackoff(ptr.To[int32](10), ptr.To[int32](300)).Obj()
+		leader := podCtrlRestartedLeader(lws, 2*time.Second)
+		leader.UID, leader.Finalizers = "current-leader", []string{"test.lws/retain"}
+		base := fake.NewClientBuilder().WithScheme(restartBudgetTestScheme(t)).WithObjects(lws, leader).Build()
+		reads := &restartBudgetGetCounter{Reader: base}
+		deleted, result, err := (&PodReconciler{Client: base, apiReader: reads, Record: fakeEventRecorder{}}).handleRestartPolicy(t.Context(), *leader, *lws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := mustGet(t, base, client.ObjectKeyFromObject(leader), &corev1.Pod{})
+		if deleted || result.RequeueAfter <= 0 || got.DeletionTimestamp != nil || reads.lws != 0 || reads.pods != 0 {
+			t.Fatalf("backoff read the live client: deleted=%t result=%+v del=%v lwsGets=%d podGets=%d", deleted, result, got.DeletionTimestamp, reads.lws, reads.pods)
+		}
+	})
+
+	t.Run("conflict retries against the live LWS", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
+			RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).MaxGroupRestarts(3).Obj()
+		leader := podCtrlRestartedLeader(lws, 5*time.Minute)
+		leader.UID, leader.Finalizers = "current-leader", []string{"test.lws/retain"}
+		conflicts := 0
+		base := fake.NewClientBuilder().WithScheme(restartBudgetTestScheme(t)).WithObjects(lws, leader).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok && conflicts == 0 {
+					conflicts++
+					return seedLWSChargeConflict(t, ctx, c, lws, "previous-leader", false)
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		stale := mustGet(t, base, client.ObjectKeyFromObject(lws), &leaderworkerset.LeaderWorkerSet{})
+		reads := &restartBudgetGetCounter{Reader: base}
+		cli := interceptor.NewClient(base, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if target, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok {
+					stale.DeepCopyInto(target)
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		deleted, result, err := (&PodReconciler{Client: cli, apiReader: reads, Record: fakeEventRecorder{}}).handleRestartPolicy(t.Context(), *leader, *stale)
+		if err != nil {
+			t.Fatalf("handleRestartPolicy() error = %v", err)
+		}
+		if reads.lws != 1 {
+			t.Fatalf("live LWS gets = %d, want 1 conflict retry", reads.lws)
+		}
+		got := mustGet(t, base, client.ObjectKeyFromObject(leader), &corev1.Pod{})
+		if !deleted || result.RequeueAfter != 0 || got.DeletionTimestamp == nil || got.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "" {
+			t.Fatalf("expected the retried charge to delete the leader: deleted=%t result=%+v ann=%+v", deleted, result, got.Annotations)
+		}
+		assertRestartBudgetState(t, mustGet(t, base, client.ObjectKeyFromObject(lws), &leaderworkerset.LeaderWorkerSet{}),
+			map[string]int32{"revision-a/0": 2},
+			map[string]types.UID{"revision-a/0": leader.UID})
+	})
+}
+
+type restartBudgetGetCounter struct {
+	client.Reader
+	lws, pods int
+}
+
+func (c *restartBudgetGetCounter) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *leaderworkerset.LeaderWorkerSet:
+		c.lws++
+	case *corev1.Pod:
+		c.pods++
+	}
+	return c.Reader.Get(ctx, key, obj, opts...)
 }
 
 func TestHandleRestartPolicyBackoffDoesNotMarkSameNameReplacement(t *testing.T) {
@@ -694,6 +826,12 @@ func TestHandleRestartPolicyConflictRetryDoesNotChargeReplacedLeader(t *testing.
 					return c.Update(ctx, obj, opts...)
 				},
 			}).Build()
+			if tc.lagLWSCache {
+				// Freeze the informer snapshot, including its resourceVersion, before the charge.
+				if err := base.Get(t.Context(), client.ObjectKeyFromObject(lws), staleLWS); err != nil {
+					t.Fatal(err)
+				}
+			}
 			cli := interceptor.NewClient(base, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if pod, ok := obj.(*corev1.Pod); ok && tc.useStalePodCache {
@@ -716,10 +854,9 @@ func TestHandleRestartPolicyConflictRetryDoesNotChargeReplacedLeader(t *testing.
 			if rep.UID != "replacement-leader" || rep.DeletionTimestamp != nil {
 				t.Fatalf("healthy replacement affected: %+v", rep.ObjectMeta)
 			}
-			// A subsequent real failure of the replacement leader must still charge and recreate normally.
-			if tc.lagLWSCache {
-				staleLWS.Annotations = map[string]string{leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":2}`}
-			}
+			// A subsequent real failure of the replacement leader must still charge and recreate.
+			// The lagging cache still shows the pre-charge LeaderWorkerSet, so the update conflicts
+			// and the retry reads the live count instead of trusting that snapshot.
 			rep.Status.ContainerStatuses = []corev1.ContainerStatus{{RestartCount: 1}}
 			if err := base.Status().Update(t.Context(), rep); err != nil {
 				t.Fatal(err)

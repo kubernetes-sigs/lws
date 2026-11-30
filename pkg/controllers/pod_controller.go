@@ -70,7 +70,7 @@ import (
 // PodReconciler reconciles a LeaderWorkerSet object
 type PodReconciler struct {
 	client.Client
-	apiReader         client.Reader // bypasses informer cache for live restart-budget checks
+	apiReader         client.Reader // live LWS read after a restart-budget conflict, and the live leader check
 	Scheme            *runtime.Scheme
 	Record            events.EventRecorder
 	SchedulerProvider schedulerprovider.SchedulerProvider
@@ -738,24 +738,21 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			}
 		}
 	}
-	// Evaluate every new recreation against the live LWS. maxGroupRestarts and
-	// restartBackoff above come from the informer, which can still show both
-	// unset after they were just enabled. chargeGroupRestart no-ops when the
-	// live object has neither. Any recreate-triggering failure contributes to
-	// the same counter.
+	// A configured restart budget or backoff is evaluated and charged against
+	// the LWS for this decision. The cached fields gate the call so a default
+	// workload does not GET the LeaderWorkerSet from the API server. When the
+	// informer observes that either field was enabled, the next reconcile
+	// enforces it. Any recreate-triggering failure contributes to the same counter.
 	// A previous reconcile may have persisted the charge but failed to delete
 	// the leader. Retry that deletion without charging, exhausting, or backing
 	// off this same failure again, even if the Pod cache still shows it alive.
-	if !alreadyCharged {
+	if (maxGroupRestarts != nil || restartBackoff != nil) && !alreadyCharged {
 		charge, err := r.chargeGroupRestart(ctx, &leaderWorkerSet, &leader)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 			}
 			return false, ctrl.Result{}, fmt.Errorf("updating group restart count for %s: %w", leader.Name, err)
-		}
-		if charge.lws != nil {
-			leaderWorkerSet = *charge.lws
 		}
 		switch charge.action {
 		case groupRestartActionDeleting:
@@ -901,7 +898,6 @@ const (
 
 type groupRestartChargeResult struct {
 	action       groupRestartChargeAction
-	lws          *leaderworkerset.LeaderWorkerSet
 	count        int32
 	requeueAfter time.Duration
 }
@@ -913,16 +909,18 @@ func (r *PodReconciler) liveReader() client.Reader {
 	return r.Client
 }
 
-// chargeGroupRestart evaluates maxGroupRestarts and restartBackoff against the
-// live LWS inside the conflict-retry loop and atomically records the charge
-// after verifying via liveReader that leader is still the live Pod.
+// chargeGroupRestart evaluates maxGroupRestarts and restartBackoff inside the
+// conflict-retry loop and records a new charge after liveReader confirms leader
+// is still the live Pod. The LeaderWorkerSet is read from the cached client
+// first; only a conflict retries through liveReader, so a group waiting in
+// backoff does not GET the LWS from the API server on every worker update.
 func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) (groupRestartChargeResult, error) {
 	key, countKey, token := client.ObjectKeyFromObject(lws), groupRestartCountKey(leader), chargedLeaderToken(leader.UID)
 	var result groupRestartChargeResult
 	err := mutateGroupRestartCountsWithReader(ctx, r.liveReader(), r.Client, key, func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
 		result = groupRestartChargeResult{action: groupRestartActionCharge}
 		if latest.DeletionTimestamp != nil {
-			result = groupRestartChargeResult{action: groupRestartActionDeleting, lws: latest.DeepCopy()}
+			result = groupRestartChargeResult{action: groupRestartActionDeleting}
 			return false, nil
 		}
 		maxGroupRestarts, restartBackoff := latest.Spec.LeaderWorkerTemplate.MaxGroupRestarts, latest.Spec.LeaderWorkerTemplate.RestartBackoff
@@ -931,12 +929,12 @@ func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworke
 		}
 		count := counts[countKey]
 		if maxGroupRestarts != nil && count >= *maxGroupRestarts {
-			result = groupRestartChargeResult{action: groupRestartActionExhausted, lws: latest.DeepCopy()}
+			result = groupRestartChargeResult{action: groupRestartActionExhausted}
 			return false, nil
 		}
 		if restartBackoff != nil && !leader.CreationTimestamp.IsZero() {
 			if rem := computeBackoffDelay(restartBackoff, count) - time.Since(leader.CreationTimestamp.Time); rem > 0 {
-				result = groupRestartChargeResult{action: groupRestartActionBackoff, lws: latest.DeepCopy(), count: count, requeueAfter: rem}
+				result = groupRestartChargeResult{action: groupRestartActionBackoff, count: count, requeueAfter: rem}
 				return false, nil
 			}
 		}
@@ -950,7 +948,11 @@ func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworke
 			return false, nil
 		}
 		if liveLeader.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
-			result = groupRestartChargeResult{action: groupRestartActionExhausted, lws: latest.DeepCopy()}
+			// The cached leader can still lack this annotation and carry an older
+			// resourceVersion. terminateExhaustedGroup patches that object, so hand
+			// it the live Pod and let the optimistic lock match.
+			*leader = liveLeader
+			result = groupRestartChargeResult{action: groupRestartActionExhausted}
 			return false, nil
 		}
 		// Note: When only restartBackoff is configured (without maxGroupRestarts),
@@ -958,7 +960,7 @@ func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworke
 		// This is expected; computeBackoffDelay caps exponentiation at maxBackoffExponent
 		// and returns capSeconds for higher counts.
 		counts[countKey], charged[countKey] = count+1, token
-		result = groupRestartChargeResult{action: groupRestartActionCharge, lws: latest.DeepCopy()}
+		result = groupRestartChargeResult{action: groupRestartActionCharge}
 		return true, nil
 	})
 	return result, err
@@ -1236,8 +1238,17 @@ func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.O
 	return mutateGroupRestartCountsWithReader(ctx, c, c, key, mutate)
 }
 
-func mutateGroupRestartCountsWithReader(ctx context.Context, reader client.Reader, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
+// mutateGroupRestartCountsWithReader reads the LeaderWorkerSet through c on
+// the first attempt and through retryReader after an optimistic-lock conflict.
+// Callers that have no live client pass c as retryReader.
+func mutateGroupRestartCountsWithReader(ctx context.Context, retryReader client.Reader, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
+	attempt := 0
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		reader := client.Reader(c)
+		if attempt > 0 {
+			reader = retryReader
+		}
+		attempt++
 		latest := &leaderworkerset.LeaderWorkerSet{}
 		if err := reader.Get(ctx, key, latest); err != nil {
 			return err
