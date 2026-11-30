@@ -81,10 +81,10 @@ export function buildCanaryTimeline(scenario) {
       const lines = [observedPercent(currentFrame), phase.lines[0]];
       const status = currentFrame.deltas?.find(line => line.startsWith('Canary status:'));
       if (status) lines.push(status);
-      if (freshEvents.length) lines.push(`New recorded Event: ${freshEvents.join(', ')}.`);
+      if (freshEvents.length) lines.push(`Recorded: ${freshEvents.join(', ')}.${freshEvents.includes('BootstrapSurge') ? ' One bounded extra slot.' : ''}`);
       if (newReadError) lines.push('An API read failed; this is the next successful observation.');
       push({key: `${step.id}/frame-${index}/compact-observed`, heading: 'Observed state', kind: 'observed', lines},
-        newReadError ? 4 : freshEvents.length ? 2 : changed ? 1.1 : .15, false);
+        newReadError || freshEvents.includes('BootstrapSurge') ? 4 : freshEvents.length ? 2 : changed ? 1.1 : .15, false);
       previousState = state;
     }
     // Never hide a failed checkpoint while removing repeated passing prose.
@@ -99,7 +99,7 @@ export function buildCanaryTimeline(scenario) {
   const lines = passed === true ? [chain
     ? 'PASS: A kept its specification and original Pods. C replaced B in the other half.'
     : 'PASS: forward promotion, decrease rejection, scaling policy and reuse of running Prefill capacity matched expectations.',
-    'Ready capacity and requested-group limits passed the recorded checks.']
+    'Availability and surge checks passed, including any recorded bootstrap allowance.']
     : [scenario.outcome.detail, scenario.outcome.error].filter(Boolean);
   const lateReadErrors = (scenario.read_errors_at ?? []).filter(elapsed => elapsed > (currentFrame?.elapsed ?? -Infinity));
   if (scenario.outcome.error && passed === true) lines.push(scenario.outcome.error);

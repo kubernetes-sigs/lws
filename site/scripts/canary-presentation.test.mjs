@@ -13,7 +13,7 @@ test('compact narration retains every view, transient state, event and failed ch
   frames[4].roles[0].revisions[0].pods[0].status = 'deleting';
   frames[5].roles[0].revisions[0].pods[0].id = 'replacement';
   frames[6].deltas = ['Observed canary.percent: 50%.'];
-  frames[7].events = ['RevisionDrainBlocked'];
+  frames[7].events = ['RevisionDrainBlocked', 'BootstrapSurge'];
   frames[8].events = ['RevisionDrainBlocked'];
   const scenario = {id: 'canary-test', frames, read_errors_at: [2.5, 9],
     steps: [{id: 'setup', title: 'Setup', frame_indices: [0, 1, 2, 3]},
@@ -34,6 +34,8 @@ test('compact narration retains every view, transient state, event and failed ch
   assert.match(observed[3].card.lines.join('\n'), /API read failed/);
   assert.ok(observed[3].end - observed[3].start >= 4);
   assert.match(observed[7].card.lines.join('\n'), /RevisionDrainBlocked/);
+  assert.match(observed[7].card.lines.join('\n'), /bounded extra slot/);
+  assert.ok(observed[7].end - observed[7].start >= 4);
   assert.ok(timeline.moments.some(moment => moment.card.verdict === false &&
     moment.card.lines.includes('Availability check failed.')));
   assert.match(timeline.moments.at(-1).card.lines.join('\n'), /1 failed API read\(s\).*last successful view/);
