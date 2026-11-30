@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -5337,5 +5338,267 @@ func TestRolloutEventsIncludeSliceIndex(t *testing.T) {
 				assert.NotContains(t, fallbackEvents, "for slice 0")
 			}
 		}
+	})
+}
+
+type recordingEventSink struct {
+	mu      sync.Mutex
+	created []*eventsv1.Event
+	patched []*eventsv1.Event
+	notify  chan struct{}
+}
+
+func (s *recordingEventSink) Create(_ context.Context, event *eventsv1.Event) (*eventsv1.Event, error) {
+	cp := event.DeepCopy()
+	s.mu.Lock()
+	s.created = append(s.created, cp)
+	s.mu.Unlock()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	return cp.DeepCopy(), nil
+}
+
+func (s *recordingEventSink) Update(_ context.Context, event *eventsv1.Event) (*eventsv1.Event, error) {
+	return event.DeepCopy(), nil
+}
+
+func (s *recordingEventSink) Patch(_ context.Context, oldEvent *eventsv1.Event, _ []byte) (*eventsv1.Event, error) {
+	cp := oldEvent.DeepCopy()
+	s.mu.Lock()
+	s.patched = append(s.patched, cp)
+	s.mu.Unlock()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	return cp.DeepCopy(), nil
+}
+
+func newTestEventBroadcaster(t *testing.T, scheme *runtime.Scheme) (events.EventRecorder, *recordingEventSink) {
+	t.Helper()
+	sink := &recordingEventSink{notify: make(chan struct{}, 64)}
+	broadcaster := events.NewBroadcaster(sink)
+	require.NoError(t, broadcaster.StartRecordingToSinkWithContext(t.Context()))
+	t.Cleanup(broadcaster.Shutdown)
+	return broadcaster.NewRecorder(scheme, "disaggregatedset-controller"), sink
+}
+
+func (s *recordingEventSink) waitFor(t *testing.T, desc string, cond func(created, patched []*eventsv1.Event) bool) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		ok := cond(s.created, s.patched)
+		var summary []string
+		if !ok {
+			for _, ev := range s.created {
+				relatedName := ""
+				if ev.Related != nil {
+					relatedName = ev.Related.Name
+				}
+				summary = append(summary, fmt.Sprintf("%s/%s[%s]:%s", ev.Reason, ev.Action, relatedName, ev.Note))
+			}
+		}
+		patchCount := len(s.patched)
+		s.mu.Unlock()
+		if ok {
+			return
+		}
+		select {
+		case <-s.notify:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s (patched=%d, created=%v)", desc, patchCount, summary)
+		}
+	}
+}
+
+func findCreatedEvent(created []*eventsv1.Event, reason, action, noteSubstr string) *eventsv1.Event {
+	for _, ev := range created {
+		if ev.Reason == reason && ev.Action == action && strings.Contains(ev.Note, noteSubstr) {
+			return ev
+		}
+	}
+	return nil
+}
+
+func TestRolloutEventsNotDeduplicatedAcrossSlices(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sliceEventRelated returns untyped nil when empty", func(t *testing.T) {
+		t.Parallel()
+		assert.True(t, sliceEventRelated([]string{"prefill"}) == nil)
+		assert.True(t, sliceEventRelated([]string{"prefill"}, disaggregatedsetutils.RevisionRoles{}) == nil)
+	})
+
+	t.Run("full reconcile preserves distinct started and completed events per slice", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0})
+		ds.Annotations = map[string]string{
+			disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion,
+		}
+		ds.Spec.Slices = ptr.To(int32(2))
+		targetRevision := disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds)
+
+		createdAt := time.Now()
+		objects := []client.Object{ds}
+		for slice := range 2 {
+			objects = append(objects, sliceRevisionLWSObjects(slice, "oldrev", [2]int32{2, 2}, [2]int32{2, 2}, [2]int32{2, 2}, createdAt)...)
+		}
+		fakeClient := newTestClient(objects...)
+		reconciler := newTestReconciler(fakeClient)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		reconciler.Record = recorder
+
+		// First reconcile emits RollingUpdateStarted for both slices before target LWS objects exist.
+		_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+		require.NoError(t, err)
+
+		var start0, start1 *eventsv1.Event
+		sink.waitFor(t, "distinct RollingUpdateStarted events for slices 0 and 1", func(created, patched []*eventsv1.Event) bool {
+			for _, ev := range patched {
+				if ev.Reason == EventReasonRollingUpdateStarted {
+					t.Errorf("RollingUpdateStarted was collapsed into an EventSeries: %s", ev.Note)
+					return true
+				}
+			}
+			start0 = findCreatedEvent(created, EventReasonRollingUpdateStarted, "Update", fmt.Sprintf("Started rolling update to revision %s for slice 0", targetRevision))
+			start1 = findCreatedEvent(created, EventReasonRollingUpdateStarted, "Update", fmt.Sprintf("Started rolling update to revision %s for slice 1", targetRevision))
+			return start0 != nil && start1 != nil
+		})
+		require.NotNil(t, start0.Related)
+		require.NotNil(t, start1.Related)
+		assert.Equal(t, "LeaderWorkerSet", start0.Related.Kind)
+		assert.Equal(t, "LeaderWorkerSet", start1.Related.Kind)
+		assert.NotEqual(t, start0.Related.Name, start1.Related.Name)
+		assert.Contains(t, start0.Related.Name, "-0-")
+		assert.Contains(t, start1.Related.Name, "-1-")
+
+		// Drive rollout to completion and verify both slices emit distinct RollingUpdateCompleted events.
+		simulateAllReady(fakeClient)
+		completed := false
+		for range 20 {
+			result, recErr := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, recErr)
+			simulateAllReady(fakeClient)
+			if result.RequeueAfter == 0 {
+				completed = true
+				break
+			}
+		}
+		require.True(t, completed, "rollout should complete for all slices")
+
+		var done0, done1 *eventsv1.Event
+		sink.waitFor(t, "distinct RollingUpdateCompleted events for slices 0 and 1", func(created, patched []*eventsv1.Event) bool {
+			for _, ev := range patched {
+				if ev.Reason == EventReasonRollingUpdateCompleted {
+					t.Errorf("RollingUpdateCompleted was collapsed into an EventSeries: %s", ev.Note)
+					return true
+				}
+			}
+			done0 = findCreatedEvent(created, EventReasonRollingUpdateCompleted, "Update", fmt.Sprintf("Completed rolling update to revision %s for slice 0", targetRevision))
+			done1 = findCreatedEvent(created, EventReasonRollingUpdateCompleted, "Update", fmt.Sprintf("Completed rolling update to revision %s for slice 1", targetRevision))
+			return done0 != nil && done1 != nil
+		})
+		require.NotNil(t, done0.Related)
+		require.NotNil(t, done1.Related)
+		assert.NotEqual(t, done0.Related.Name, done1.Related.Name)
+		assert.Contains(t, done0.Related.Name, "-0-")
+		assert.Contains(t, done1.Related.Name, "-1-")
+	})
+
+	t.Run("bootstrap surge, drain blocked, and availability fallback stay distinct across slices while same-slice retries aggregate", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 4}, [2]int{1, 1}, [2]int{0, 0})
+		ds.Spec.Slices = ptr.To(int32(2))
+		createdAt := time.Now()
+		initial := [2]int32{1, 4}
+
+		var objects []client.Object
+		for slice := range 2 {
+			objects = append(objects, sliceRevisionLWSObjects(slice, "hashA", [2]int32{1, 3}, [2]int32{1, 3}, initial, createdAt)...)
+			objects = append(objects, sliceRevisionLWSObjects(slice, "hashB", [2]int32{1, 1}, [2]int32{1, 1}, initial, createdAt.Add(time.Hour))...)
+			objects = append(objects, sliceRevisionLWSObjects(slice, "hashC", [2]int32{0, 1}, [2]int32{0, 1}, initial, createdAt.Add(2*time.Hour))...)
+		}
+		fakeClient := newTestClient(objects...)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		executor := &RollingUpdateExecutor{LWSManager: newTestLWSManager(fakeClient), Record: recorder}
+		desired := resolveDesiredReplicasByRole(ds, nil)
+
+		reconcileSlice := func(slice int) {
+			t.Helper()
+			old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, slice, "hashC")
+			require.NoError(t, err)
+			require.NotNil(t, target)
+			_, complete, err := executor.ReconcileRevisionTransition(t.Context(), ds, slice, "hashC", old, target, desired)
+			require.NoError(t, err)
+			require.False(t, complete)
+		}
+
+		// Step 1: BootstrapSurge on both slices.
+		reconcileSlice(0)
+		reconcileSlice(1)
+		var bs0, bs1 *eventsv1.Event
+		sink.waitFor(t, "distinct BootstrapSurge events for slices 0 and 1", func(created, _ []*eventsv1.Event) bool {
+			bs0 = findCreatedEvent(created, EventReasonBootstrapSurge, "Bootstrap", "for slice 0")
+			bs1 = findCreatedEvent(created, EventReasonBootstrapSurge, "Bootstrap", "for slice 1")
+			return bs0 != nil && bs1 != nil
+		})
+		require.NotNil(t, bs0.Related)
+		require.NotNil(t, bs1.Related)
+		assert.Equal(t, "test-0-hashC-prefill", bs0.Related.Name)
+		assert.Equal(t, "test-1-hashC-prefill", bs1.Related.Name)
+
+		// Step 2: RevisionDrainBlocked on both slices.
+		reconcileSlice(0)
+		reconcileSlice(1)
+		var db0, db1 *eventsv1.Event
+		sink.waitFor(t, "distinct RevisionDrainBlocked events for slices 0 and 1", func(created, _ []*eventsv1.Event) bool {
+			db0 = findCreatedEvent(created, EventReasonRevisionDrainBlocked, "Wait", "for slice 0")
+			db1 = findCreatedEvent(created, EventReasonRevisionDrainBlocked, "Wait", "for slice 1")
+			return db0 != nil && db1 != nil
+		})
+		require.NotNil(t, db0.Related)
+		require.NotNil(t, db1.Related)
+		assert.NotEqual(t, db0.Related.Name, db1.Related.Name)
+
+		// Repeating RevisionDrainBlocked on slice 0 without workload changes still aggregates via EventSeries Patch.
+		reconcileSlice(0)
+		sink.waitFor(t, "same-slice RevisionDrainBlocked EventSeries patch", func(_, patched []*eventsv1.Event) bool {
+			for _, ev := range patched {
+				if ev.Reason == EventReasonRevisionDrainBlocked && strings.Contains(ev.Note, "for slice 0") {
+					return true
+				}
+			}
+			return false
+		})
+
+		// Step 3: AvailabilityFallback on both slices.
+		for slice := range 2 {
+			pod := podWithSchedulingCondition(
+				corev1.PodPending,
+				corev1.ConditionFalse,
+				corev1.PodReasonUnschedulable,
+				metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)),
+			)
+			pod.Name = fmt.Sprintf("hash-c-prefill-slice-%d", slice)
+			pod.Namespace = testNamespace
+			pod.Labels = map[string]string{leaderworkersetv1.SetNameLabelKey: fmt.Sprintf("test-%d-hashC-prefill", slice)}
+			require.NoError(t, fakeClient.Create(t.Context(), pod))
+		}
+		reconcileSlice(0)
+		reconcileSlice(1)
+		var af0, af1 *eventsv1.Event
+		sink.waitFor(t, "distinct AvailabilityFallback events for slices 0 and 1", func(created, _ []*eventsv1.Event) bool {
+			af0 = findCreatedEvent(created, EventReasonAvailabilityFallback, "ReleaseCapacity", "for slice 0")
+			af1 = findCreatedEvent(created, EventReasonAvailabilityFallback, "ReleaseCapacity", "for slice 1")
+			return af0 != nil && af1 != nil
+		})
+		require.NotNil(t, af0.Related)
+		require.NotNil(t, af1.Related)
+		assert.Equal(t, "test-0-hashB-prefill", af0.Related.Name)
+		assert.Equal(t, "test-1-hashB-prefill", af1.Related.Name)
 	})
 }

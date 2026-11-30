@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -136,7 +137,7 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 		return ctrl.Result{}, false, err
 	}
 
-	created, err := executor.ensureDesiredRevision(ctx, disaggregatedSet, slice, revision, roleNames, roleConfigs, newRevision, desiredReplicasByRole)
+	created, err := executor.ensureDesiredRevision(ctx, disaggregatedSet, slice, revision, roleNames, roleConfigs, oldRevisions, newRevision, desiredReplicasByRole)
 	if err != nil {
 		return ctrl.Result{}, false, err
 	}
@@ -146,6 +147,35 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
 	return executor.reconcileExistingRollout(ctx, disaggregatedSet, slice, oldRevisions, *newRevision, desiredReplicasByRole)
+}
+
+// sliceEventRelated returns a deterministic LeaderWorkerSet from the slice so
+// client-go's EventBroadcaster assigns each slice its own EventSeries key
+// (Event.Note is excluded from that key). It returns an untyped nil runtime.Object
+// when no candidate workload exists.
+func sliceEventRelated(preferredRoles []string, revisions ...disaggregatedsetutils.RevisionRoles) runtime.Object {
+	for _, rev := range revisions {
+		if len(rev.Roles) == 0 {
+			continue
+		}
+		for _, role := range preferredRoles {
+			if lws := rev.Roles[role]; lws != nil {
+				return lws
+			}
+		}
+		var firstRole string
+		var firstLWS *leaderworkersetv1.LeaderWorkerSet
+		for role, lws := range rev.Roles {
+			if lws != nil && (firstLWS == nil || role < firstRole) {
+				firstRole = role
+				firstLWS = lws
+			}
+		}
+		if firstLWS != nil {
+			return firstLWS
+		}
+	}
+	return nil
 }
 
 // ensureDesiredRevision makes the target revision structurally complete before
@@ -160,13 +190,14 @@ func (executor *RollingUpdateExecutor) ensureDesiredRevision(
 	revision string,
 	roleNames []string,
 	roleConfigs map[string]*disaggregatedsetv1.DisaggregatedRoleSpec,
+	oldRevisions disaggregatedsetutils.RevisionRolesList,
 	newRevision *disaggregatedsetutils.RevisionRoles,
 	desiredReplicasByRole map[string]int,
 ) (bool, error) {
 	log := logf.FromContext(ctx)
 	if newRevision == nil {
 		log.Info("Initiating new rolling update", "revision", revision, "slice", slice)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonRollingUpdateStarted,
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roleNames, oldRevisions...), corev1.EventTypeNormal, EventReasonRollingUpdateStarted,
 			"Update", "Started rolling update to revision %s for slice %d", revision, slice)
 	}
 
@@ -235,7 +266,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 			}
 		}
 		log.Info("Rolling update complete", "revision", targetRevision.Revision, "slice", slice)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonRollingUpdateCompleted, "Update", "Completed rolling update to revision %s for slice %d", targetRevision.Revision, slice)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(inputs.allRoleNames, targetRevision), corev1.EventTypeNormal, EventReasonRollingUpdateCompleted, "Update", "Completed rolling update to revision %s for slice %d", targetRevision.Revision, slice)
 		return ctrl.Result{}, true, nil
 	}
 	candidates := orderedRevisionCandidates(oldRevisions, inputs.readiness)
@@ -284,7 +315,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 	if selectedStep == nil {
 		reason := "no feasible replica change is currently available within the rollout constraints"
 		log.Info("Rolling update is temporarily blocked; waiting for state to change", "slice", slice, "reason", reason)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonRevisionDrainBlocked, "Wait", "Waiting to retire an old revision for slice %d: %s", slice, reason)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(inputs.allRoleNames, targetRevision), corev1.EventTypeNormal, EventReasonRevisionDrainBlocked, "Wait", "Waiting to retire an old revision for slice %d: %s", slice, reason)
 		return ctrl.Result{RequeueAfter: idleRolloutRetry}, false, nil
 	}
 
@@ -516,7 +547,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 	if selectedStep.Kind == BootstrapSurgeStep {
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, selectedState, selectedStep)
 		log.Info("Used bootstrap surge to unblock rolling update", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v without a free maxSurge slot to preserve revision completeness for slice %d", roles, slice)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, targetRevision), corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v without a free maxSurge slot to preserve revision completeness for slice %d", roles, slice)
 	}
 	if growFirst {
 		if err := drain(); err != nil {
@@ -526,7 +557,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 	if selectedStep.Kind == UnavailableFallbackStep {
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
 		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
 	}
 	return nil
 }

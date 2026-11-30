@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -1632,4 +1633,72 @@ func TestCanaryRestorationEventsIncludeSliceIndex(t *testing.T) {
 			require.NotContains(t, joined, "for slice 0")
 		}
 	}
+}
+
+func TestCanaryRestorationEventsNotDeduplicatedAcrossSlices(t *testing.T) {
+	t.Parallel()
+
+	desired := [2]int32{1, 4}
+	ds := newTwoRoleTestDisaggregatedSet(desired, [2]int{1, 1}, [2]int{})
+	ds.Spec.Slices = ptr.To(int32(2))
+	setCanaryPercent(ds, 0)
+
+	var objects []client.Object
+	for slice := range 2 {
+		objects = append(objects, sliceRevisionLWSObjects(slice, "stable", [2]int32{1, 1}, [2]int32{0, 1}, desired, time.Unix(0, 0))...)
+		objects = append(objects, sliceRevisionLWSObjects(slice, "previous", [2]int32{1, 3}, [2]int32{1, 3}, desired, time.Unix(1, 0))...)
+		objects = append(objects, sliceRevisionLWSObjects(slice, "current", [2]int32{1, 1}, [2]int32{1, 1}, desired, time.Unix(2, 0))...)
+		pod := podWithSchedulingCondition(
+			corev1.PodPending,
+			corev1.ConditionFalse,
+			corev1.PodReasonUnschedulable,
+			metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)),
+		)
+		pod.Name = fmt.Sprintf("restoring-prefill-slice-%d", slice)
+		pod.Namespace = testNamespace
+		pod.Labels = map[string]string{leaderv1.SetNameLabelKey: fmt.Sprintf("test-%d-stable-prefill", slice)}
+		objects = append(objects, pod)
+	}
+
+	c := newTestClient(objects...)
+	executor := newTestExecutor(c)
+	recorder, sink := newTestEventBroadcaster(t, c.Scheme())
+	executor.Record = recorder
+	desiredByRole := resolveDesiredReplicasByRole(ds, nil)
+
+	for slice := range 2 {
+		for range 2 {
+			old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, slice, "current")
+			require.NoError(t, err)
+			require.NotNil(t, target)
+			_, complete, err := executor.ReconcileRevisionTransition(t.Context(), ds, slice, "current", old, target, desiredByRole)
+			require.NoError(t, err)
+			require.False(t, complete)
+		}
+	}
+
+	var bs0, bs1, af0, af1 *eventsv1.Event
+	var collapsed []*eventsv1.Event
+	sink.waitFor(t, "distinct canary restoration events for slices 0 and 1", func(created, patched []*eventsv1.Event) bool {
+		for _, ev := range patched {
+			if ev.Reason == EventReasonBootstrapSurge || ev.Reason == EventReasonAvailabilityFallback {
+				collapsed = append(collapsed, ev)
+				return true
+			}
+		}
+		bs0 = findCreatedEvent(created, EventReasonBootstrapSurge, "Bootstrap", "for slice 0")
+		bs1 = findCreatedEvent(created, EventReasonBootstrapSurge, "Bootstrap", "for slice 1")
+		af0 = findCreatedEvent(created, EventReasonAvailabilityFallback, "ReleaseCapacity", "for slice 0")
+		af1 = findCreatedEvent(created, EventReasonAvailabilityFallback, "ReleaseCapacity", "for slice 1")
+		return bs0 != nil && bs1 != nil && af0 != nil && af1 != nil
+	})
+	require.Empty(t, collapsed, "canary restoration events for distinct slices must not collapse into an EventSeries")
+	require.NotNil(t, bs0.Related)
+	require.NotNil(t, bs1.Related)
+	require.NotNil(t, af0.Related)
+	require.NotNil(t, af1.Related)
+	require.Equal(t, "test-0-stable-decode", bs0.Related.Name)
+	require.Equal(t, "test-1-stable-decode", bs1.Related.Name)
+	require.Equal(t, "test-0-current-prefill", af0.Related.Name)
+	require.Equal(t, "test-1-current-prefill", af1.Related.Name)
 }

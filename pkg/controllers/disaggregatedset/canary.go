@@ -449,14 +449,14 @@ func (executor *RollingUpdateExecutor) applyCanaryRestoration(ctx context.Contex
 	}
 	if step.Kind == BootstrapSurgeStep {
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, state, step)
-		executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v while restoring the stable canary share for slice %d", roles, slice)
+		executor.Record.Eventf(ds, sliceEventRelated(roles, growing, draining), corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v while restoring the stable canary share for slice %d", roles, slice)
 	}
 	if err := executor.scaleRevision(ctx, ds, draining, inputs.allRoleNames, step.Past, scaleDown); err != nil {
 		return err
 	}
 	if step.Kind == UnavailableFallbackStep {
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, state, step)
-		executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable stable roles %v", draining.Revision, slice, roles)
+		executor.Record.Eventf(ds, sliceEventRelated(roles, draining, growing), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable stable roles %v", draining.Revision, slice, roles)
 	}
 	return nil
 }
