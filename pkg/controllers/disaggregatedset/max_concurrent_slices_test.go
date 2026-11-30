@@ -1087,6 +1087,111 @@ func TestMaxConcurrentSlicesMidRolloutDynamics(t *testing.T) {
 		require.Empty(t, r.LWSManager.pending.creates)
 	})
 
+	t.Run("externally deleted superseded canary child clears reservation and unblocks later slices", func(t *testing.T) {
+		t.Parallel()
+		ds := newMultiSliceDS(2, [2]int32{4, 4}, [2]int{2, 2}, [2]int{0, 0}, "img:A")
+		setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+		setCanaryPercent(ds, 50)
+		ds.Spec.RolloutStrategy.Canary.Dimension = disaggv1.CanaryDimensionGroups
+		revA := disaggutils.ComputeDisaggregatedSetRevision(ds)
+
+		seedObjs := append([]client.Object{ds}, seedMultiSliceLWS(ds, revA, [2]int32{4, 4}, time.Unix(1, 0))...)
+		c := interceptor.NewClient(newTestClient(seedObjs...), interceptor.Funcs{
+			Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if obj.GetUID() == "" {
+					obj.SetUID(types.UID(obj.GetName()))
+				}
+				return cli.Create(ctx, obj, opts...)
+			},
+		})
+		r := newTestReconciler(c)
+		r.Record = &events.FakeRecorder{}
+		r.LWSManager.pending = testPendingWrites(c)
+		r.LWSManager.pending.initialized = map[types.UID]client.ObjectKey{}
+		for _, obj := range seedObjs {
+			if lws, ok := obj.(*leaderv1.LeaderWorkerSet); ok {
+				r.LWSManager.pending.initialized[lws.UID] = client.ObjectKeyFromObject(ds)
+			}
+		}
+
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
+		// Step 1: update A -> B and reconcile once so slice 0 creates its zero-replica B children.
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, ds))
+		revB := setDSImage(ds, "img:B")
+		require.NoError(t, c.Update(t.Context(), ds))
+		_, err := r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		bChildren := lwsRevisionsBySlice(t, c)[0][revB]
+		require.Len(t, bChildren, 2, "slice 0 must create both zero-replica B children")
+		require.Len(t, r.LWSManager.pending.creates, 2)
+
+		// Step 2: externally delete slice 0's B children before the next reconcile, then switch to C.
+		for _, lws := range bChildren {
+			require.NoError(t, c.Delete(t.Context(), lws))
+		}
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, ds))
+		revC := setDSImage(ds, "img:C")
+		require.NoError(t, c.Update(t.Context(), ds))
+
+		// Step 3: reconcile with readiness simulation; slice 0 settles at A=2/C=2,
+		// clears the superseded deleted-B reservations once C is observed, and
+		// slice 1 proceeds to its Ready A=2/C=2 hold.
+		settled := false
+		for range 60 {
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			syncAllLWSReady(t, c)
+			bySlice := lwsRevisionsBySlice(t, c)
+			bothAtHold := true
+			for s := range 2 {
+				for _, role := range testRoleNames() {
+					lwsA := bySlice[s][revA][role]
+					lwsC := bySlice[s][revC][role]
+					if lwsA == nil || lwsC == nil ||
+						getLWSReplicas(lwsA) != 2 || lwsA.Status.ReadyReplicas != 2 ||
+						getLWSReplicas(lwsC) != 2 || lwsC.Status.ReadyReplicas != 2 {
+						bothAtHold = false
+					}
+				}
+			}
+			require.NoError(t, c.Get(t.Context(), req.NamespacedName, ds))
+			if bothAtHold && ds.Status.Canary != nil && ds.Status.Canary.Settled {
+				settled = true
+				break
+			}
+		}
+		require.True(t, settled, "slice 1 must not stall on deleted superseded B reservations")
+		require.Empty(t, r.LWSManager.pending.creates)
+	})
+
+	t.Run("observeEvent clears pending create on matching UID and ignores stale UID", func(t *testing.T) {
+		t.Parallel()
+		ds := newMultiSliceDS(2, [2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0}, "img:v0")
+		cached := newTestClient(ds)
+		pending := testPendingWrites(cached)
+
+		lws := &leaderv1.LeaderWorkerSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ds.Namespace,
+				Name:      "ds-0-revC-prefill",
+				UID:       "uid-new",
+			},
+		}
+		pending.recordCreate(ds, 0, lws)
+
+		stale := lws.DeepCopy()
+		stale.UID = "uid-old"
+		pending.observeEvent(stale)
+		require.True(t, pending.pendingRolloutSlices(t.Context(), ds.UID).Has("0"), "event for an older UID must not clear a newer creation")
+
+		pending.observeEvent(lws)
+		require.Empty(t, pending.creates, "matching watch event must clear pending create even when object is already gone from cache")
+		require.Empty(t, pending.pendingRolloutSlices(t.Context(), ds.UID))
+
+		pending.forget(client.ObjectKeyFromObject(ds))
+		require.Empty(t, pending.observedSeq)
+	})
+
 	t.Run("raising admits more slices immediately and lowering lets active slices finish", func(t *testing.T) {
 		t.Parallel()
 		ds := newMultiSliceDS(4, [2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0}, "img:v0")

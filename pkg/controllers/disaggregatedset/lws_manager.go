@@ -1074,9 +1074,10 @@ func isUnscaledCreation(lws *leaderworkersetv1.LeaderWorkerSet) bool {
 // cannot over-admit past maxConcurrentSlices while the informer catches up.
 type pendingWrites struct {
 	client.Reader
-	mu            sync.Mutex
-	writes        map[client.ObjectKey]*pendingWrite
-	nextCreateSeq uint64
+	mu          sync.Mutex
+	writes      map[client.ObjectKey]*pendingWrite
+	nextSeq     uint64
+	observedSeq map[types.UID]observedWatermark
 	// Unobserved creations recorded for slice concurrency admission.
 	creates map[client.ObjectKey]*pendingCreate
 	// UIDs created here or whose writes were observed; restart repeats takeover.
@@ -1084,10 +1085,16 @@ type pendingWrites struct {
 	initialized map[types.UID]client.ObjectKey
 }
 
+type observedWatermark struct {
+	parent client.ObjectKey
+	seq    uint64
+}
+
 type pendingCreate struct {
 	owner  types.UID
 	parent client.ObjectKey
 	slice  string
+	uid    types.UID
 	seq    uint64
 }
 
@@ -1099,11 +1106,28 @@ type pendingWrite struct {
 	receipt string
 	deleted bool
 	rollout bool
+	seq     uint64
 	// Version read from this informer and used as the mutation precondition.
 	baseVersion string
 	// Replaying the same conditional mutation resolves an ambiguous transport
 	// error. We never turn a timeout into permission to forget a possible write.
 	retry func(context.Context) error
+}
+
+func isCreateObserved(created pendingCreate, lws *leaderworkersetv1.LeaderWorkerSet) bool {
+	return created.uid == "" || lws.UID == created.uid || lws.DeletionTimestamp.IsZero()
+}
+
+func (o *pendingWrites) advanceObservedLocked(owner types.UID, parent client.ObjectKey, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	if o.observedSeq == nil {
+		o.observedSeq = make(map[types.UID]observedWatermark)
+	}
+	if current := o.observedSeq[owner]; seq > current.seq {
+		o.observedSeq[owner] = observedWatermark{parent: parent, seq: seq}
+	}
 }
 
 func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, slice int, lws *leaderworkersetv1.LeaderWorkerSet) {
@@ -1112,13 +1136,36 @@ func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, sl
 	if o.creates == nil {
 		o.creates = make(map[client.ObjectKey]*pendingCreate)
 	}
-	o.nextCreateSeq++
+	o.nextSeq++
 	o.creates[client.ObjectKeyFromObject(lws)] = &pendingCreate{
 		owner:  ds.UID,
 		parent: client.ObjectKeyFromObject(ds),
 		slice:  strconv.Itoa(slice),
-		seq:    o.nextCreateSeq,
+		uid:    lws.UID,
+		seq:    o.nextSeq,
 	}
+}
+
+// observeEvent records that the LWS informer processed an add, update, or
+// delete event (including tombstones) for lws. When a child is created and
+// externally deleted before the next Reconcile runs, the watch notification
+// clears its pending-create reservation without an uncached API-server read.
+func (o *pendingWrites) observeEvent(lws *leaderworkersetv1.LeaderWorkerSet) {
+	if lws == nil {
+		return
+	}
+	key := client.ObjectKeyFromObject(lws)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	current := o.creates[key]
+	if current == nil {
+		return
+	}
+	if current.uid != "" && lws.UID != current.uid {
+		return
+	}
+	o.advanceObservedLocked(current.owner, current.parent, current.seq)
+	delete(o.creates, key)
 }
 
 // pendingRolloutSlices returns the set of slice labels that still have an
@@ -1127,6 +1174,8 @@ func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, sl
 // slice.
 func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UID) sets.Set[string] {
 	o.mu.Lock()
+	watermark := o.observedSeq[owner].seq
+	parent := o.observedSeq[owner].parent
 	var creates map[client.ObjectKey]pendingCreate
 	for key, created := range o.creates {
 		if created.owner == owner {
@@ -1152,29 +1201,41 @@ func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UI
 	}
 
 	pending := sets.New[string]()
+	var resolvedCreates map[client.ObjectKey]pendingCreate
+	var notFoundCreates map[client.ObjectKey]pendingCreate
+	markResolved := func(key client.ObjectKey, created pendingCreate) {
+		if resolvedCreates == nil {
+			resolvedCreates = make(map[client.ObjectKey]pendingCreate)
+		}
+		resolvedCreates[key] = created
+	}
+
 	for key, created := range creates {
 		if o.Reader == nil {
 			pending.Insert(created.slice)
 			continue
 		}
 		lws := &leaderworkersetv1.LeaderWorkerSet{}
-		if err := o.Get(ctx, key, lws); err == nil {
-			o.mu.Lock()
-			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
-				delete(o.creates, key)
+		err := o.Get(ctx, key, lws)
+		if err == nil && isCreateObserved(created, lws) {
+			markResolved(key, created)
+			if created.seq > watermark {
+				watermark = created.seq
+				parent = created.parent
 			}
-			o.mu.Unlock()
 			continue
 		}
-		// Retain the reservation until the informer observes the object (or
-		// mutate/forget clears it), never on cached NotFound plus elapsed time.
+		if apierrors.IsNotFound(err) {
+			if notFoundCreates == nil {
+				notFoundCreates = make(map[client.ObjectKey]pendingCreate)
+			}
+			notFoundCreates[key] = created
+			continue
+		}
 		pending.Insert(created.slice)
 	}
 
 	for key, written := range writes {
-		if pending.Has(written.slice) {
-			continue
-		}
 		if o.Reader == nil {
 			pending.Insert(written.slice)
 			continue
@@ -1188,11 +1249,40 @@ func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UI
 		seen := apierrors.IsNotFound(err) || lws.UID != written.uid || !lws.DeletionTimestamp.IsZero()
 		receiptObserved := err == nil && !written.deleted && lws.DeletionTimestamp.IsZero() &&
 			lws.UID == written.uid && lws.Annotations[observationReceiptAnnotation] == written.receipt
+		if receiptObserved && written.seq > watermark {
+			watermark = written.seq
+			parent = written.parent
+		}
 		obsolete := written.retry != nil && written.baseVersion != "" && err == nil &&
 			lws.UID == written.uid && lws.ResourceVersion != written.baseVersion
 		if !seen && !receiptObserved && !obsolete {
 			pending.Insert(written.slice)
 		}
+	}
+
+	// Within a single DisaggregatedSet, reconciles are sequential and the LWS
+	// informer delivers events in etcd ResourceVersion order. Once a strictly
+	// later create or write receipt for this owner is observed, an earlier
+	// creation that still returns NotFound was already deleted.
+	for key, created := range notFoundCreates {
+		if created.seq < watermark {
+			markResolved(key, created)
+			continue
+		}
+		pending.Insert(created.slice)
+	}
+
+	if len(resolvedCreates) > 0 || watermark > 0 {
+		o.mu.Lock()
+		if watermark > 0 {
+			o.advanceObservedLocked(owner, parent, watermark)
+		}
+		for key, created := range resolvedCreates {
+			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
+				delete(o.creates, key)
+			}
+		}
+		o.mu.Unlock()
 	}
 	return pending
 }
@@ -1236,6 +1326,8 @@ func (o *pendingWrites) mutate(ctx context.Context, lws *leaderworkersetv1.Leade
 	}
 	// Record before the request, including when its outcome is not known.
 	o.mu.Lock()
+	o.nextSeq++
+	written.seq = o.nextSeq
 	o.writes[key] = written
 	o.mu.Unlock()
 	err := apply(ctx)
@@ -1269,6 +1361,11 @@ func (o *pendingWrites) forget(parent client.ObjectKey) {
 			delete(o.initialized, uid)
 		}
 	}
+	for owner, wm := range o.observedSeq {
+		if wm.parent == parent {
+			delete(o.observedSeq, owner)
+		}
+	}
 }
 
 // observed checks a whole slice, not just the next LWS to change. Otherwise a
@@ -1296,8 +1393,9 @@ func (o *pendingWrites) observed(ctx context.Context, owner types.UID, slice str
 			continue
 		}
 		lws := &leaderworkersetv1.LeaderWorkerSet{}
-		if err := o.Get(ctx, key, lws); err == nil {
+		if err := o.Get(ctx, key, lws); err == nil && isCreateObserved(created, lws) {
 			o.mu.Lock()
+			o.advanceObservedLocked(created.owner, created.parent, created.seq)
 			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
 				delete(o.creates, key)
 			}
@@ -1334,6 +1432,7 @@ func (o *pendingWrites) checkWrite(ctx context.Context, key client.ObjectKey, wr
 		if current := o.writes[key]; current != nil && current.receipt == written.receipt && current.uid == written.uid {
 			delete(o.writes, key)
 			if receiptObserved {
+				o.advanceObservedLocked(written.owner, written.parent, written.seq)
 				if o.initialized == nil {
 					o.initialized = make(map[types.UID]client.ObjectKey)
 				}

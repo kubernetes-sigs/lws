@@ -786,7 +786,10 @@ func (r *DisaggregatedSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&disaggregatedsetv1.DisaggregatedSet{}).
 		Owns(&disaggregatedsetv1.DisaggregatedSetRoleScaler{}).
-		WatchesRawSource(observer.Source(disaggregatedSetRequest)).
+		WatchesRawSource(observer.Source(func(lws *leaderworkersetv1.LeaderWorkerSet) (ctrl.Request, bool) {
+			r.LWSManager.pending.observeEvent(lws)
+			return disaggregatedSetRequest(lws)
+		})).
 		Named("disaggregatedset")
 	if features.Enabled(features.AutoComputeDomain) {
 		ctrlBuilder = ctrlBuilder.
