@@ -354,7 +354,7 @@ The first action asks for `percent`, an integer from 0 to 100; it may advance a 
 Use the Argo CD resource menu for the parameterized action. In the tested releases, the ordinary `argocd app actions run` command has no parameter flag; the API also supports parameters from 3.1 onward.
 
 {{% alert title="Choose one owner for promotion" color="warning" %}}
-These actions change the live DisaggregatedSet, **not Git**. A later sync or automatic self-heal can restore the percentage from Git. Prefer Git-owned progression. Do not mix manual actions, Git updates, and another promotion controller without explicitly assigning ownership of the percentage.
+These actions change the live DisaggregatedSet, **not Git**. If Git still says 25 after a live promotion to 50, the two disagree. A later sync or self-heal tries to apply Git's value, but LWS rejects the decrease; comparison or sync can fail instead of undoing the promotion. Prefer Git-owned progression, or configure the ownership handoff below before promoting outside Git. Do not mix manual actions, Git updates, and another promotion controller without assigning ownership of the percentage.
 {{% /alert %}}
 
 ## Optional external automation
