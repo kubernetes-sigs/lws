@@ -6,15 +6,25 @@ description: >
   Configure Argo CD, promote a DisaggregatedSet through Git, and roll back safely.
 ---
 
-Argo CD applies your YAML from Git; **LWS performs the canary rollout**. Add a health check so Argo CD shows when each requested percentage is ready. No custom Argo CD image is needed. The percentage controls replica groups or slices, not request-traffic weights.
+Argo CD applies your YAML from Git; **DisaggregatedSet performs the canary rollout**. Add a health check so Argo CD shows when each requested percentage is ready. No custom Argo CD image is needed. The percentage controls replica groups or slices, not request-traffic weights.
 
-{{% alert title="Install matching controller and CRDs" color="info" %}}
-Install both an LWS controller and CRDs supporting `spec.rolloutStrategy.canary.percent`, included in development `main` by [#1307](https://github.com/kubernetes-sigs/lws/pull/1307). An older controller does not honor the hold; older CRDs do not accept the configuration. Upgrading only one is not sufficient.
-{{% /alert %}}
+Before starting, install an LWS release and matching CRDs that support `spec.rolloutStrategy.canary.percent`.
 
 ### Argo CD versions
 
-This guide passed live tests on stock **Argo CD 3.4.15, 3.5.9 and 3.6.3**, with real LWS Pods on Kubernetes 1.34.0, on November 30, 2026. Use a maintained release.
+**Oldest version tested end to end: Argo CD 3.4.15.** Use a maintained release; this is a testing boundary, not a claim that earlier versions cannot work.
+
+| Argo CD version tested | Validation of this guide |
+| --- | --- |
+| 3.0.0 | Health check passed locally; current live rollout not tested |
+| 3.1.0 | Health check passed locally; current live rollout not tested |
+| 3.2.0 | Health check passed locally; current live rollout not tested |
+| 3.3.0 | Health check passed locally; current live rollout not tested |
+| 3.4.15 | Git sync, health and full rollout passed end to end |
+| 3.5.9 | Git sync, health and full rollout passed end to end |
+| 3.6.3 | Git sync, health and full rollout passed end to end |
+
+Checked November 30, 2026. Live tests used stock Argo CD, the current DisaggregatedSet controller and real Pods on Kubernetes 1.34.0. Local checks evaluate the health script with fixtures; they do not validate a complete deployment. Check [Argo CD's Kubernetes compatibility](https://argo-cd.readthedocs.io/en/stable/operator-manual/tested-kubernetes-versions/) when choosing versions.
 
 ## Configure Argo CD
 

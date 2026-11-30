@@ -36,8 +36,6 @@ The minimum Ready count is `desired - maxUnavailable`; the maximum requested cou
 
 ## One percentage for all roles
 
-This feature is provided by [the percentage-canary implementation in #1307](https://github.com/kubernetes-sigs/lws/pull/1307) and requires its controller and matching CRDs.
-
 Use one set-wide percentage to hold a rollout for canary analysis:
 
 ```yaml
