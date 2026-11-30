@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,6 +43,7 @@ import (
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	"sigs.k8s.io/lws/pkg/utils"
 	accelerator "sigs.k8s.io/lws/pkg/utils/accelerators"
+	controllerutils "sigs.k8s.io/lws/pkg/utils/controller"
 )
 
 type LeaderWorkerSetWebhook struct {
@@ -166,6 +168,14 @@ func (r *LeaderWorkerSetWebhook) ValidateUpdate(ctx context.Context, oldLws, new
 	}
 	if newSubGroupPolicy == nil && oldSubGroupPolicy != nil {
 		allErrs = append(allErrs, field.Invalid(subGroupSizePath, oldSubGroupPolicy.SubGroupSize, "cannot remove subGroupSize after enabled"))
+	}
+	// StatefulSet volumeClaimTemplates are immutable. A change that reaches the
+	// StatefulSets would make every later apply of them fail, which stops
+	// scaling and rollouts. Fields that are not copied to the StatefulSets are
+	// left mutable.
+	if !apiequality.Semantic.DeepEqual(controllerutils.GetPVCApplyConfiguration(newLws), controllerutils.GetPVCApplyConfiguration(oldLws)) {
+		allErrs = append(allErrs, field.Forbidden(specPath.Child("leaderWorkerTemplate", "volumeClaimTemplates"),
+			"volumeClaimTemplates cannot be changed after creation, except for fields that are not copied to the StatefulSets"))
 	}
 	if newLws.Spec.NetworkConfig != nil && newLws.Spec.NetworkConfig.SubdomainPolicy == nil {
 		allErrs = append(allErrs, field.Invalid(specPath.Child("networkConfig", "subdomainPolicy"), newLws.Spec.NetworkConfig.SubdomainPolicy, "cannot set subdomainPolicy as null"))

@@ -1383,6 +1383,89 @@ func TestValidateUpdatePlacementPolicyMutable(t *testing.T) {
 	}
 }
 
+func TestValidateUpdateVolumeClaimTemplates(t *testing.T) {
+	claim := func(storage string) corev1.PersistentVolumeClaim {
+		return corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "weights"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(storage)},
+				},
+			},
+		}
+	}
+	tests := []struct {
+		name    string
+		mutate  func(lws *v1.LeaderWorkerSet)
+		wantErr bool
+	}{
+		{name: "unchanged", mutate: func(*v1.LeaderWorkerSet) {}},
+		{
+			name: "same quantity written differently",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates[0] = claim("1024Mi")
+			},
+		},
+		{
+			// Labels are not copied to the StatefulSets.
+			name: "label added",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates[0].Labels = map[string]string{"a": "b"}
+			},
+		},
+		{name: "replicas changed", mutate: func(lws *v1.LeaderWorkerSet) { lws.Spec.Replicas = ptr.To[int32](3) }},
+		{
+			name: "storage request changed",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates[0] = claim("2Gi")
+			},
+			wantErr: true,
+		},
+		{
+			name: "storage class set",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates[0].Spec.StorageClassName = ptr.To("fast")
+			},
+			wantErr: true,
+		},
+		{
+			name: "template added",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				extra := claim("1Gi")
+				extra.Name = "cache"
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = append(lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates, extra)
+			},
+			wantErr: true,
+		},
+		{
+			name:    "template removed",
+			mutate:  func(lws *v1.LeaderWorkerSet) { lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = nil },
+			wantErr: true,
+		},
+	}
+
+	r := &LeaderWorkerSetWebhook{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldLws := wrappers.BuildLeaderWorkerSet("default").
+				VolumeClaimTemplates([]corev1.PersistentVolumeClaim{claim("1Gi")}).Obj()
+			newLws := oldLws.DeepCopy()
+			tc.mutate(newLws)
+			_, err := r.ValidateUpdate(context.Background(), oldLws, newLws)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "spec.leaderWorkerTemplate.volumeClaimTemplates") {
+					t.Fatalf("ValidateUpdate() error = %v, want a volumeClaimTemplates error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateUpdate() error = %v, want nil", err)
+			}
+		})
+	}
+}
+
 func TestValidatePlacementPolicyAnnotationConflict(t *testing.T) {
 	rack := &v1.SubGroupPlacementPolicy{Type: v1.PlacementExclusiveTopology, Topology: "rack"}
 	none := &v1.SubGroupPlacementPolicy{Type: v1.PlacementNone}
