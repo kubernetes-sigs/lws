@@ -58,3 +58,32 @@ Every child resource is labeled with:
 - `disaggregatedset.x-k8s.io/name`: Name of the parent DisaggregatedSet
 - `disaggregatedset.x-k8s.io/slice`: Slice index (`"0"`, `"1"`, ...)
 - `disaggregatedset.x-k8s.io/role`: Role name (`"prefill"`, `"decode"`)
+- `disaggregatedset.x-k8s.io/revision`: Revision hash of the resource
+
+---
+
+## Observing Slice Rollout Progress
+
+`DisaggregatedSet.status` exposes three scalar fields for slice rollout progress:
+
+- `status.targetRevision`: Revision hash computed from the desired templates.
+- `status.updatedSlices`: Number of slices where every current role has a live target-revision `LeaderWorkerSet` and no active old revision remains.
+- `status.updatingSlices`: Number of slices in mid-rollout.
+
+Slices outside those two counts (`spec.slices - status.updatedSlices - status.updatingSlices`) wait on an earlier revision or await initial creation.
+Replica readiness stays separate in `status.roleStatuses` and the `Available` condition.
+During a settled `Slices` canary, selected slices retain `canary-stable` baseline workloads at zero replicas and count in `status.updatedSlices`.
+
+Run `kubectl get disaggregatedset` (or `kubectl get dset`) to view slice progress:
+
+```bash
+kubectl get dset
+# NAME           SLICES   UPDATED   UPDATING   AVAILABLE   AGE
+# my-inference   4        2         1          False       10m
+
+kubectl get dset -o wide
+# NAME           SLICES   UPDATED   UPDATING   AVAILABLE   REVISION   AGE
+# my-inference   4        2         1          False       7f9b8c21   10m
+```
+
+Combine `status.targetRevision` with the `disaggregatedset.x-k8s.io/slice` and `disaggregatedset.x-k8s.io/revision` labels on child `LeaderWorkerSet` objects to inspect one slice.

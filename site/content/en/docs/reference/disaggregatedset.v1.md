@@ -578,6 +578,28 @@ created, so changing it takes effect on the next rollout.</p>
    <p>observedGeneration is the most recent generation observed for this DisaggregatedSet.</p>
 </td>
 </tr>
+<tr><td><code>targetRevision</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>TargetRevision identifies the revision computed from the desired templates.</p>
+</td>
+</tr>
+<tr><td><code>updatedSlices</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatedSlices counts slices where every current role has a live target-revision
+workload and no active old revision remains.</p>
+</td>
+</tr>
+<tr><td><code>updatingSlices</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatingSlices counts slices currently mid-rollout.</p>
+</td>
+</tr>
 <tr><td><code>roleStatuses</code><br/>
 <a href="#disaggregatedset-x-k8s-io-v1-RoleStatus"><code>[]RoleStatus</code></a>
 </td>
