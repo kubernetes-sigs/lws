@@ -3853,32 +3853,85 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 		}
 		return objs
 	}
+	// retainedObjs matches what an exhausted group looks like once the pod
+	// controller has terminated it: the leader is deleted but retained by the
+	// cleanup finalizer until the group is recovered.
+	retainedObjs := func(lws *leaderworkerset.LeaderWorkerSet, count int) []client.Object {
+		objs := newObjs(lws, count)
+		for i := range 2 {
+			pod := objs[i].(*corev1.Pod)
+			pod.Finalizers = append(pod.Finalizers, leaderworkerset.GroupRestartBudgetCleanupFinalizer)
+			pod.DeletionTimestamp = ptr.To(metav1.Now())
+		}
+		return objs
+	}
+	leaders := []struct {
+		name string
+		objs func(lws *leaderworkerset.LeaderWorkerSet, count int) []client.Object
+	}{
+		{name: "marked leader", objs: newObjs},
+		{name: "retained terminated leader", objs: retainedObjs},
+	}
 
-	t.Run("scale-down pass", func(t *testing.T) {
-		lws := combinedRolloutLWS(4, intstr.FromInt32(1), 0)
-		// Ordinals 0 and 1 are Degraded, 2..5 Ready. Scale 6 -> 4.
+	// A surge budget must not hold the scale-down either: a Degraded group is
+	// unready until someone intervenes, so surge kept for it is never released.
+	budgets := []struct {
+		name           string
+		maxUnavailable int32
+		maxSurge       int32
+	}{
+		{name: "maxUnavailable 1 maxSurge 0", maxUnavailable: 1, maxSurge: 0},
+		{name: "maxUnavailable 1 maxSurge 1", maxUnavailable: 1, maxSurge: 1},
+		{name: "maxUnavailable 0 maxSurge 1", maxUnavailable: 0, maxSurge: 1},
+	}
+	for _, l := range leaders {
+		for _, b := range budgets {
+			t.Run(l.name+"/"+b.name, func(t *testing.T) {
+				t.Run("scale-down pass", func(t *testing.T) {
+					lws := combinedRolloutLWS(4, intstr.FromInt32(b.maxUnavailable), b.maxSurge)
+					// Ordinals 0 and 1 are Degraded, 2..5 Ready. Scale 6 -> 4.
+					sts := combinedRolloutSts(lws, 6, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"})
+					r, _ := lwsStatusNewReconciler(t, l.objs(lws, 6)...)
+					plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+					if err != nil {
+						t.Fatalf("planRollingUpdate() error = %v", err)
+					}
+					if plan.replicas != 4 || plan.baseline != nil {
+						t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
+					}
+				})
+
+				t.Run("surplus ordinal after scale-down", func(t *testing.T) {
+					lws := combinedRolloutLWS(4, intstr.FromInt32(b.maxUnavailable), b.maxSurge)
+					// The StatefulSet still has five ordinals and no active rollout.
+					sts := combinedRolloutSts(lws, 5, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "4"})
+					r, _ := lwsStatusNewReconciler(t, l.objs(lws, 5)...)
+					plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+					if err != nil {
+						t.Fatalf("planRollingUpdate() error = %v", err)
+					}
+					if plan.replicas != 4 || plan.baseline != nil {
+						t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
+					}
+				})
+			})
+		}
+	}
+
+	t.Run("surge is still kept for a group that is starting", func(t *testing.T) {
+		lws := combinedRolloutLWS(4, intstr.FromInt32(0), 1)
+		// Ordinal 0 is Degraded and ordinal 1 is unready but not Degraded, so
+		// it is expected to come up and ordinal 4 covers it meanwhile.
+		objs := newObjs(lws, 6)
+		delete(objs[1].(*corev1.Pod).Annotations, leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey)
 		sts := combinedRolloutSts(lws, 6, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"})
-		r, _ := lwsStatusNewReconciler(t, newObjs(lws, 6)...)
+		r, _ := lwsStatusNewReconciler(t, objs...)
 		plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
 		if err != nil {
 			t.Fatalf("planRollingUpdate() error = %v", err)
 		}
-		if plan.replicas != 4 || plan.baseline != nil {
-			t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
-		}
-	})
-
-	t.Run("surplus ordinal after scale-down", func(t *testing.T) {
-		lws := combinedRolloutLWS(4, intstr.FromInt32(1), 0)
-		// The StatefulSet still has five ordinals and no active rollout.
-		sts := combinedRolloutSts(lws, 5, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "4"})
-		r, _ := lwsStatusNewReconciler(t, newObjs(lws, 5)...)
-		plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
-		if err != nil {
-			t.Fatalf("planRollingUpdate() error = %v", err)
-		}
-		if plan.replicas != 4 || plan.baseline != nil {
-			t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
+		if plan.replicas != 5 || plan.baseline != nil {
+			t.Fatalf("(replicas, baseline) = (%d, %d), want (5, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
 		}
 	})
 
