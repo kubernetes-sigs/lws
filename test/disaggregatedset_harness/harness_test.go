@@ -536,6 +536,39 @@ func TestMidpointAndGentleDownKeepOldWork(t *testing.T) {
 	require.False(t, scaleDownRetainsOld(l, s, "B", pair(19, 10)), "full drain accepted")
 }
 
+func TestLargeMidpointAllowsReadinessOvershootWithoutLosingTheHold(t *testing.T) {
+	for _, virtual := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			a, b Counts
+			want bool
+		}{
+			{"exact", Counts{5, 5, 5}, Counts{7, 5, 7}, true},
+			{"extra Ready", Counts{5, 5, 5}, Counts{7, 6, 7}, true},
+			{"not enough B", Counts{6, 6, 6}, Counts{7, 4, 7}, false},
+			{"B past midpoint", Counts{5, 5, 5}, Counts{8, 7, 8}, false},
+			{"A drained", Counts{2, 2, 2}, Counts{7, 6, 7}, false},
+			{"nothing loading", Counts{5, 5, 5}, Counts{6, 6, 6}, false},
+			{"not all scheduled", Counts{5, 5, 5}, Counts{8, 6, 7}, false},
+		} {
+			l := testLab(t, &fakeExecutor{})
+			l.virtual = virtual
+			s := fleet(map[string]map[string]Counts{"A": {"decode": tc.a}, "B": {"decode": tc.b}}, 1)
+			role := "decode"
+			if virtual {
+				role += "/fast"
+				for _, w := range s.LWS {
+					obj(w["metadata"])["annotations"] = Object{ChildCounts: jsonText(Targets{"fast": integer(at(w, "spec", "replicas"))})}
+				}
+				for _, p := range s.Pods {
+					obj(at(p, "metadata", "labels"))[SubroleLabel] = "fast"
+				}
+			}
+			require.Equal(t, tc.want, largeMidpointReady(l, s, "B", Targets{role: 5}, Targets{role: 10}), "%s; virtual=%t", tc.name, virtual)
+		}
+	}
+}
+
 func TestPauseAndEOFStopWithoutMutation(t *testing.T) {
 	for _, input := range []string{"q\n", ""} {
 		e := &fakeExecutor{}
