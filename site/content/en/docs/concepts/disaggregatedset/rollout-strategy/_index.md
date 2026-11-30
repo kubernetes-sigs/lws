@@ -68,7 +68,7 @@ Choose `Groups` (the default) or `Slices` explicitly; there is no automatic choi
 **Restore the stable templates in Git and remove `canary.percent` in the same change.** Removing the percentage alone would finish deploying the new templates. Wait for the rollback to finish, then explicitly set an initial percentage with the next canary release's templates.
 {{% /alert %}}
 
-A settled, fully Ready hold reports `Progressing=True` with reason `CanaryHeld`, and its message includes the percentage and observed new/desired counts. For Git-driven promotion, health configuration, and optional manual actions with stock Argo CD, see [Canary Rollouts with Argo CD](../argo-cd/). This is not native Argo Rollouts workload support.
+A settled, fully Ready hold reports `Progressing=True` with reason `CanaryHeld`, and its message includes the percentage and observed new/desired counts. For Git-driven promotion and health configuration with stock Argo CD, see [Canary Rollouts with Argo CD](../argo-cd/). This is not native Argo Rollouts workload support.
 
 Some requests cannot form a valid canary:
 

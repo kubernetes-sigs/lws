@@ -2,7 +2,6 @@
 title: "Canary Rollouts with Argo CD"
 linkTitle: "Argo CD Canaries"
 weight: 55
-no_list: true
 description: >
   Configure Argo CD, promote a DisaggregatedSet through Git, and roll back safely.
 ---
@@ -15,7 +14,7 @@ Install both an LWS controller and CRDs supporting `spec.rolloutStrategy.canary.
 
 ### Argo CD versions
 
-This guide passed live tests on stock **Argo CD 3.4.15, 3.5.9 and 3.6.3**, with real LWS Pods on Kubernetes 1.34.0, on November 30, 2026. Use a maintained release. See the [validation note](validation/) for exact coverage and older-version limitations.
+This guide passed live tests on stock **Argo CD 3.4.15, 3.5.9 and 3.6.3**, with real LWS Pods on Kubernetes 1.34.0, on November 30, 2026. Use a maintained release.
 
 ## Configure Argo CD
 
@@ -203,9 +202,3 @@ A keeps two Prefill and four Decode groups while Ready C groups replace B in the
 {{< /canvas-animation >}}
 
 </details>
-
-## Optional integrations
-
-- [Manual actions and external automation](advanced/): promote from the Argo CD UI or assign percentage ownership to another tool. Includes the required Git ownership and server-side diff settings.
-- [Rollout Strategy](../rollout-strategy/#one-percentage-for-all-roles): rounding, small-role edge cases, structured status and completion checks.
-- [Recorded canary scenarios (#1309)](https://github.com/kubernetes-sigs/lws/pull/1309): real Ordinal/Hash and virtual-role runs, separate from the illustrative animations above.
