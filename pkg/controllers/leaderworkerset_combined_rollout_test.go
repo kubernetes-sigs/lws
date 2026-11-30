@@ -3873,6 +3873,40 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 		{name: "retained terminated leader", objs: retainedObjs},
 	}
 
+	// Multi-pod groups reach the Degraded bit through different paths: with a
+	// worker StatefulSet that is not Ready, or with no worker StatefulSet left
+	// once the terminated leader's dependents are gone.
+	groups := []struct {
+		name string
+		size int32
+		// degradedWorkers returns the worker objects of a Degraded group.
+		degradedWorkers func(lws *leaderworkerset.LeaderWorkerSet, ord int) []client.Object
+	}{
+		{name: "size 1", size: 1},
+		{
+			name: "size 2 with worker StatefulSet",
+			size: 2,
+			degradedWorkers: func(lws *leaderworkerset.LeaderWorkerSet, ord int) []client.Object {
+				return []client.Object{lwsStatusWorkerSts(lws, ord, "rev-1", false)}
+			},
+		},
+		{name: "size 2 without worker StatefulSet", size: 2},
+	}
+	groupObjs := func(objs func(*leaderworkerset.LeaderWorkerSet, int) []client.Object, lws *leaderworkerset.LeaderWorkerSet, count int, size int32, degradedWorkers func(*leaderworkerset.LeaderWorkerSet, int) []client.Object) []client.Object {
+		out := objs(lws, count)
+		if size == 1 {
+			return out
+		}
+		for i := range count {
+			if i >= 2 {
+				out = append(out, lwsStatusWorkerSts(lws, i, "rev-1", true))
+			} else if degradedWorkers != nil {
+				out = append(out, degradedWorkers(lws, i)...)
+			}
+		}
+		return out
+	}
+
 	// A surge budget must not hold the scale-down either: a Degraded group is
 	// unready until someone intervenes, so surge kept for it is never released.
 	budgets := []struct {
@@ -3884,37 +3918,41 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 		{name: "maxUnavailable 1 maxSurge 1", maxUnavailable: 1, maxSurge: 1},
 		{name: "maxUnavailable 0 maxSurge 1", maxUnavailable: 0, maxSurge: 1},
 	}
-	for _, l := range leaders {
-		for _, b := range budgets {
-			t.Run(l.name+"/"+b.name, func(t *testing.T) {
-				t.Run("scale-down pass", func(t *testing.T) {
-					lws := combinedRolloutLWS(4, intstr.FromInt32(b.maxUnavailable), b.maxSurge)
-					// Ordinals 0 and 1 are Degraded, 2..5 Ready. Scale 6 -> 4.
-					sts := combinedRolloutSts(lws, 6, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"})
-					r, _ := lwsStatusNewReconciler(t, l.objs(lws, 6)...)
-					plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
-					if err != nil {
-						t.Fatalf("planRollingUpdate() error = %v", err)
-					}
-					if plan.replicas != 4 || plan.baseline != nil {
-						t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
-					}
-				})
+	for _, g := range groups {
+		for _, l := range leaders {
+			for _, b := range budgets {
+				t.Run(g.name+"/"+l.name+"/"+b.name, func(t *testing.T) {
+					t.Run("scale-down pass", func(t *testing.T) {
+						lws := combinedRolloutLWS(4, intstr.FromInt32(b.maxUnavailable), b.maxSurge)
+						lws.Spec.LeaderWorkerTemplate.Size = ptr.To(g.size)
+						// Ordinals 0 and 1 are Degraded, 2..5 Ready. Scale 6 -> 4.
+						sts := combinedRolloutSts(lws, 6, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"})
+						r, _ := lwsStatusNewReconciler(t, groupObjs(l.objs, lws, 6, g.size, g.degradedWorkers)...)
+						plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+						if err != nil {
+							t.Fatalf("planRollingUpdate() error = %v", err)
+						}
+						if plan.replicas != 4 || plan.baseline != nil {
+							t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
+						}
+					})
 
-				t.Run("surplus ordinal after scale-down", func(t *testing.T) {
-					lws := combinedRolloutLWS(4, intstr.FromInt32(b.maxUnavailable), b.maxSurge)
-					// The StatefulSet still has five ordinals and no active rollout.
-					sts := combinedRolloutSts(lws, 5, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "4"})
-					r, _ := lwsStatusNewReconciler(t, l.objs(lws, 5)...)
-					plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
-					if err != nil {
-						t.Fatalf("planRollingUpdate() error = %v", err)
-					}
-					if plan.replicas != 4 || plan.baseline != nil {
-						t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
-					}
+					t.Run("surplus ordinal after scale-down", func(t *testing.T) {
+						lws := combinedRolloutLWS(4, intstr.FromInt32(b.maxUnavailable), b.maxSurge)
+						lws.Spec.LeaderWorkerTemplate.Size = ptr.To(g.size)
+						// The StatefulSet still has five ordinals and no active rollout.
+						sts := combinedRolloutSts(lws, 5, 0, map[string]string{leaderworkerset.ReplicasAnnotationKey: "4"})
+						r, _ := lwsStatusNewReconciler(t, groupObjs(l.objs, lws, 5, g.size, g.degradedWorkers)...)
+						plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+						if err != nil {
+							t.Fatalf("planRollingUpdate() error = %v", err)
+						}
+						if plan.replicas != 4 || plan.baseline != nil {
+							t.Fatalf("(replicas, baseline) = (%d, %d), want (4, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
+						}
+					})
 				})
-			})
+			}
 		}
 	}
 
