@@ -286,9 +286,14 @@
         "source": "/animations/canary-replacement.json"
       },
       {
-        "id": "canary-reversal",
-        "title": "Reverse a canary from 50% to 0%",
-        "source": "/animations/canary-reversal.json"
+        "id": "canary-deferred",
+        "title": "Deferred queues demand, not promotion",
+        "source": "/animations/canary-deferred.json"
+      },
+      {
+        "id": "canary-slices",
+        "title": "Canary complete slices",
+        "source": "/animations/canary-slices.json"
       },
       {
         "id": "canary-scaling",

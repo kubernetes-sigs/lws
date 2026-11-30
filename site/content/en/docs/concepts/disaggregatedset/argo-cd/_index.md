@@ -8,8 +8,8 @@ description: >
 
 Argo CD applies your DisaggregatedSet YAML from Git. **LWS reads `canary.percent` and performs the rollout.** You configure Argo CD to show when LWS has reached the requested percentage; no custom Argo CD image is needed.
 
-{{% alert title="Requires the percentage-canary implementation" color="info" %}}
-This guide accompanies [the implementation in #1307](https://github.com/kubernetes-sigs/lws/pull/1307). It requires that controller and its matching CRDs; the documentation alone does not enable canary support.
+{{% alert title="Install matching controller and CRDs" color="info" %}}
+Canary support is included in development `main` by [#1307](https://github.com/kubernetes-sigs/lws/pull/1307). Install both a controller and CRDs containing that implementation. An older controller does not honor the hold, and older CRDs do not accept the new configuration; upgrading only one is not sufficient.
 {{% /alert %}}
 
 Before starting, install an LWS controller and matching CRDs that support `spec.rolloutStrategy.canary.percent`, and have Argo CD running. See [tested Argo CD versions](#argo-cd-versions) below. The percentage applies to replica groups in each role and sub-role, with Ordinal or Hash identities. Your inference router still decides which revision receives each request; the percentage does not configure traffic weights.
@@ -89,7 +89,9 @@ status:
     settled: true
 ```
 
-`settled` confirms the requested hold is Ready, not that the application passed your checks. The baseline list contains the recorded revisions across slices; it can be empty while the controller is still identifying the baseline. Replica counts stay in `status.roleStatuses`, including sub-role counts. This section is absent when no partial canary is active, including finalization at `100` or omission. Check `status.observedGeneration` against `metadata.generation`. With External scaling, also compare each reported `desiredReplicas` with its RoleScaler's `spec.replicas`: autoscaling does not change the parent generation.
+`settled` confirms the requested hold is Ready, not that the application passed your checks. The baseline list contains the recorded revisions across slices; it can be empty while the controller is still identifying the baseline. Replica counts stay in `status.roleStatuses`, including sub-role counts.
+
+At `100` or omission, **`status.canary` stays present with `settled: false` until all old LWS objects have disappeared**, including objects still being deleted. It then disappears. Writing `100` alone is not proof of completion. Check `status.observedGeneration` against `metadata.generation`. With External scaling, also compare each reported `desiredReplicas` with its RoleScaler's `spec.replicas`: autoscaling does not change the parent generation.
 
 ### Connect your deployment repository
 
@@ -128,29 +130,21 @@ Argo CD applies `canary.percent` just like the other fields in your YAML. The LW
 
 ### Argo CD versions
 
-Use the latest patch of a maintained Argo CD release. Argo CD [maintains its three most recent minor versions](https://github.com/argoproj/argo-cd/blob/v3.6.1/SECURITY.md#supported-versions): as of November 6, 2026, these are **3.4, 3.5, and 3.6**.
+Use the latest patch of a maintained Argo CD release. Argo CD [maintains its three most recent minor versions](https://github.com/argoproj/argo-cd/blob/v3.6.3/SECURITY.md#supported-versions): as of November 30, 2026, these are **3.4, 3.5, and 3.6**.
 
-**The earlier configuration passed on Argo CD 3.2.0 and the later releases listed below. The updated examples still need live validation.**
-
-The matrix below was tested with the earlier, flat `canaryPercent` API, using official binaries and real Argo CD servers. The examples on this page now use the nested `canary.percent` API; that version matrix has not yet been rerun with the updated examples. The last column records whether Argo CD preserved a percentage managed by external automation and reported Synced. Results apply to the exact releases and earlier examples tested:
+**The examples on this page passed live tests on stock Argo CD 3.4.15, 3.5.9, and 3.6.3.** These were the latest patches in the maintained lines on that date. Each test used a real LWS controller, its admission webhook and Pods, with the nested `canary.percent` API:
 
 | Tested release | Git sync, health and full promotion | Set Canary Percentage | External automation |
 | --- | --- | --- | --- |
-| 3.0.0 | Passed | Unavailable | False OutOfSync |
-| 3.1.0 | Passed | Passed | False OutOfSync |
-| 3.2.0 | Passed | Passed | Passed |
-| 3.3.0 | Passed | Passed | Passed |
-| 3.4.1 | Passed | Passed | Passed |
-| 3.5.0 | Passed | Passed | Passed |
-| 3.6.0 | Passed | Passed | Passed |
+| 3.4.15 | Passed | Passed | Passed |
+| 3.5.9 | Passed | Passed | Passed |
+| 3.6.3 | Passed | Passed | Passed |
 
-Argo CD identifies **3.4.1** as [the first release in the 3.4 series](https://github.com/argoproj/argo-cd/releases/tag/v3.4.1).
+The live tests used Kubernetes **1.34.0**, within [all three Argo CD lines' tested ranges](https://github.com/argoproj/argo-cd/blob/v3.6.3/docs/operator-manual/tested-kubernetes-versions.md), and LWS `main` at [`207689c`](https://github.com/kubernetes-sigs/lws/commit/207689c877d299720f1e2c12710b887ae0177bac). They covered Git-driven `0 → 25`, a manual promotion to `50`, rejection of a decrease, external ownership surviving Git sync, Immediate scale-up and scale-down, and promotion to `100` through actual old-revision cleanup. Health changed from Progressing to Healthy as the real Pods became Ready; no status was simulated. External ownership requires the `ServerSideDiff=false` configuration [below](#optional-external-automation).
 
-**Why the percentage action fails on 3.0.0:** it cannot pass the user's chosen number into a custom action. The setter rejects the missing value without changing the workload. [Argo CD 3.1 added action parameters](https://github.com/argoproj/argo-cd/releases/tag/v3.1.0). On 3.0.0, change the percentage in Git, or use **Promote All Roles**, which always sets `100` and needs no input.
+We also reran **201 local health/action checks** with official CLI binaries for **3.0.0, 3.1.0, 3.2.0, 3.3.0, 3.4.1, 3.5.0, and 3.6.0**. All supported checks passed against the current nested API, including stale-status handling, finalization and rejection of percentage decreases. These evaluate Lua with fixtures; they are **not live-server tests** or a support guarantee for those older releases.
 
-**Why the earlier external-automation example showed OutOfSync on 3.0.0 and 3.1.0:** excluding the old `canaryPercent` field from the comparison left an empty `rolloutStrategy` object on one side and `null` on the other. Sync succeeded and preserved the live percentage, but Argo CD still reported a difference. Automation waiting for Synced could get stuck. Use Git-owned promotion on these releases or validate the updated ownership example before relying on it. The five later releases in the table passed the earlier example.
-
-Validation included **188 passing local health/action checks** and live Git sync, configuration reload and action tests on each release. The servers ran on Kubernetes **1.32.0** for Argo CD 3.0.0–3.2.0 and **1.34.0** for the remaining releases. We supplied simulated DisaggregatedSet status; no LWS controller ran. Current [LWS requires Kubernetes 1.34 or newer](../../../installation/#before-you-begin), outside the published test ranges of Argo CD 3.0.0–3.2.0. Passing the configuration checks on those older releases does not establish a supported setup for running LWS.
+**Argo CD 3.0 lacks parameterized custom actions.** The setter rejects a missing percentage without changing the workload. [Argo CD 3.1 added action parameters](https://github.com/argoproj/argo-cd/releases/tag/v3.1.0). On 3.0, use Git or the parameter-free **Promote All Roles** action. The older 3.0–3.3 lines are no longer maintained; current [LWS also requires Kubernetes 1.34 or newer](../../../installation/#before-you-begin), outside Argo CD 3.0–3.2's published Kubernetes test ranges. Use a maintained release for a new installation.
 
 ## Deploy gradually by changing the percentage in Git
 
@@ -179,7 +173,7 @@ Argo CD does not choose the next percentage or judge the model's answers: you or
 
 **100% finalizes the canary, like omitting the percentage.** B serves the full desired workload, and A's LWS objects can be cleaned up. During a partial canary, percentage decreases are rejected. Keep the percentage unchanged while evaluating B; use a Git template revert for rollback, before or after completion.
 
-After promoting to 100%, wait for `Available=True` with reason `AllRolesReady` for that generation before starting another canary. Both a partial hold and a finalized rollout appear Healthy with the configuration above; their condition reasons distinguish them. No second edit removing the percentage is required to accept B as the next baseline. Set the next starting percentage together with the new templates.
+Before starting another canary, wait until the controller has observed the current generation, `status.canary` is absent, and every role reports `updatedReplicas == replicas`. Admission checks these facts, not `Available=True`: unready Pods or a single-revision scale-up do not by themselves prevent the next canary. Both a partial hold and a finalized rollout appear Healthy with the configuration above; their status distinguishes them. No second edit removing the percentage is required to accept B as the next baseline. Set the next starting percentage together with the new templates.
 
 **Admission enforces this wait.** Changing from `100` or an omitted percentage to a partial percentage is rejected until the current rollout has completed. This prevents a quick `50 → 100 → 25` from undoing a running canary. The same rule applies when starting the first canary on an existing set. Creating a new set with a partial percentage is allowed; without an older revision, there is nothing to hold back.
 
@@ -225,6 +219,10 @@ spec:
 ```
 
 For eight slices of 1 Prefill + 1 Decode, two complete slices roll to B and six remain on A. Increasing the percentage to 50 adds two B slices; returning to 25 is rejected. B → C updates the selected slices while the others remain on A. Each transition still follows the slice's rollout budgets and readiness checks.
+
+{{< canvas-animation data="/animations/canary-slices.json" title="Canary complete slices" >}}
+Follow eight complete Prefill/Decode pairs from A to a B canary, replace B with C within the selected slices, then promote fully. These are illustrative settled states; the two roles inside a selected slice still roll progressively using their budgets.
+{{< /canvas-animation >}}
 
 Choose `Groups` (the default) or `Slices` in Git. There is no automatic dimension choice or hidden dimension annotation. Role scaling does not change the configured dimension.
 
@@ -280,6 +278,10 @@ spec:
 With Immediate, at 25%, doubling demand from four Prefill / eight Decode to eight / sixteen gives six old + two new Prefill and twelve old + four new Decode. Reducing demand back to four / eight restores three old + one new Prefill and six old + two new Decode.
 
 Deferred is the default. It keeps the last accepted count, not temporary surge replicas. A request from 4 to 8 therefore stays at 3 A + 1 B. Promoting to 50% still gives 2 A + 2 B, and B → C can still roll within that size. The saved counts survive controller restarts. Switching a direction to Immediate applies only the latest demand, not every queued autoscaler value. A zero request also waits under Deferred scale-down.
+
+{{< canvas-animation data="/animations/canary-deferred.json" title="Deferred queues demand, not promotion" >}}
+Ask for more capacity, promote from 25% to 50%, then ask for less. Both Deferred directions preserve the admitted four Prefill / eight Decode groups while promotion progresses. The budget panel uses admitted demand, not the queued request. This is an illustration, not a cluster recording.
+{{< /canvas-animation >}}
 
 Readiness, `maxSurge`, `maxUnavailable`, and safe deletion still apply. At `100` or omission, ordinary rollout policies resume and the latest demand can be applied. Outside a partial canary, Deferred scale-up keeps its normal readiness-paced behavior. Status still shows the requested demand; a step with queued demand is not reported as settled `CanaryHeld`.
 
@@ -365,12 +367,12 @@ For `External` roles, read the current RoleScaler `spec.replicas` when checking 
 
 This is not native DisaggregatedSet `workloadRef` support. Rollouts `setWeight` does not change `canary.percent`, and the percentage does not configure a traffic router. The integration must also define failure and rollback behavior; a failed analysis does not inherently roll a DisaggregatedSet back.
 
-If an external controller owns the percentage while Argo CD owns the templates, one option is to tell Argo CD to preserve that field. Check the [version results](#argo-cd-versions) first: the earlier flat-field example produced a false OutOfSync result on 3.0.0 and 3.1.0, and this nested-field example has not yet been rerun against those versions. The following is an **Application fragment** for that ownership arrangement. Replace the resource name and namespace:
+If an external controller owns the percentage while Argo CD owns the templates, tell Argo CD to preserve that field. The following **Application fragment** passed the [live version checks](#argo-cd-versions), preserving the externally promoted percentage and reporting Synced after a Git sync. Replace the resource name and namespace:
 
 ```yaml
 metadata:
   annotations:
-    argocd.argoproj.io/compare-options: ServerSideDiff=true
+    argocd.argoproj.io/compare-options: ServerSideDiff=false
 spec:
   syncPolicy:
     syncOptions:
@@ -387,7 +389,9 @@ spec:
 
 First let Git sync the new templates and their initial percentage hold. **Only then** enable the ignore rule and hand progression to the external controller. Otherwise Git may not be able to establish the initial hold on an existing resource.
 
-`RespectIgnoreDifferences` preserves the controller-owned percentage during sync, including automatic sync or self-heal if already enabled, rather than merely hiding its diff. `ServerSideDiff` uses a server-side dry-run comparison; mutating-webhook changes are excluded unless separately enabled in Argo CD. Ignore only the percentage, not the roles or templates. Keep the template and role layout fixed during an active automated sequence unless the integration explicitly handles concurrent changes; these settings are not a lock.
+`RespectIgnoreDifferences` preserves the externally owned percentage during sync, including automatic sync or self-heal if already enabled, rather than merely hiding its diff. Ignore only the percentage, not the roles or templates. Keep the template and role layout fixed during an active automated sequence unless the integration explicitly handles concurrent changes; these settings are not a lock.
+
+**Disable server-side diff for this Application, even if it is enabled globally.** With server-side diff, Argo CD dry-runs the older percentage from Git before ignoring its difference. If Git says 25 but the live canary has reached 50, LWS rejects that dry-run as a forbidden decrease, and Argo CD reports a comparison error. `ServerSideDiff=false` avoids that dry-run; `ServerSideApply=true` and `RespectIgnoreDifferences=true` still preserve the externally owned percentage during the actual sync. This distinction matters only for split ownership; Git-owned promotion needs no ignore rule.
 
 For a purely Git-driven canary, do not add this ignore rule: Git should continue to own and apply every percentage change.
 

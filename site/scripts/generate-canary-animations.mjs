@@ -51,10 +51,10 @@ class Scene {
     this.add({type: 'path', points: [[x1, y1], [x2, y2]], stroke, lineWidth});
   }
   hit(x, y, width, height, label, detail) {this.hits.push({x, y, width, height, label, detail});}
-  frame({percent, counts, ready = counts, desired = [4, 8], seconds = .4, cue, action, zero = false}) {
+  frame({percent, counts, ready = counts, desired = [4, 8], admitted = desired, seconds = .4, cue, action, zero = false}) {
     this.items = []; this.hits = [];
     const target = this.replacement ? 2 : 1;
-    const quota = desired.map(d => percent === 100 ? d : percent === 0 ? 0 : Math.min(d - 1, Math.ceil(d * percent / 100)));
+    const quota = admitted.map(d => percent === 100 ? d : percent === 0 ? 0 : Math.min(d - 1, Math.ceil(d * percent / 100)));
     const total = roles.map((_, i) => counts.reduce((sum, r) => sum + r[i], 0));
     const serving = roles.map((_, i) => ready.reduce((sum, r) => sum + (r.every(n => n > 0) ? r[i] : 0), 0));
     this.rect(0, 0, 1920, 1080, bg);
@@ -97,32 +97,32 @@ class Scene {
     roles.forEach((role, i) => {
       const x = 960 + i * 575;
       this.text(x, 558, role, 28, ink, true, 'center');
-      this.text(x, 607, `${serving[i]} / ${desired[i]}`, 38, serving[i] >= desired[i] ? safe : muted, true, 'center');
-      this.text(x, 668, `${total[i]} / ${desired[i] + 1}`, 34, total[i] <= desired[i] + 1 ? safe : muted, false, 'center');
+      this.text(x, 607, `${serving[i]} / ${admitted[i]}`, 38, serving[i] >= admitted[i] ? safe : muted, true, 'center');
+      this.text(x, 668, `${total[i]} / ${admitted[i] + 1}`, 34, total[i] <= admitted[i] + 1 ? safe : muted, false, 'center');
       this.hit(x - 160, 579, 320, 55, `${role}: availability`,
-        `${serving[i]} serving Ready groups; current desired floor ${desired[i]} because maxUnavailable is zero. A scale-up can raise this floor before new groups start; that gap does not authorize deleting Ready capacity.`);
+        `${serving[i]} serving Ready groups; admitted-demand floor ${admitted[i]} because maxUnavailable is zero. Deferred queues demand during a partial canary. An Immediate increase can raise this floor before new groups start; that gap does not authorize deleting Ready capacity.`);
       this.hit(x - 160, 640, 320, 55, `${role}: surge`,
-        `${total[i]} groups requested; current ceiling ${desired[i] + 1}. Existing excess after a demand reduction drains safely; the new ceiling does not require instant deletion.`);
+        `${total[i]} groups requested; admitted-demand ceiling ${admitted[i] + 1}. Existing excess after an Immediate reduction drains safely; the new ceiling does not require instant deletion.`);
     });
-    this.text(60, 760, `${String.fromCharCode(65 + target)} · Ready groups / desired`, 29, ink, true);
-    this.text(1845, 760, `Hold at ${percent}%`, 29, ink, true, 'right');
+    this.text(60, 760, `${String.fromCharCode(65 + target)} · Ready groups / admitted demand`, 29, ink, true);
+    this.text(1845, 760, percent === 100 ? 'Finalize at 100%' : `Hold ${percent}% · admitted ${admitted[0]} Prefill / ${admitted[1]} Decode`, 29, ink, true, 'right');
     roles.forEach((role, i) => {
       const y = 818 + i * 86, width = 1180;
       this.text(60, y, role, 28, ink, true);
       this.rect(370, y - 9, width, 18, surface, 3);
-      this.rect(370, y - 9, width * Math.min(1, ready[target][i] / desired[i]), 18, fills[target], 3);
-      const marker = 370 + width * quota[i] / desired[i];
+      this.rect(370, y - 9, width * Math.min(1, ready[target][i] / admitted[i]), 18, fills[target], 3);
+      const marker = 370 + width * quota[i] / admitted[i];
       this.line(marker, y - 20, marker, y + 20, labels[target], 3);
-      this.text(1845, y, `${ready[target][i]} / ${desired[i]} Ready`, 29, ink, false, 'right');
+      this.text(1845, y, `${ready[target][i]} / ${admitted[i]} Ready`, 29, ink, false, 'right');
       this.hit(370, y - 25, width, 50, `${role}: canary hold`,
-        `Bar: ${ready[target][i]} Ready ${String.fromCharCode(65 + target)} groups out of ${desired[i]} desired. Marker: ${quota[i]} groups at the requested hold. Partial percentages round up while keeping both revisions.`);
+        `Bar: ${ready[target][i]} Ready ${String.fromCharCode(65 + target)} groups out of ${admitted[i]} admitted. Marker: ${quota[i]} groups at the requested hold. Partial percentages round up while keeping both revisions.`);
     });
     this.text(370, 958, 'Marker = requested hold · Bars show Ready groups, not traffic weight', 23, muted);
     this.rect(48, 996, 1824, 66, surface, 10);
     this.text(960, 1029, cue, 28, ink, false, 'center');
     const caption = `${cue} ${action} canary.percent ${percent}; desired ${desired.join('/')} Prefill/Decode. ` +
       counts.map((r, revision) => `${String.fromCharCode(65 + revision)}: ${r.join('/')} groups, ${ready[revision].join('/')} Ready.`).join(' ') +
-      ` Serving Ready ${serving.join('/')}; floors ${desired.join('/')}; requested ${total.join('/')}; ceilings ${desired.map(d => d + 1).join('/')}. Illustrative timing.`;
+      ` Admitted demand ${admitted.join('/')}; serving Ready ${serving.join('/')}; floors ${admitted.join('/')}; requested ${total.join('/')}; ceilings ${admitted.map(d => d + 1).join('/')}. Illustrative timing.`;
     this.drawing.frames.push({duration: seconds, caption, items: this.items, hits: this.hits});
     // Catch teaching states that invent Ready groups.
     counts.forEach((r, revision) => r.forEach((n, i) => assert.ok(n >= ready[revision][i] && ready[revision][i] >= 0)));
@@ -161,7 +161,8 @@ promote(100, [1, 2], [4, 7], 'The new Decode becomes Ready.');
 promote(100, [1, 1], [4, 7], 'One old group remains in each role.');
 promote(100, [1, 1], [4, 8], 'Start the final B Decode.', [0, 1]);
 promote(100, [1, 1], [4, 8], 'B is fully Ready; A’s last groups can leave.');
-promote(100, [0, 0], [4, 8], 'Complete at 100%: B serves all groups; A can be cleaned up.', [0, 0], 3, 'B is the next baseline. Roll back after completion with a Git revert.');
+promote(100, [0, 0], [4, 8], 'No A groups remain; wait for its empty LWS objects to disappear.', [0, 0], 3, 'During cleanup: status.canary remains, settled=false. A new partial canary is rejected.');
+promote(100, [0, 0], [4, 8], 'Cleanup finished: status.canary is absent; B is the next baseline.', [0, 0], 3, 'Next release: commit C’s templates with its initial hold. Rollback uses a Git revert.');
 await promotion.save('canary-promotion');
 
 const replacement = new Scene('Replace canary B with C · keep baseline A', true);
@@ -195,3 +196,57 @@ scale([4, 8], [6, 12], [2, 4], 'Autoscaler halves desired: 8/16 → 4/8.', 2.5, 
 scale([4, 8], [6, 12], [1, 2], 'Reduce B to the smaller canary share.', 1.5);
 scale([4, 8], [3, 6], [1, 2], 'Reduce A to the smaller baseline share.', 3.5, undefined, 'Back to 3 + 1 Prefill and 6 + 2 Decode: still a 25% canary.');
 await scaling.save('canary-scaling');
+
+const deferred = new Scene('Deferred scaling · queue demand, keep promoting');
+const defer = (percent, desired, a, b, action, seconds, cue, ready = [a, b]) =>
+  deferred.frame({percent, desired, admitted: [4, 8], counts: [a, b], ready, action, seconds, cue});
+defer(25, [4, 8], [3, 6], [1, 2], 'Start at 25%; both scaling directions are Deferred.', 3, 'Admitted demand: 4 Prefill / 8 Decode.');
+defer(25, [8, 16], [3, 6], [1, 2], 'Ask for 8/16. The request is queued; neither share grows.', 4, 'Status shows the new request, but settled=false; Argo CD stays Progressing.');
+defer(50, [8, 16], [3, 6], [2, 3], 'Promote to 50% at the admitted 4/8 size.', 2, 'Deferred holds demand, not rollout progress.', [[3, 6], [1, 2]]);
+defer(50, [8, 16], [3, 6], [2, 3], 'The replacements become Ready.', 1, 'Readiness and availability budgets still apply.');
+defer(50, [8, 16], [2, 5], [2, 3], 'Remove the replaced A groups.', 1, 'The admitted floor remains 4 Prefill / 8 Decode.');
+defer(50, [8, 16], [2, 5], [2, 4], 'Start the fourth B Decode.', 1, 'Fill the 50% share at admitted demand.', [[2, 5], [2, 3]]);
+defer(50, [8, 16], [2, 5], [2, 4], 'The fourth B Decode becomes Ready.', 1, 'The next A Decode can leave safely.');
+defer(50, [8, 16], [2, 4], [2, 4], '50% reached at 4/8. The larger demand is still queued.', 3, 'Only Immediate applies demand changes during a partial canary.');
+defer(50, [2, 4], [2, 4], [2, 4], 'Ask for 2/4 instead. Deferred queues this reduction too.', 4, 'Keep admitted counts. Do not restart or delete groups for queued demand.');
+defer(50, [4, 8], [2, 4], [2, 4], 'Return demand to 4/8: the requested step is now settled.', 4, 'CanaryHeld → Healthy. Switch to Immediate or finish at 100% to admit queued demand.');
+await deferred.save('canary-deferred');
+
+// Whole-slice examples show settled states only: each selected slice still
+// performs a budgeted rollout internally, rather than switching atomically.
+const slices = new Scene('Whole-slice canary · keep Prefill and Decode together');
+slices.drawing.provenance = ['Illustrative settled states, not a recorded Kubernetes run.',
+  'Eight slices, each with one Prefill and one Decode group. Each selected slice rolls using its own readiness and rollout budgets.'];
+for (const [percent, selected, revision, cue] of [
+  [0, 0, 'B', 'Commit B’s templates with dimension: Slices and percent: 0. All eight slices stay on A.'],
+  [25, 2, 'B', 'Promote to 25%: two complete slices run B; six keep A.'],
+  [50, 4, 'B', 'Promote to 50%: four slices run B. A percentage decrease is rejected.'],
+  [50, 4, 'C', 'Change B’s templates to C at 50%: only the selected four slices roll to C.'],
+  [100, 8, 'C', 'Promote to 100% and finish cleanup: all slices run C; C becomes the next baseline.'],
+]) {
+  slices.items = []; slices.hits = [];
+  slices.rect(0, 0, 1920, 1080, bg);
+  slices.text(960, 58, slices.drawing.title, 38, ink, true, 'center');
+  slices.text(960, 110, 'Eight Static slices · one Prefill + one Decode group per slice', 28, muted, false, 'center');
+  slices.rect(48, 146, 1824, 76, surface, 10);
+  slices.text(80, 184, `canary: {percent: ${percent}, dimension: Slices}`, 30, ink, true, 'left', true);
+  for (let index = 0; index < 8; index++) {
+    const name = index < selected ? revision : 'A';
+    const color = name.charCodeAt(0) - 65;
+    const x = 66 + index % 4 * 450, y = 270 + Math.floor(index / 4) * 264;
+    slices.rect(x, y, 438, 236, surface, 12, labels[color]);
+    slices.text(x + 24, y + 34, `Slice ${index}`, 28, ink, true);
+    slices.text(x + 412, y + 34, name, 32, labels[color], true, 'right');
+    ['Prefill', 'Decode'].forEach((role, i) => {
+      slices.rect(x + 103 + i * 144, y + 76, 72, 72, fills[color], 7);
+      slices.text(x + 139 + i * 144, y + 184, role, 25, ink, false, 'center');
+    });
+    slices.hit(x, y, 438, 236, `Slice ${index}: ${name}`, 'Both required roles belong to the same revision. The diagram shows the Ready end state, not an instantaneous cutover.');
+  }
+  slices.text(960, 844, `${8 - selected} slices on A · ${selected} slices on ${revision}`, 36, ink, true, 'center');
+  slices.text(960, 908, 'No slice autoscaling. Changing dimension or slice count during a partial hold is rejected.', 27, muted, false, 'center');
+  slices.rect(48, 974, 1824, 82, surface, 10);
+  slices.text(960, 1015, cue, 27, ink, false, 'center');
+  slices.drawing.frames.push({duration: 4, caption: `${cue} Settled states: ${8 - selected} A slices, ${selected} ${revision} slices. Each contains one Prefill and one Decode group.`, items: slices.items, hits: slices.hits});
+}
+await slices.save('canary-slices');
