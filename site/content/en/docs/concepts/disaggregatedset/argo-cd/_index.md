@@ -130,7 +130,7 @@ New groups become Ready before old groups leave, using `maxSurge: 1` and `maxUna
 
 ## Roll back
 
-{{% alert title="Restore A in Git" color="danger" %}}
+{{% alert title="Restore the previous version in Git" color="danger" %}}
 **Restore A's role templates and remove `canary.percent` in the same Git commit**, then sync. Removing the percentage without restoring A would finish deploying B.
 {{% /alert %}}
 
