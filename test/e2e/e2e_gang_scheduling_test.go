@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	volcanov1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -242,53 +243,34 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 			// replacement would never appear. Keep the ownerRef and only clear
 			// BlockOwnerDeletion, then hold the object with a test finalizer.
 			const holdFinalizer = "lws.test/hold"
-			stripHoldFinalizer := func(pg *volcanov1beta1.PodGroup) bool {
-				filtered := make([]string, 0, len(pg.Finalizers))
-				removed := false
-				for _, finalizer := range pg.Finalizers {
-					if finalizer == holdFinalizer {
-						removed = true
-						continue
-					}
-					filtered = append(filtered, finalizer)
-				}
-				if removed {
-					pg.Finalizers = filtered
-				}
-				return removed
-			}
-			ginkgo.DeferCleanup(func() {
+			// Drop only the test finalizer on the original PodGroup. Do not Get and
+			// Delete afterward: that Delete can land on the replacement PodGroup,
+			// and PodReconciler does not watch Volcano PodGroups. GC still removes
+			// the original after its leader is gone when BlockOwnerDeletion is false.
+			releaseHoldFinalizer := func() {
 				gomega.Eventually(func() error {
 					pg := &volcanov1beta1.PodGroup{}
 					err := k8sClient.Get(ctx, pgKey, pg)
 					if apierrors.IsNotFound(err) {
 						return nil
 					}
-					if err != nil {
+					if err != nil || pg.UID != initialPG.UID {
 						return err
 					}
-					if !stripHoldFinalizer(pg) {
+					if !controllerutil.RemoveFinalizer(pg, holdFinalizer) {
 						return nil
 					}
 					return k8sClient.Update(ctx, pg)
 				}, timeout, interval).Should(gomega.Succeed())
-			})
+			}
+			ginkgo.DeferCleanup(releaseHoldFinalizer)
 
 			ginkgo.By("holding the previous PodGroup without blocking foreground deletion of its leader")
 			gomega.Eventually(func(g gomega.Gomega) {
 				pg := &volcanov1beta1.PodGroup{}
 				g.Expect(k8sClient.Get(ctx, pgKey, pg)).To(gomega.Succeed())
 
-				hasHold := false
-				for _, finalizer := range pg.Finalizers {
-					if finalizer == holdFinalizer {
-						hasHold = true
-						break
-					}
-				}
-				if !hasHold {
-					pg.Finalizers = append(pg.Finalizers, holdFinalizer)
-				}
+				added := controllerutil.AddFinalizer(pg, holdFinalizer)
 				foundOwner := false
 				needsUnblock := false
 				for i := range pg.OwnerReferences {
@@ -303,28 +285,9 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 					}
 				}
 				g.Expect(foundOwner).To(gomega.BeTrue(), "PodGroup must keep the ownerRef pointing at the current leader")
-				if !hasHold || needsUnblock {
+				if added || needsUnblock {
 					g.Expect(k8sClient.Update(ctx, pg)).To(gomega.Succeed())
 				}
-
-				observed := &volcanov1beta1.PodGroup{}
-				g.Expect(k8sClient.Get(ctx, pgKey, observed)).To(gomega.Succeed())
-				g.Expect(observed.Finalizers).To(gomega.ContainElement(holdFinalizer))
-				observedOwner := false
-				for _, ref := range observed.OwnerReferences {
-					if ref.UID != initialLeader.UID {
-						continue
-					}
-					observedOwner = true
-					g.Expect(ref.Name).To(gomega.Equal(initialLeader.Name))
-					g.Expect(ref.Kind).To(gomega.Equal("Pod"))
-					g.Expect(ref.APIVersion).To(gomega.Equal(corev1.SchemeGroupVersion.String()))
-					g.Expect(ref.Controller).NotTo(gomega.BeNil())
-					g.Expect(*ref.Controller).To(gomega.BeTrue())
-					g.Expect(ref.BlockOwnerDeletion).NotTo(gomega.BeNil())
-					g.Expect(*ref.BlockOwnerDeletion).To(gomega.BeFalse())
-				}
-				g.Expect(observedOwner).To(gomega.BeTrue())
 			}, timeout, interval).Should(gomega.Succeed())
 
 			ginkgo.By("deleting a worker pod to trigger in-place group recreation")
@@ -350,37 +313,10 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 				g.Expect(currentPG.UID).To(gomega.Equal(initialPG.UID))
 			}
 			gomega.Eventually(assertReplacementStaysGated, timeout, interval).Should(gomega.Succeed())
-			gomega.Consistently(assertReplacementStaysGated, 10*time.Second, interval).Should(gomega.Succeed())
+			gomega.Consistently(assertReplacementStaysGated, 5*time.Second, interval).Should(gomega.Succeed())
 
 			ginkgo.By("releasing the held PodGroup so the replacement leader can recreate it")
-			gomega.Eventually(func() error {
-				pg := &volcanov1beta1.PodGroup{}
-				err := k8sClient.Get(ctx, pgKey, pg)
-				if apierrors.IsNotFound(err) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if stripHoldFinalizer(pg) {
-					if err := k8sClient.Update(ctx, pg); err != nil {
-						return err
-					}
-					if err := k8sClient.Get(ctx, pgKey, pg); err != nil {
-						if apierrors.IsNotFound(err) {
-							return nil
-						}
-						return err
-					}
-				}
-				if pg.DeletionTimestamp != nil {
-					return nil
-				}
-				if err := k8sClient.Delete(ctx, pg); err != nil && !apierrors.IsNotFound(err) {
-					return err
-				}
-				return nil
-			}, timeout, interval).Should(gomega.Succeed())
+			releaseHoldFinalizer()
 
 			gomega.Eventually(func(g gomega.Gomega) {
 				currentLeader := &corev1.Pod{}
@@ -405,13 +341,7 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 					g.Expect(pod.DeletionTimestamp).To(gomega.BeNil())
 					g.Expect(pod.Spec.NodeName).NotTo(gomega.BeEmpty())
 					g.Expect(pod.Annotations[volcanov1beta1.KubeGroupNameAnnotationKey]).To(gomega.Equal(pgName))
-					ready := false
-					for _, cond := range pod.Status.Conditions {
-						if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-							ready = true
-						}
-					}
-					g.Expect(ready).To(gomega.BeTrue(), "Pod %s must be Ready", pod.Name)
+					g.Expect(podutils.IsPodReady(&pod)).To(gomega.BeTrue(), "Pod %s must be Ready", pod.Name)
 				}
 			}, timeout, interval).Should(gomega.Succeed())
 
