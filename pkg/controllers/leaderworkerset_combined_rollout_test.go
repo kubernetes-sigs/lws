@@ -4052,6 +4052,81 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 	})
 }
 
+// TestDegradedGroupsDoNotKeepRolloutBaseline verifies that a Degraded group
+// on the target revision does not keep a finished rollout active, even though
+// its leader is retained while terminating. A baseline kept for it would hold
+// the surge replica forever, and would apply the rollout floor guard to every
+// later scale-down.
+func TestDegradedGroupsDoNotKeepRolloutBaseline(t *testing.T) {
+	ctx := context.Background()
+	newObjs := func(lws *leaderworkerset.LeaderWorkerSet, count int, size int32, degraded, oldRevision bool) []client.Object {
+		var objs []client.Object
+		for i := range count {
+			revision := "rev-1"
+			if i < 2 && (!degraded || oldRevision) {
+				revision = "rev-0"
+			}
+			pod := lwsStatusLeaderPod(lws, i, revision, i >= 2)
+			if i < 2 && degraded {
+				if pod.Annotations == nil {
+					pod.Annotations = map[string]string{}
+				}
+				pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] = "true"
+				pod.Finalizers = append(pod.Finalizers, leaderworkerset.GroupRestartBudgetCleanupFinalizer)
+				pod.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			objs = append(objs, pod)
+			// A Degraded group has no worker StatefulSet left.
+			if size > 1 && (i >= 2 || !degraded) {
+				objs = append(objs, lwsStatusWorkerSts(lws, i, revision, true))
+			}
+		}
+		return objs
+	}
+	for _, tc := range []struct {
+		name         string
+		size         int32
+		stsReplicas  int32
+		partition    int32
+		baseline     bool
+		degraded     bool
+		oldRevision  bool
+		wantReplicas int32
+		wantBaseline bool
+	}{
+		{name: "finished rollout clears the baseline without adding surge", stsReplicas: 6, baseline: true, degraded: true, wantReplicas: 6},
+		{name: "finished rollout of size 2 groups clears the baseline without adding surge", size: 2, stsReplicas: 6, baseline: true, degraded: true, wantReplicas: 6},
+		// An existing surge replica is released in two passes: the first clears
+		// the baseline, the second retires the replica.
+		{name: "finished rollout clears the baseline and keeps surge for one pass", stsReplicas: 7, baseline: true, degraded: true, wantReplicas: 7},
+		{name: "the next pass releases the surge replica", stsReplicas: 7, degraded: true, wantReplicas: 6},
+		// Groups 0 and 1 are still on the old revision: the rollout is not done.
+		{name: "groups on the old revision keep the baseline", stsReplicas: 6, baseline: true, wantReplicas: 7, wantBaseline: true},
+		// A Degraded group still on the old revision has not been rolled.
+		{name: "Degraded groups on the old revision keep the baseline", stsReplicas: 6, baseline: true, degraded: true, oldRevision: true, wantReplicas: 7, wantBaseline: true},
+		{name: "a held partition keeps the baseline", stsReplicas: 6, partition: 3, baseline: true, degraded: true, wantReplicas: 7, wantBaseline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := combinedRolloutLWS(6, intstr.FromInt32(1), 1)
+			size := max(tc.size, 1)
+			lws.Spec.LeaderWorkerTemplate.Size = ptr.To(size)
+			annotations := map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"}
+			if tc.baseline {
+				annotations[rolloutBaselineAnnotationKey] = "6"
+			}
+			sts := combinedRolloutSts(lws, tc.stsReplicas, tc.partition, annotations)
+			r, _ := lwsStatusNewReconciler(t, newObjs(lws, int(tc.stsReplicas), size, tc.degraded, tc.oldRevision)...)
+			plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+			if err != nil {
+				t.Fatalf("planRollingUpdate() error = %v", err)
+			}
+			if plan.replicas != tc.wantReplicas || (plan.baseline != nil) != tc.wantBaseline {
+				t.Fatalf("(replicas, baseline) = (%d, %v), want (%d, %v)", plan.replicas, plan.baseline != nil, tc.wantReplicas, tc.wantBaseline)
+			}
+		})
+	}
+}
+
 // TestPlainScaleDownWithIncompleteGroupsConverges verifies that a scale-down
 // with no active rollout retires the excess ordinals and records no baseline
 // when remaining groups are incomplete: the leader pod is missing, or the
