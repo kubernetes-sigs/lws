@@ -323,7 +323,11 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		} else {
 			updateMsg = fmt.Sprintf("Updating replicas %d to %d (inclusive)", partition, oldPartition-1)
 		}
-		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsUpdating, Update, "%s", updateMsg)
+		// Pass leaderSts as the related object: client-go/tools/events keys
+		// EventSeries without Note, so an immutable ControllerRevision collapses
+		// consecutive partition drops whenever lws.ResourceVersion is unchanged.
+		// leaderSts.ResourceVersion advances on every partition drop.
+		r.Record.Eventf(lws, leaderSts, corev1.EventTypeNormal, GroupsUpdating, Update, "%s", updateMsg)
 	} else if !lwsUpdated && plan.baseline != nil {
 		var err error
 		requeueDelete, err = r.deleteStaleOrdinalLeaders(ctx, lws, leaderSts, targetRevisionKey, partition, replicas, plan.floor)
