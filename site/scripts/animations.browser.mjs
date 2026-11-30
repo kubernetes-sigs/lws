@@ -40,6 +40,11 @@ try {
     assert.equal(response.status(), 200);
     const figures = page.locator('[data-animation-source]');
     assert.ok(await figures.count() > 0, `${slug}: missing animation`);
+    if (slug === 'argo-cd') {
+      assert.equal(await page.locator('.td-content details').count(), 3, 'Advanced examples stay on this page');
+      assert.equal(await page.locator('.td-content details[open]').count(), 0, 'Advanced examples start collapsed');
+      assert.equal(await figures.filter({visible: true}).count(), 1, 'Only the promotion animation interrupts the main reading path');
+    }
     await page.waitForFunction(() => [...document.querySelectorAll('[data-animation-play]')].every(button => !button.disabled));
     for (const figure of await figures.all()) {
       const url = new URL(await figure.getAttribute('data-animation-source'), origin).href;
@@ -47,6 +52,13 @@ try {
     }
     for (const figure of await figures.all()) {
       examples++;
+      const details = figure.locator('xpath=ancestor::details[1]');
+      if (await details.count() && !await details.evaluate(node => node.open)) {
+        const summary = details.locator(':scope > summary');
+        await summary.focus();
+        await page.keyboard.press('Enter');
+        assert.equal(await details.evaluate(node => node.open), true, 'Examples open with the keyboard');
+      }
       await figure.scrollIntoViewIfNeeded();
       const play = figure.locator('[data-animation-play]');
       await play.waitFor();

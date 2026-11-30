@@ -56,11 +56,11 @@ Choose `Groups` (the default) or `Slices` explicitly; there is no automatic choi
 
 - Set `0` with the template change to start with all surviving groups old. Raise it to advance. **At `100` or with the percentage omitted, the rollout finishes and the old baseline can be cleaned up.** The completed version becomes the next canary's baseline. Without an old revision, initial creation still starts the full desired workload.
 - Counts round up, keeping at least one old and one new group during a partial canary. At 25%, 4 groups become 3 old + 1 new; 8 groups become 6 old + 2 new. With just 2 groups, any partial percentage leaves 1 old + 1 new.
-- A group canary starting at one group stays on the baseline. If both versions already have groups, an Immediate reduction to one instead retains their last pair, avoiding repeated restarts when demand moves between one and two. This costs one extra group per affected role/sub-role per slice and may exceed a zero-surge ceiling by one. Status reports the delayed reduction rather than an exact settled hold. Zero demand and finalization release retention. See [capacity and autoscaling details](../argo-cd/#when-autoscaling-asks-for-one-group).
+- A group canary starting at one group stays on the baseline. If both versions already have groups, an Immediate reduction to one instead retains their last pair, avoiding repeated restarts when demand moves between one and two. See [small-role behavior and capacity costs](#when-autoscaling-asks-for-one-group).
 - Another template update replaces the canary while retaining its baseline. At 50%, an A/B hold becomes A/C: B rolls to C within the canary half, while A's groups remain unchanged at fixed demand and percentage. See the [animated example](../argo-cd/#replace-the-canary-while-keeping-its-baseline).
 - **Only Immediate applies demand changes during a partial canary**, independently for `scaleUpDuringRollout` and `scaleDownDuringRollout`. With Immediate in both directions, at 25%, scaling 3 old + 1 new up to 8 gives 6 old + 2 new; scaling back to 4 returns to 3 old + 1 new. Deferred keeps the previously accepted count in its direction, including for zero requests. Promotion and B → C replacement still proceed at that size. Saved counts survive restarts; switching to Immediate applies only the latest request. Readiness, `maxSurge`, and `maxUnavailable` still apply. At 100% or omission, ordinary policies resume, including normal Deferred readiness-paced scale-up.
 - Percentage changes only move forward during a partial canary: `25 → 50` is allowed, but `50 → 25` and `25 → 0` are rejected. Start at `0` to hold the baseline before the first promotion. LWS records the oldest revision with surviving groups as the baseline and keeps that choice across controller restarts. This is not a judgment that the baseline is healthy at the application level.
-- Starting a partial canary from `100` or an omitted percentage requires the controller to have observed the current generation, no remaining `status.canary`, and `updatedReplicas == replicas` for every role. It does not require `Available=True`. During finalization, `status.canary` remains with `settled: false` until old LWS objects disappear. Admission rejects a quick `50 → 100 → 25` until these checks pass; initial creation without history still proceeds normally.
+- Starting another partial canary requires the [completion checks](#canary-status-and-completion) below. Writing `100` alone is not completion.
 - Restoring the surviving baseline's templates makes it the desired target and converges fully to it, even if the percentage remains set. During a partial canary, baseline LWS templates survive even at zero replicas. Percentage changes alone cannot recreate a deleted revision after finalization at 100% or with the percentage omitted.
 - The embedded LWS `partition` field remains unsupported. This control belongs to DisaggregatedSet, not the child LWS rollout.
 
@@ -76,6 +76,42 @@ Some requests cannot form a valid canary:
 - If another role resumes from zero at one group, keep already-issued canary groups in its peers. For example, retain Prefill A/B while Decode resumes on A only. B's Prefill does not count as serving until B also has Decode; further canary growth waits for Decode to split. This is not a settled hold.
 - With Immediate in the corresponding direction, existing roles may scale to and from zero. If every role reaches zero during a canary, keep A and the target's LWS templates at zero; scaling up restores the split rather than promoting the target. In slice mode, role resizing keeps the same selected slices.
 - The recorded baseline must still contain the requested role/sub-role templates. Finish renames or role-layout changes before starting another canary. A missing template or ambiguous baseline identity cannot safely be guessed: `Progressing` explains why work is waiting. There is no separate canary-blocked condition.
+
+### When autoscaling asks for one group
+
+Suppose A and B each run 1 Prefill + 4 Decode at 50%. If Immediate admits a Prefill reduction to one, LWS keeps **the existing A and B Prefill groups**, including groups still loading. Decode stays unchanged. Repeated Prefill requests of 1 → 2 → 1 therefore do not tear down and reload B.
+
+This costs **one extra group per affected role/sub-role, per slice**, possibly for the entire partial canary. It uses the first surge slot; with `maxSurge: 0`, retaining the pair is an explicit one-group exception. During B → C, bounded bootstrap recovery can temporarily borrow a further slot, but retention keeps only one group across the canary side—not one per old revision.
+
+Requested replicas remain one; observed counts show the extra group. `Progressing` explains the delayed reduction and `status.canary.settled` stays false, so the Argo CD health check remains Progressing. Demand returning to two removes the excess. An admitted zero request, promotion to 100%, or omission of the percentage releases retention. Deferred scale-down still queues reductions.
+
+If Decode resumes from zero at one, it starts on A while the Prefill pair remains. B's Prefill does not count as serving without B Decode, and further canary growth waits for Decode to split. A fresh External role also starts with one group until its scaler is updated. Set an autoscaler minimum of two per required role/sub-role if the canary must start and settle without this boundary; an existing pair is protected from restarts even below that minimum.
+
+With Ordinal virtual roles, shrinking their shared LWS can move sub-role labels onto already-running low-index groups before deleting higher ordinals. Because they share a Pod template, the survivors can serve Prefill without new Pods. A logical role's Pod names need not stay the same when a peer shrinks.
+
+### Canary status and completion
+
+Tools can read the observed request and rollout identity without parsing condition messages:
+
+```yaml
+status:
+  canary:
+    percent: 25
+    dimension: Groups
+    baselineRevisions: [revision-a]
+    targetRevision: revision-b
+    settled: true
+```
+
+`settled` means the requested hold is Ready, not that application checks passed. The baseline list spans slices and can be empty while LWS identifies the baseline. Counts remain in `status.roleStatuses`, including sub-role counts. Match `status.observedGeneration` to `metadata.generation`; with External scaling, also compare reported `desiredReplicas` to the RoleScaler's `spec.replicas`, since those updates do not change the parent generation.
+
+At `100` or omission, **`status.canary` remains with `settled: false` until all old LWS objects disappear**, including objects still being deleted. Admission allows a new partial canary only when:
+
+- The controller has observed the current generation.
+- `status.canary` is absent.
+- Every role reports `updatedReplicas == replicas`.
+
+These checks reject a quick `50 → 100 → 25` before finalization finishes. They do not require `Available=True`: unready Pods or a single-revision scale-up do not by themselves prevent the next canary. Initial creation without history proceeds normally. Once complete, the current version becomes the next baseline; commit the next starting percentage together with the next templates.
 
 ## What is the fractional window?
 
