@@ -4,11 +4,56 @@ package harness
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestSliceCanaryChecksEachCompleteSliceNotJustTotals(t *testing.T) {
+	l := testLab(t, &fakeExecutor{})
+	s := fleet(nil, 1)
+	s.DS["spec"] = Object{"slices": 8, "rolloutStrategy": Object{"canary": Object{"percent": 25, "dimension": "Slices"}}}
+	obj(s.DS["status"])["conditions"] = []any{Object{"type": "Progressing", "reason": "CanaryHeld", "status": "True", "observedGeneration": 2}}
+	for index := range 8 {
+		version := "A"
+		if index < 2 {
+			version = "B"
+		}
+		part := fleet(map[string]map[string]Counts{version: {"prefill": {1, 1, 1}, "decode": {1, 1, 1}}}, 1)
+		suffix := fmt.Sprintf("-slice-%d", index)
+		for _, workload := range part.LWS {
+			obj(at(workload, "metadata", "labels"))[sliceLabel] = fmt.Sprint(index)
+			obj(workload["metadata"])["name"] = name(workload) + suffix
+		}
+		for _, p := range part.Pods {
+			labels := obj(at(p, "metadata", "labels"))
+			labels[LWSLabel] = label(p, LWSLabel) + suffix
+			labels[GroupLabel] = label(p, GroupLabel) + suffix
+		}
+		s.LWS = append(s.LWS, part.LWS...)
+		s.Pods = append(s.Pods, part.Pods...)
+	}
+	require.True(t, sliceCanarySettled(l, s, "B", 25))
+	require.NoError(t, catch(func() { sliceCanarySafety(l, s) }))
+	// Exchange one old and one new Decode between slices. Totals still match,
+	// but neither affected slice contains a complete Ready revision.
+	for _, workload := range s.LWS {
+		if label(workload, RoleLabel) == "decode" {
+			labels := obj(at(workload, "metadata", "labels"))
+			switch label(workload, sliceLabel) {
+			case "0":
+				labels[sliceLabel] = "2"
+			case "2":
+				labels[sliceLabel] = "0"
+			}
+		}
+	}
+	require.True(t, canarySettled(s, pair(6, 6), pair(2, 2), 25, false), "aggregate checks alone miss the crossed slices")
+	require.False(t, sliceCanarySettled(l, s, "B", 25))
+	require.ErrorContains(t, catch(func() { sliceCanarySafety(l, s) }), "same-revision serving capacity")
+}
 
 func TestCanarySettledRequiresExactSplitAndFreshReadyStatus(t *testing.T) {
 	s := fleet(map[string]map[string]Counts{

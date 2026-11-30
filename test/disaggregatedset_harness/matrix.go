@@ -53,6 +53,8 @@ var Definitions = []Definition{
 	{"canary-subroles", "same canary checks with Prefill/Decode sharing one physical LWS", false},
 	{"canary-chain", "hold A at 50%; replace B with C inside the other 50%; preserve A Pods", false},
 	{"canary-chain-subroles", "same A→B→C hold with Prefill/Decode sharing one physical LWS", false},
+	{"canary-slices", "eight complete slices: promote, replace B with C, preserve A, reject hold edits, finalize", false},
+	{"canary-slices-subroles", "whole-slice canary with Prefill/Decode sharing a physical LWS in each slice", false},
 	{"large-rename", "optional 9P/4D→8P/3D rename in thirteen slots", false},
 	{"large-scale-up", "37P/19D→55P/29D while rolling out; Immediate", true},
 	{"large-scale-down", "37P/19D→28P/14D; 10% budgets; both policies", true},

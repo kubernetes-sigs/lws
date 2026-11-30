@@ -505,6 +505,7 @@ type Update struct {
 	Version            string
 	Counts             Targets
 	CanaryPercent      *int
+	CanaryDimension    string
 	Ready              *bool
 	Names              []string
 	Surge, Unavailable any
@@ -515,15 +516,16 @@ func boolPtr(v bool) *bool { return &v }
 
 func (l *Lab) Update(u Update) {
 	defer l.action("update", nil, Object{
-		"version":        u.Version,
-		"counts":         u.Counts,
-		"canary_percent": u.CanaryPercent,
-		"policy":         "",
-		"ready":          u.Ready,
-		"names":          u.Names,
-		"surge":          u.Surge,
-		"unavailable":    u.Unavailable,
-		"external_roles": u.ExternalRoles,
+		"version":          u.Version,
+		"counts":           u.Counts,
+		"canary_percent":   u.CanaryPercent,
+		"canary_dimension": u.CanaryDimension,
+		"policy":           "",
+		"ready":            u.Ready,
+		"names":            u.Names,
+		"surge":            u.Surge,
+		"unavailable":      u.Unavailable,
+		"external_roles":   u.ExternalRoles,
 	}, nil)()
 	ds := l.JSON("-n", Namespace, "get", DSResource, SetName, "-o", "json")
 	roles := objects(at(clone(ds), "spec", "roles"))
@@ -591,8 +593,15 @@ func (l *Lab) Update(u Update) {
 		}
 	}
 	spec := Object{"roles": roles}
-	if u.CanaryPercent != nil {
-		spec["rolloutStrategy"] = Object{"canary": Object{"percent": *u.CanaryPercent}}
+	if u.CanaryPercent != nil || u.CanaryDimension != "" {
+		canary := Object{}
+		if u.CanaryPercent != nil {
+			canary["percent"] = *u.CanaryPercent
+		}
+		if u.CanaryDimension != "" {
+			canary["dimension"] = u.CanaryDimension
+		}
+		spec["rolloutStrategy"] = Object{"canary": canary}
 	}
 	l.Patch(Object{"spec": spec})
 }
