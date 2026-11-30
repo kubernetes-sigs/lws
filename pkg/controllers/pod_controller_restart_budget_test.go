@@ -559,6 +559,75 @@ func TestHandleRestartPolicyStaleLWSCacheDoesNotBypassBudgetOrDropCharge(t *test
 	}
 }
 
+// TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS covers an informer
+// snapshot that still has neither maxGroupRestarts nor restartBackoff while
+// the live LWS has just enabled one of them. Existing stale-cache tests set
+// the limit or backoff on the same object passed to handleRestartPolicy, so
+// they never reach this nil-to-configured gate.
+func TestHandleRestartPolicyNilCachedBudgetEvaluatesLiveLWS(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		limit                      *int32
+		backoff                    *leaderworkerset.RestartBackoff
+		leaderAge                  time.Duration
+		wantExhausted, wantBackoff bool
+	}{
+		{name: "maxGroupRestarts zero enabled on the live LWS", limit: ptr.To[int32](0), wantExhausted: true},
+		{name: "restartBackoff enabled on the live LWS", backoff: &leaderworkerset.RestartBackoff{BaseSeconds: ptr.To[int32](10), CapSeconds: ptr.To[int32](300)}, leaderAge: 2 * time.Second, wantBackoff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cached := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
+				RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).Obj()
+			if cached.Spec.LeaderWorkerTemplate.MaxGroupRestarts != nil || cached.Spec.LeaderWorkerTemplate.RestartBackoff != nil {
+				t.Fatal("informer snapshot must leave maxGroupRestarts and restartBackoff unset")
+			}
+			live := cached.DeepCopy()
+			live.Spec.LeaderWorkerTemplate.MaxGroupRestarts = tc.limit
+			live.Spec.LeaderWorkerTemplate.RestartBackoff = tc.backoff
+			age := tc.leaderAge
+			if age == 0 {
+				age = 5 * time.Minute
+			}
+			leader := podCtrlRestartedLeader(live, age)
+			leader.UID, leader.Finalizers = "current-leader", []string{"test.lws/retain"}
+			base := fake.NewClientBuilder().WithScheme(restartBudgetTestScheme(t)).WithObjects(live, leader).Build()
+			// r.Get follows the informer. apiReader sees the LWS that just enabled the budget.
+			cli := interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if target, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok {
+						cached.DeepCopyInto(target)
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			deleted, result, err := (&PodReconciler{Client: cli, apiReader: base, Record: fakeEventRecorder{}}).handleRestartPolicy(t.Context(), *leader, *cached)
+			if err != nil {
+				t.Fatalf("handleRestartPolicy() error = %v", err)
+			}
+			gotLWS := mustGet(t, base, client.ObjectKeyFromObject(live), &leaderworkerset.LeaderWorkerSet{})
+			if diff := cmp.Diff(tc.limit, gotLWS.Spec.LeaderWorkerTemplate.MaxGroupRestarts); diff != "" {
+				t.Fatalf("live maxGroupRestarts mismatch (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.backoff, gotLWS.Spec.LeaderWorkerTemplate.RestartBackoff); diff != "" {
+				t.Fatalf("live restartBackoff mismatch (-want,+got):\n%s", diff)
+			}
+			assertRestartBudgetState(t, gotLWS, map[string]int32{}, map[string]types.UID{})
+			got := mustGet(t, base, client.ObjectKeyFromObject(leader), &corev1.Pod{})
+			switch {
+			case tc.wantExhausted:
+				if !deleted || got.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" || got.DeletionTimestamp == nil {
+					t.Fatalf("expected exhausted termination, not an immediate recreation: deleted=%t result=%+v ann=%+v del=%v", deleted, result, got.Annotations, got.DeletionTimestamp)
+				}
+			case tc.wantBackoff:
+				if deleted || result.RequeueAfter <= 0 || got.DeletionTimestamp != nil || got.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] == "" {
+					t.Fatalf("expected backoff pending without delete: deleted=%t result=%+v ann=%+v", deleted, result, got.Annotations)
+				}
+			}
+		})
+	}
+}
+
 func TestHandleRestartPolicyBackoffDoesNotMarkSameNameReplacement(t *testing.T) {
 	lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
 		RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).RestartBackoff(ptr.To[int32](10), ptr.To[int32](300)).Obj()

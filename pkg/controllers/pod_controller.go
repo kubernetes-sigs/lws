@@ -738,13 +738,15 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			}
 		}
 	}
-	// If a restart budget or backoff is configured, evaluate and charge it
-	// atomically against the latest LWS: any recreate-triggering failure
-	// contributes to the same counter.
+	// Evaluate every new recreation against the live LWS. maxGroupRestarts and
+	// restartBackoff above come from the informer, which can still show both
+	// unset after they were just enabled. chargeGroupRestart no-ops when the
+	// live object has neither. Any recreate-triggering failure contributes to
+	// the same counter.
 	// A previous reconcile may have persisted the charge but failed to delete
 	// the leader. Retry that deletion without charging, exhausting, or backing
 	// off this same failure again, even if the Pod cache still shows it alive.
-	if (maxGroupRestarts != nil || restartBackoff != nil) && !alreadyCharged {
+	if !alreadyCharged {
 		charge, err := r.chargeGroupRestart(ctx, &leaderWorkerSet, &leader)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
