@@ -1392,6 +1392,22 @@ func TestCountSliceProgress(t *testing.T) {
 			want: sliceProgress{updated: 0, updating: 0},
 		},
 		{
+			name: "zero percent canary draining target with zero spec and positive status replicas stays updating",
+			ds:   makeDS(2, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](0), Dimension: disaggregatedsetv1.CanaryDimensionSlices}),
+			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {
+				target := pair(ds, "0", "v2", 0, 0)
+				target[0].Status.Replicas = 1 // Target group still draining after percent drop.
+				var all []*leaderworkersetv1.LeaderWorkerSet
+				all = append(all, markStable(pair(ds, "0", "v1", 2, 2))...)
+				all = append(all, target...)
+				// Slice 1 is an untouched placeholder with spec=0 and status=0.
+				all = append(all, markStable(pair(ds, "1", "v1", 2, 2))...)
+				all = append(all, pair(ds, "1", "v2", 0, 0)...)
+				return all
+			},
+			want: sliceProgress{updated: 0, updating: 1},
+		},
+		{
 			name: "Groups canary counts mixed baseline and target slices as updating",
 			ds:   makeDS(2, &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](25), Dimension: disaggregatedsetv1.CanaryDimensionGroups}),
 			workloads: func(ds *disaggregatedsetv1.DisaggregatedSet) []*leaderworkersetv1.LeaderWorkerSet {

@@ -252,8 +252,8 @@ func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *di
 // A slice counts as updating when it holds at least two active old revisions,
 // or holds an active old revision alongside target-revision activity. During a
 // partial canary, ensureDesiredRevision creates zero-replica target workloads
-// on unselected and 0% slices too, so only positive target replicas count as
-// target-revision activity while a partial canary is configured.
+// on unselected and 0% slices too, so only positive desired or observed target
+// replicas count as target-revision activity while a partial canary is configured.
 func countSliceProgress(
 	ds *disaggregatedsetv1.DisaggregatedSet,
 	roleNames []string,
@@ -293,7 +293,7 @@ func countSliceProgress(
 
 		if rev == targetRevision {
 			st.hasAnyTarget = true
-			if replicas > 0 {
+			if replicas > 0 || lws.Status.Replicas > 0 {
 				st.hasPositiveTarget = true
 			}
 			if idx := slices.Index(roleNames, lws.Labels[disaggregatedsetv1.RoleLabelKey]); idx >= 0 {
