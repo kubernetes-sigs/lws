@@ -732,7 +732,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 				// runs after the ownership checks so that pods of a replaced group do not
 				// report on the group that replaced them.
 				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, GroupUnschedulable, Update,
-					fmt.Sprintf("Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod))
+					"Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod)
 				return false, ctrl.Result{}, nil
 			}
 		}
@@ -772,8 +772,8 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 							return false, ctrl.Result{}, err
 						}
 						r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupRestartBackoff, Update,
-							fmt.Sprintf("Backing off recreation of group %s for %v (restart count %d)",
-								leader.Labels[leaderworkerset.GroupIndexLabelKey], requeueAfter, count))
+							"Backing off recreation of group %s for %v (restart count %d)",
+							leader.Labels[leaderworkerset.GroupIndexLabelKey], requeueAfter, count)
 						if r.counted.first("backoff", leader.UID) {
 							metrics.GroupRestartBackedOff(leaderWorkerSet.Namespace, leaderWorkerSet.Name)
 						}
@@ -965,7 +965,7 @@ func (r *PodReconciler) terminateExhaustedGroup(ctx context.Context, lws *leader
 		return true, nil
 	}
 	r.Record.Eventf(lws, leader, corev1.EventTypeWarning, "ReplicaRestartBudgetExceeded", Delete,
-		fmt.Sprintf("Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey]))
+		"Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey])
 	if r.counted.first("exhausted", leader.UID) {
 		metrics.GroupRestartBudgetExhausted(lws.Namespace, lws.Name)
 	}

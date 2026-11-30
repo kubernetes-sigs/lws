@@ -495,7 +495,7 @@ func (r *LeaderWorkerSetReconciler) refreshAfterSchedulingConditionConflict(ctx 
 
 func (r *LeaderWorkerSetReconciler) failWorkloadScheduling(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, reason string, reconcileErr error) error {
 	if r.Record != nil {
-		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, reason, "Reconcile", reconcileErr.Error())
+		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", reconcileErr.Error())
 	}
 	statusErr := r.updateWorkloadSchedulingCondition(ctx, lws, metav1.ConditionFalse, reason, reconcileErr.Error())
 	return errors.Join(reconcileErr, statusErr)
@@ -2730,7 +2730,7 @@ func conditionChanged(previous []metav1.Condition, condition metav1.Condition) b
 // with suffix appended to the condition's message.
 func (r *LeaderWorkerSetReconciler) recordConditionEvents(lws *leaderworkerset.LeaderWorkerSet, previous, conditions []metav1.Condition, degraded bool, suffix string) {
 	for _, e := range conditionEvents(previous, conditions, degraded) {
-		r.Record.Eventf(lws, nil, e.eventType, e.condition.Reason, Update, e.condition.Message+suffix)
+		r.Record.Eventf(lws, nil, e.eventType, e.condition.Reason, Update, "%s%s", e.condition.Message, suffix)
 	}
 }
 

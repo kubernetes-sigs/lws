@@ -18,24 +18,72 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 	"sigs.k8s.io/lws/test/wrappers"
 )
+
+// TestSchedulingFailureEventKeepsPercentInErrorText asserts that a scheduling
+// error carrying a percent sign is recorded verbatim. The error text is
+// arbitrary, so passing it as the event's format string lets fmt read any verb
+// in it as a directive and the event records garbled text.
+func TestSchedulingFailureEventKeepsPercentInErrorText(t *testing.T) {
+	ctx := context.Background()
+	reconcileErr := errors.New("failed to create workload: quota 100% exceeded")
+
+	lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+	r, _, recorder := lwsSchedNewReconciler(t, interceptor.Funcs{}, lws)
+
+	if err := r.failWorkloadScheduling(ctx, lws, schedulerprovider.ReasonWorkloadCreateFailed, reconcileErr); !errors.Is(err, reconcileErr) {
+		t.Fatalf("failWorkloadScheduling() = %v, want it to wrap %v", err, reconcileErr)
+	}
+
+	want := []string{
+		corev1.EventTypeWarning + " " + schedulerprovider.ReasonWorkloadCreateFailed + " " + reconcileErr.Error(),
+	}
+	if diff := cmp.Diff(want, podCtrlDrainEvents(recorder)); diff != "" {
+		t.Errorf("unexpected events (-want +got):\n%s", diff)
+	}
+}
+
+// TestConditionEventKeepsPercentInMessage asserts that a condition message
+// carrying a percent sign is recorded verbatim, with the suffix appended.
+func TestConditionEventKeepsPercentInMessage(t *testing.T) {
+	lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+	r, _, recorder := lwsSchedNewReconciler(t, interceptor.Funcs{}, lws)
+
+	conditions := []metav1.Condition{{
+		Type:    string(leaderworkerset.LeaderWorkerSetConditionType("Ready")),
+		Status:  metav1.ConditionFalse,
+		Reason:  "QuotaExceeded",
+		Message: "quota 100% exceeded",
+	}}
+	r.recordConditionEvents(lws, nil, conditions, false, " (retried)")
+
+	want := []string{corev1.EventTypeNormal + " QuotaExceeded quota 100% exceeded (retried)"}
+	if diff := cmp.Diff(want, podCtrlDrainEvents(recorder)); diff != "" {
+		t.Errorf("unexpected events (-want +got):\n%s", diff)
+	}
+}
 
 // TestGroupsUpdatingEventReportsUpdateAction asserts that lowering the leader
 // StatefulSet partition records GroupsUpdating with the Update action. The
