@@ -40,7 +40,7 @@ func TestCanarySettledRequiresExactSplitAndFreshReadyStatus(t *testing.T) {
 
 func TestCanarySafetyChecksPhysicalSurgeAndReadyFloor(t *testing.T) {
 	before := fleet(map[string]map[string]Counts{"A": {"prefill": {4, 4, 4}, "decode": {8, 8, 8}}}, 1)
-	for _, counts := range []Counts{{4, 3, 4}, {6, 4, 6}} {
+	for _, counts := range []Counts{{4, 3, 4}, {7, 4, 7}} {
 		l := testLab(t, &fakeExecutor{})
 		guard := canarySafety(l, before, pair(4, 8))
 		bad := fleet(map[string]map[string]Counts{"A": {"prefill": counts, "decode": {8, 8, 8}}}, 1)
@@ -66,6 +66,37 @@ func TestCanarySafetyChecksPhysicalSurgeAndReadyFloor(t *testing.T) {
 	frozen := canaryStableIdentity(chain)
 	obj(chain.Pods[0]["metadata"])["uid"] = "replacement-pod"
 	require.NotEqual(t, frozen, canaryStableIdentity(chain), "A replacement must not pass just because its Ready count is unchanged")
+}
+
+func TestCanaryBootstrapNeedsFreshMatchingEvent(t *testing.T) {
+	before := fleet(map[string]map[string]Counts{"A": {"prefill": {4, 4, 4}, "decode": {8, 8, 8}}}, 1)
+	obj(before.DS["metadata"])["uid"] = "this-set"
+	extra := fleet(map[string]map[string]Counts{
+		"A": {"prefill": {4, 4, 4}, "decode": {8, 8, 8}},
+		"B": {"prefill": {1, 1, 1}, "decode": {2, 1, 2}},
+	}, 1)
+	obj(extra.DS["metadata"])["uid"] = "this-set"
+	event := Object{"metadata": Object{"uid": "bootstrap"}, "reason": "BootstrapSurge", "count": 1,
+		"involvedObject": Object{"uid": "this-set"}, "message": "Created one bootstrap replica for roles [decode]"}
+	l := testLab(t, &fakeExecutor{})
+	guard := canarySafety(l, before, pair(4, 8))
+	require.False(t, guard(extra), "a sampled extra slot cannot pass before its Event arrives")
+	require.False(t, guard(before), "returning within the ceiling does not erase missing evidence")
+	for _, change := range []Object{
+		{"involvedObject": Object{"uid": "other-set"}},
+		{"message": "Created one bootstrap replica for roles [prefill]"},
+	} {
+		wrong := clone(event)
+		for key, value := range change {
+			wrong[key] = value
+		}
+		extra.Events = []Object{wrong}
+		require.False(t, guard(extra), "unrelated Events cannot authorize the Decode slot")
+	}
+	extra.Events = []Object{event}
+	require.True(t, guard(extra))
+	before.Events = extra.Events
+	require.False(t, canarySafety(l, before, pair(4, 8))(extra), "old Events do not authorize a later stage")
 }
 
 func TestCanaryFullPercentageFinalizes(t *testing.T) {

@@ -14,11 +14,14 @@ evidence, not results from a new run of this driver.
 First-group `BootstrapSurge` checks require the corresponding Kubernetes Event.
 The checks cover the selected scenarios, not every possible interleaving.
 
-## Canary support is work in progress
+## Canary scenarios
 
-The canary scenarios require the controller implementation in [#1307](https://github.com/kubernetes-sigs/lws/pull/1307). This harness change targets `main` separately; it does not include that implementation. Until #1307 is merged, the canary observer extension cannot compile against `main`, so `TestObserverOverlayAgainstRepository` is expected to fail. The scenario-driver tests and recorded trace assets can be checked independently.
-
-To run the canary scenarios now, use a local integration commit containing both #1307 and this harness change. The launcher builds the checked-out **Git HEAD**, including the controller, CRDs and observer; it has no separate `--ref` or controller-source option. Commit the combined changes before running. Once #1307 is merged, the ordinary commands below work from an updated checkout containing this harness.
+The canary implementation [#1307](https://github.com/kubernetes-sigs/lws/pull/1307)
+is merged into `main`. No local combination with another feature PR is needed.
+The commands below build the checked-out **Git HEAD**, including its controller,
+matching CRDs and read-only observer. Commit local edits before running; there is
+no separate controller-source option. Recorded examples identify the exact
+source commit and are not a substitute for testing a later checkout.
 
 ## Requirements and commands
 

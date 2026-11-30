@@ -103,7 +103,7 @@ func percentageCanary(l *Lab) {
 		}
 		guard := canarySafety(l, before, admitted)
 		check := func(s Snapshot) bool {
-			guard(s)
+			confirmed := guard(s)
 			if index >= 5 && index <= 8 {
 				current := canaryPrefillPods(s)
 				if l.virtual && l.Case.Identity == "Ordinal" && index >= 6 {
@@ -116,7 +116,7 @@ func percentageCanary(l *Lab) {
 					l.Assert(sameSet(prefillPods, current), "Singleton or peer-resume scaling restarted an existing Prefill Pod")
 				}
 			}
-			return canaryObserved(s, map[string]Targets{"A": old, "B": updated}, desired, stage.percent, l.virtual, settled)
+			return confirmed && canaryObserved(s, map[string]Targets{"A": old, "B": updated}, desired, stage.percent, l.virtual, settled)
 		}
 		l.Checkpoint("Allow the requested split to settle safely.", "Open application readiness for current and newly created A/B groups.")
 		s := l.Wait(fmt.Sprintf("%d%% observed at A=%s; B=%s; settled=%t", stage.percent, describe(old), describe(updated), settled), check, 0, 3, func(s Snapshot) {
@@ -200,13 +200,13 @@ func percentageCanaryChain(l *Lab) {
 	})
 	frozen := canaryStableIdentity(before)
 	stable := func(s Snapshot) bool {
-		guard(s)
+		confirmed := guard(s)
 		l.Assert(jsonText(canaryStableIdentity(s)) == jsonText(frozen), "Replacing B with C changed A's LWS spec, Pod identities or subrole labels")
 		for role, count := range half {
 			c := l.Count(s, "A", role)
 			l.Assert(c.Spec == count && c.Ready == count, "A's protected half changed for "+role)
 		}
-		return true
+		return confirmed
 	}
 	l.Checkpoint("Keep A fixed at 50%; replace B with C in the other half.", "Change only the template to C; canary.percent stays 50 and C readiness remains closed.")
 	l.Update(Update{Version: "C"})
@@ -289,12 +289,33 @@ func canarySafety(l *Lab, before Snapshot, desired Targets) Predicate {
 		return serving
 	}
 	floors, ceilings := Targets{}, Targets{}
+	// Bootstrap can borrow one extra slot per logical role when coordination
+	// cannot progress within the ordinary surge window. Require a new, owned
+	// controller Event before accepting an observed exception. Events and LWS
+	// writes are not atomic, so remember unconfirmed excess across samples.
+	previousEvents := bootstrapEvents(before)
+	borrowed, credited, possible := Targets{}, map[string]bool{}, Targets{}
 	for role, count := range desired {
 		floors[role] = min(count, servingReady(before, role))
 		parent, _, _ := strings.Cut(role, "/")
 		ceilings[parent] += max(count+1, l.Total(before, role, "spec"))
+		possible[parent]++
 	}
 	return func(s Snapshot) bool {
+		for key, message := range bootstrapEvents(s) {
+			if _, old := previousEvents[key]; old {
+				continue
+			}
+			_, tail, found := strings.Cut(message, "roles [")
+			if found {
+				names, _, _ := strings.Cut(tail, "]")
+				for _, role := range strings.Fields(names) {
+					if _, known := desired[role]; known {
+						credited[role] = true
+					}
+				}
+			}
+		}
 		for role, count := range desired {
 			ready := l.Total(s, role, "ready")
 			l.Assert(ready >= floors[role], "Canary crossed observed Ready floor for "+role)
@@ -307,7 +328,19 @@ func canarySafety(l *Lab, before Snapshot, desired Targets) Predicate {
 			physical[label(workload, RoleLabel)] += integer(at(workload, "spec", "replicas"), 1)
 		}
 		for parent, issued := range physical {
-			l.Assert(issued <= ceilings[parent], "Canary exceeded physical requested surge ceiling for "+parent)
+			extra := max(0, issued-ceilings[parent])
+			l.Assert(extra <= possible[parent], "Canary exceeded physical requested surge ceiling plus bounded bootstrap for "+parent)
+			borrowed[parent] = max(borrowed[parent], extra)
+		}
+		confirmed := Targets{}
+		for role := range credited {
+			parent, _, _ := strings.Cut(role, "/")
+			confirmed[parent]++
+		}
+		for parent, extra := range borrowed {
+			if confirmed[parent] < extra {
+				return false // Never report success without the controller's Event.
+			}
 		}
 		return true
 	}
