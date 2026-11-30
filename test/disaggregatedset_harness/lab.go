@@ -330,6 +330,9 @@ func (l *Lab) Reset() {
 	l.K("-n", Namespace, "delete", DSResource, "--all", "--wait=true", "--timeout=90s")
 	l.K("-n", Namespace, "delete", "lws", "--all", "--wait=true", "--timeout=90s")
 	l.Wait("previous groups and scalers disappear", func(s Snapshot) bool { return len(s.Pods) == 0 && len(s.LWS) == 0 && len(s.Scalers) == 0 }, 120*time.Second, 0, nil)
+	// Completed-case Events are already in the raw capture. Keeping them in the
+	// owned namespace makes every later snapshot grow until API reads time out.
+	l.K("-n", Namespace, "delete", "events", "--all", "--wait=false", "--timeout=30s")
 	l.SetSlots(64)
 }
 

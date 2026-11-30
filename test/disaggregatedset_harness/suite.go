@@ -146,6 +146,9 @@ func runCase(l *Lab) (err error) {
 		l.Reset()
 		scenarios[l.Case.Name](l)
 		l.Wait("Read-only planner bounds captured", func(Snapshot) bool { return l.HasDiagnostic() }, 20*time.Second, 0, nil)
+		l.Wait("Periodic API snapshots captured for this scenario", func(s Snapshot) bool {
+			return l.evidence == nil || l.evidence.HasSnapshot(l.Case.ID(), uid(s.DS))
+		}, 20*time.Second, 0, nil)
 	})
 	if err != nil && l.ctx.Err() == nil {
 		captureErr := catch(func() {
