@@ -21,6 +21,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,6 +32,7 @@ import (
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
+	podutils "sigs.k8s.io/lws/pkg/utils/pod"
 	testing "sigs.k8s.io/lws/test/testutils"
 	"sigs.k8s.io/lws/test/wrappers"
 )
@@ -234,6 +236,97 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 			gomega.Expect(k8sClient.Get(ctx, pgKey, initialPG)).To(gomega.Succeed())
 			gomega.Expect(metav1.IsControlledBy(initialPG, initialLeader)).To(gomega.BeTrue())
 
+			// The leader owns this PodGroup with BlockOwnerDeletion=true, and
+			// handleRestartPolicy deletes that leader with foreground propagation.
+			// A finalizer alone would block leader deletion, so the same-name
+			// replacement would never appear. Keep the ownerRef and only clear
+			// BlockOwnerDeletion, then hold the object with a test finalizer.
+			const holdFinalizer = "lws.test/hold"
+			stripHoldFinalizer := func(pg *volcanov1beta1.PodGroup) bool {
+				filtered := make([]string, 0, len(pg.Finalizers))
+				removed := false
+				for _, finalizer := range pg.Finalizers {
+					if finalizer == holdFinalizer {
+						removed = true
+						continue
+					}
+					filtered = append(filtered, finalizer)
+				}
+				if removed {
+					pg.Finalizers = filtered
+				}
+				return removed
+			}
+			ginkgo.DeferCleanup(func() {
+				gomega.Eventually(func() error {
+					pg := &volcanov1beta1.PodGroup{}
+					err := k8sClient.Get(ctx, pgKey, pg)
+					if apierrors.IsNotFound(err) {
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					if !stripHoldFinalizer(pg) {
+						return nil
+					}
+					return k8sClient.Update(ctx, pg)
+				}, timeout, interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("holding the previous PodGroup without blocking foreground deletion of its leader")
+			gomega.Eventually(func(g gomega.Gomega) {
+				pg := &volcanov1beta1.PodGroup{}
+				g.Expect(k8sClient.Get(ctx, pgKey, pg)).To(gomega.Succeed())
+
+				hasHold := false
+				for _, finalizer := range pg.Finalizers {
+					if finalizer == holdFinalizer {
+						hasHold = true
+						break
+					}
+				}
+				if !hasHold {
+					pg.Finalizers = append(pg.Finalizers, holdFinalizer)
+				}
+				foundOwner := false
+				needsUnblock := false
+				for i := range pg.OwnerReferences {
+					ref := &pg.OwnerReferences[i]
+					if ref.UID != initialLeader.UID {
+						continue
+					}
+					foundOwner = true
+					needsUnblock = ref.BlockOwnerDeletion == nil || *ref.BlockOwnerDeletion
+					if needsUnblock {
+						ref.BlockOwnerDeletion = ptr.To(false)
+					}
+				}
+				g.Expect(foundOwner).To(gomega.BeTrue(), "PodGroup must keep the ownerRef pointing at the current leader")
+				if !hasHold || needsUnblock {
+					g.Expect(k8sClient.Update(ctx, pg)).To(gomega.Succeed())
+				}
+
+				observed := &volcanov1beta1.PodGroup{}
+				g.Expect(k8sClient.Get(ctx, pgKey, observed)).To(gomega.Succeed())
+				g.Expect(observed.Finalizers).To(gomega.ContainElement(holdFinalizer))
+				observedOwner := false
+				for _, ref := range observed.OwnerReferences {
+					if ref.UID != initialLeader.UID {
+						continue
+					}
+					observedOwner = true
+					g.Expect(ref.Name).To(gomega.Equal(initialLeader.Name))
+					g.Expect(ref.Kind).To(gomega.Equal("Pod"))
+					g.Expect(ref.APIVersion).To(gomega.Equal(corev1.SchemeGroupVersion.String()))
+					g.Expect(ref.Controller).NotTo(gomega.BeNil())
+					g.Expect(*ref.Controller).To(gomega.BeTrue())
+					g.Expect(ref.BlockOwnerDeletion).NotTo(gomega.BeNil())
+					g.Expect(*ref.BlockOwnerDeletion).To(gomega.BeFalse())
+				}
+				g.Expect(observedOwner).To(gomega.BeTrue())
+			}, timeout, interval).Should(gomega.Succeed())
+
 			ginkgo.By("deleting a worker pod to trigger in-place group recreation")
 			workerPod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -242,6 +335,52 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 				},
 			}
 			gomega.Expect(k8sClient.Delete(ctx, workerPod)).To(gomega.Succeed())
+
+			ginkgo.By("observing the replacement leader stay scheduling-gated while the previous PodGroup still exists")
+			assertReplacementStaysGated := func(g gomega.Gomega) {
+				currentLeader := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, leaderKey, currentLeader)).To(gomega.Succeed())
+				g.Expect(currentLeader.UID).NotTo(gomega.Equal(initialLeader.UID))
+				g.Expect(currentLeader.DeletionTimestamp).To(gomega.BeNil())
+				g.Expect(podutils.HasSchedulingGate(currentLeader, leaderworkerset.GroupReplacementSchedulingGate)).To(gomega.BeTrue())
+				g.Expect(currentLeader.Spec.NodeName).To(gomega.BeEmpty())
+
+				currentPG := &volcanov1beta1.PodGroup{}
+				g.Expect(k8sClient.Get(ctx, pgKey, currentPG)).To(gomega.Succeed())
+				g.Expect(currentPG.UID).To(gomega.Equal(initialPG.UID))
+			}
+			gomega.Eventually(assertReplacementStaysGated, timeout, interval).Should(gomega.Succeed())
+			gomega.Consistently(assertReplacementStaysGated, 10*time.Second, interval).Should(gomega.Succeed())
+
+			ginkgo.By("releasing the held PodGroup so the replacement leader can recreate it")
+			gomega.Eventually(func() error {
+				pg := &volcanov1beta1.PodGroup{}
+				err := k8sClient.Get(ctx, pgKey, pg)
+				if apierrors.IsNotFound(err) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if stripHoldFinalizer(pg) {
+					if err := k8sClient.Update(ctx, pg); err != nil {
+						return err
+					}
+					if err := k8sClient.Get(ctx, pgKey, pg); err != nil {
+						if apierrors.IsNotFound(err) {
+							return nil
+						}
+						return err
+					}
+				}
+				if pg.DeletionTimestamp != nil {
+					return nil
+				}
+				if err := k8sClient.Delete(ctx, pg); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+				return nil
+			}, timeout, interval).Should(gomega.Succeed())
 
 			gomega.Eventually(func(g gomega.Gomega) {
 				currentLeader := &corev1.Pod{}
