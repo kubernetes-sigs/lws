@@ -3990,6 +3990,24 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 			t.Fatalf("replicas = %d, want 5", plan.replicas)
 		}
 	})
+
+	t.Run("active rollout keeps surge for Degraded groups", func(t *testing.T) {
+		lws := combinedRolloutLWS(4, intstr.FromInt32(1), 1)
+		// stsReplicas equals spec.replicas, so the floor guard on a surge trim
+		// cannot hide the surge target. Ordinals 0 and 1 are Degraded.
+		sts := combinedRolloutSts(lws, 4, 0, map[string]string{
+			leaderworkerset.ReplicasAnnotationKey: "4",
+			rolloutBaselineAnnotationKey:          "4",
+		})
+		r, _ := lwsStatusNewReconciler(t, retainedObjs(lws, 4)...)
+		plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+		if err != nil {
+			t.Fatalf("planRollingUpdate() error = %v", err)
+		}
+		if plan.replicas != 5 {
+			t.Fatalf("replicas = %d, want 5", plan.replicas)
+		}
+	})
 }
 
 // TestPlainScaleDownWithIncompleteGroupsConverges verifies that a scale-down

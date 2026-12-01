@@ -1060,7 +1060,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		if err := readStates(); err != nil {
 			return rollingUpdatePlan{}, err
 		}
-		lwsUnreadyReplicas := calculateSurgeUnreadyReplicas(states, lwsReplicas, rolloutActive)
+		lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, rolloutActive)
 		targetReplicas := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
 		// The floor is a rollout guarantee. A plain scale-down with no active
 		// rollout retires excess ordinals as requested, even while some of the
@@ -1111,7 +1111,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 			requeue:   true,
 		}, nil
 	}
-	lwsUnreadyReplicas := calculateSurgeUnreadyReplicas(states, lwsReplicas, rolloutActive)
+	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, rolloutActive)
 
 	// Case 5: Advance partition as far as the availability floor allows.
 	rawTarget := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
@@ -1712,11 +1712,14 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		if leaderPod == nil {
 			continue
 		}
-		degraded := leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true"
+		// An exhausted group is unready until it is recovered, and keeps its
+		// terminated leader under the cleanup finalizer, so it is recorded as
+		// Degraded before the terminating and worker checks.
+		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
+			states[idx] = replicaState{degraded: true}
+			continue
+		}
 		if leaderPod.DeletionTimestamp != nil {
-			// An exhausted group keeps its terminated leader until it is
-			// recovered. It is unready, but still known to be Degraded.
-			states[idx].degraded = degraded
 			continue
 		}
 		if _, pending := pendingUIDs[leaderPod.UID]; pending {
@@ -1727,20 +1730,18 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		if !leaderUpdated {
 			groupSize = podGroupSize(leaderPod, revisionSize)
 		}
-		leaderReady := !degraded && podutils.PodRunningAndReady(*leaderPod)
+		leaderReady := podutils.PodRunningAndReady(*leaderPod)
 
 		if groupSize == 1 {
 			states[idx] = replicaState{
-				ready:    leaderReady,
-				updated:  leaderUpdated,
-				degraded: degraded,
+				ready:   leaderReady,
+				updated: leaderUpdated,
 			}
 			continue
 		}
 
 		workerSts := workerStsByGroup[idx]
 		if workerSts == nil || !isControlledByUID(workerSts, leaderPod.UID) {
-			states[idx].degraded = degraded
 			continue
 		}
 
@@ -1765,9 +1766,8 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		}
 
 		states[idx] = replicaState{
-			ready:    leaderReady && workersReady,
-			updated:  leaderUpdated && workersUpdated,
-			degraded: degraded,
+			ready:   leaderReady && workersReady,
+			updated: leaderUpdated && workersUpdated,
 		}
 	}
 
@@ -2299,31 +2299,21 @@ func allUpdatedAndReadyFrom(states []replicaState, from, to int32) bool {
 	return true
 }
 
-func calculateLWSUnreadyReplicas(states []replicaState, lwsReplicas int32) int32 {
+// calculateLWSUnreadyReplicas returns the desired replicas that are not ready
+// and updated, which surge replicas are kept for. Without an active rollout,
+// Degraded groups are left out: surge kept for them would never be released,
+// and a plain scale-down would stop above spec.replicas.
+func calculateLWSUnreadyReplicas(states []replicaState, lwsReplicas int32, rolloutActive bool) int32 {
 	var unreadyCount int32
 	for idx := int32(0); idx < lwsReplicas; idx++ {
+		if idx < int32(len(states)) && states[idx].degraded && !rolloutActive {
+			continue
+		}
 		if idx >= int32(len(states)) || !states[idx].ready || !states[idx].updated {
 			unreadyCount++
 		}
 	}
 	return unreadyCount
-}
-
-// calculateSurgeUnreadyReplicas returns the unready desired replicas that
-// surge replicas are kept for. Without an active rollout, Degraded groups are
-// left out: surge kept for them would never be released, and a plain
-// scale-down would stop above spec.replicas.
-func calculateSurgeUnreadyReplicas(states []replicaState, lwsReplicas int32, rolloutActive bool) int32 {
-	unready := calculateLWSUnreadyReplicas(states, lwsReplicas)
-	if rolloutActive {
-		return unready
-	}
-	for idx := int32(0); idx < lwsReplicas && idx < int32(len(states)); idx++ {
-		if states[idx].degraded {
-			unready--
-		}
-	}
-	return unready
 }
 
 func calculateRollingUpdateReplicas(lwsReplicas int32, maxSurge int32, maxUnavailable int32, unreadyReplicas int32) int32 {
