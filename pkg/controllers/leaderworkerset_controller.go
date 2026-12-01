@@ -1060,7 +1060,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		if err := readStates(); err != nil {
 			return rollingUpdatePlan{}, err
 		}
-		lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas)
+		lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, rolloutActive)
 		targetReplicas := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
 		// The floor is a rollout guarantee. A plain scale-down with no active
 		// rollout retires excess ordinals as requested, even while some of the
@@ -1111,7 +1111,12 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 			requeue:   true,
 		}, nil
 	}
-	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas)
+	// A recorded baseline alone does not mean surge is still needed: once the
+	// partition reached the user partition and the groups at or above it are
+	// updated, surging for Degraded groups would add an ordinal on this pass
+	// and retire it on the next, after the baseline is cleared.
+	surgeActive := rolloutActive && (stsReplicas > lwsReplicas || rolloutBaselineActive(states, partition, userPartition, lwsReplicas))
+	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, surgeActive)
 
 	// Case 5: Advance partition as far as the availability floor allows.
 	rawTarget := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
@@ -1580,6 +1585,9 @@ type replicaState struct {
 	ready bool
 	// updated indicates whether both the leader pod and its worker statefulset (if any) are updated to the latest revision.
 	updated bool
+	// degraded indicates that the group exhausted its restart budget. It is
+	// never ready, and stays that way until someone intervenes.
+	degraded bool
 }
 
 func podGroupSize(pod *corev1.Pod, defaultSize int32) int {
@@ -1706,7 +1714,21 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 
 	for idx := int32(0); idx < stsReplicas; idx++ {
 		leaderPod := leaders[idx]
-		if leaderPod == nil || leaderPod.DeletionTimestamp != nil {
+		if leaderPod == nil {
+			continue
+		}
+		// An exhausted group is unready until it is recovered, and keeps its
+		// terminated leader under the cleanup finalizer, so it is recorded as
+		// Degraded before the terminating and worker checks. A leader that is
+		// not terminating yet keeps its revision as on the other paths.
+		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
+			states[idx] = replicaState{
+				degraded: true,
+				updated:  leaderPod.DeletionTimestamp == nil && leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+			}
+			continue
+		}
+		if leaderPod.DeletionTimestamp != nil {
 			continue
 		}
 		if _, pending := pendingUIDs[leaderPod.UID]; pending {
@@ -1717,8 +1739,7 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		if !leaderUpdated {
 			groupSize = podGroupSize(leaderPod, revisionSize)
 		}
-		leaderReady := leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" &&
-			podutils.PodRunningAndReady(*leaderPod)
+		leaderReady := podutils.PodRunningAndReady(*leaderPod)
 
 		if groupSize == 1 {
 			states[idx] = replicaState{
@@ -2287,9 +2308,16 @@ func allUpdatedAndReadyFrom(states []replicaState, from, to int32) bool {
 	return true
 }
 
-func calculateLWSUnreadyReplicas(states []replicaState, lwsReplicas int32) int32 {
+// calculateLWSUnreadyReplicas returns the desired replicas that are not ready
+// and updated, which surge replicas are kept for. Without an active rollout,
+// Degraded groups are left out: surge kept for them would never be released,
+// and a plain scale-down would stop above spec.replicas.
+func calculateLWSUnreadyReplicas(states []replicaState, lwsReplicas int32, rolloutActive bool) int32 {
 	var unreadyCount int32
 	for idx := int32(0); idx < lwsReplicas; idx++ {
+		if idx < int32(len(states)) && states[idx].degraded && !rolloutActive {
+			continue
+		}
 		if idx >= int32(len(states)) || !states[idx].ready || !states[idx].updated {
 			unreadyCount++
 		}
