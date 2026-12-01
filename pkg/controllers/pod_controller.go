@@ -303,7 +303,7 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 			pod.Name,
 			leaderworkerset.LeaderPodNameAnnotationKey)
 		log.Error(errors.New(errMsg), "validate leader's annotations")
-		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, errMsg)
+		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, "%s", errMsg)
 		return ctrl.Result{}, nil
 	}
 
@@ -493,12 +493,12 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		}
 		if err = r.Create(ctx, workerStatefulSet); err != nil {
 			if client.IgnoreAlreadyExists(err) != nil {
-				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to create worker statefulset for leader pod %s: %v", pod.Name, err))
+				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create worker statefulset for leader pod %s: %v", pod.Name, err)
 				return ctrl.Result{}, err
 			}
 			return backoffResult, nil
 		}
-		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeNormal, GroupsProgressing, Create, fmt.Sprintf("Created worker statefulset for leader pod %s", pod.Name))
+		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeNormal, GroupsProgressing, Create, "Created worker statefulset for leader pod %s", pod.Name)
 	} else {
 		recreated, err := r.recreateGroupSplitByUpgrade(ctx, &leaderWorkerSet, &pod, &workerSts)
 		if err != nil || recreated {
@@ -732,7 +732,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 				// runs after the ownership checks so that pods of a replaced group do not
 				// report on the group that replaced them.
 				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, GroupUnschedulable, Update,
-					fmt.Sprintf("Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod))
+					"Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod)
 				return false, ctrl.Result{}, nil
 			}
 		}
@@ -772,8 +772,8 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 							return false, ctrl.Result{}, err
 						}
 						r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupRestartBackoff, Update,
-							fmt.Sprintf("Backing off recreation of group %s for %v (restart count %d)",
-								leader.Labels[leaderworkerset.GroupIndexLabelKey], requeueAfter, count))
+							"Backing off recreation of group %s for %v (restart count %d)",
+							leader.Labels[leaderworkerset.GroupIndexLabelKey], requeueAfter, count)
 						if r.counted.first("backoff", leader.UID) {
 							metrics.GroupRestartBackedOff(leaderWorkerSet.Namespace, leaderWorkerSet.Name)
 						}
@@ -965,7 +965,7 @@ func (r *PodReconciler) terminateExhaustedGroup(ctx context.Context, lws *leader
 		return true, nil
 	}
 	r.Record.Eventf(lws, leader, corev1.EventTypeWarning, "ReplicaRestartBudgetExceeded", Delete,
-		fmt.Sprintf("Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey]))
+		"Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey])
 	if r.counted.first("exhausted", leader.UID) {
 		metrics.GroupRestartBudgetExhausted(lws.Namespace, lws.Name)
 	}
@@ -1378,7 +1378,7 @@ func (r *PodReconciler) reconcileGroupReplacementGate(ctx context.Context, pod *
 			}
 			if rank == -1 || rank >= len(gated)-blockingGroups {
 				log.V(2).Info("Deferring group replacement until terminating groups are removed", "terminatingLeaders", blockingGroups, "gatedLeaders", len(gated))
-				r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, fmt.Sprintf("Leader pod %s waits for %d terminating group(s) to be removed before scheduling", pod.Name, blockingGroups))
+				r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, "Leader pod %s waits for %d terminating group(s) to be removed before scheduling", pod.Name, blockingGroups)
 				return false, nil
 			}
 		}
@@ -1398,7 +1398,7 @@ func (r *PodReconciler) reconcileGroupReplacementGate(ctx context.Context, pod *
 				for _, p := range pods.Items {
 					if p.UID != pod.UID && p.Labels[leaderworkerset.GroupIndexLabelKey] == groupIndex {
 						log.V(2).Info("Deferring group replacement until previous ordinal pods are removed", "groupIndex", groupIndex, "blockingPod", p.Name)
-						r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, fmt.Sprintf("Leader pod %s waits for previous group %s pods to be removed before scheduling", pod.Name, groupIndex))
+						r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, "Leader pod %s waits for previous group %s pods to be removed before scheduling", pod.Name, groupIndex)
 						return false, nil
 					}
 				}
@@ -1419,7 +1419,7 @@ func (r *PodReconciler) reconcileGroupReplacementGate(ctx context.Context, pod *
 		return false, err
 	}
 	*pod = *newPod
-	r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementAdmitted, Update, fmt.Sprintf("Leader pod %s admitted for scheduling", pod.Name))
+	r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementAdmitted, Update, "Leader pod %s admitted for scheduling", pod.Name)
 	return true, nil
 }
 
