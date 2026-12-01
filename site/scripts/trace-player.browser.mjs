@@ -300,7 +300,7 @@ try {
   await assertResponsiveSizing();
   const catalog = JSON.parse(await page.locator('#trace-player-catalog').textContent());
   assert.deepEqual(catalog, JSON.parse(await readFile(new URL('../data/trace_player.json', import.meta.url), 'utf8')), 'The served catalog matches this checkout');
-  for(const group of catalog.slice(0,2)) await assertStableScenarioSwitch(group);
+  for (const group of catalog.filter(entry => entry.id !== 'docs')) await assertStableScenarioSwitch(group);
   for (const group of catalog) {
     await page.locator(`[data-trace-suite="${group.id}"]`).click();
     assert.equal(await page.locator('[data-trace-scenario]').count(), group.scenarios.length);
@@ -510,5 +510,6 @@ try {
   await toggle.click();await navigation.waitFor({state: 'hidden'});await assertMobileLayout('Mobile selected');
   assert.deepEqual(errors, []);
   if (process.env.LWS_SCREENSHOT_DIR) await page.screenshot({path: `${process.env.LWS_SCREENSHOT_DIR}/hidden-trace-player-mobile.png`, fullPage: true});
-  console.log('Hidden player passed: 52 choices, stable asynchronous scenario switches, local imports, theme/state preservation, viewport-fitted native 1080p drawing, compact full-width subheader, shared controls and thin scrollbars, independent full-height scenario scrolling, visible footer, and mobile navigation.');
+  const choices = catalog.reduce((total, group) => total + group.scenarios.length, 0);
+  console.log(`Hidden player passed: ${choices} choices, stable asynchronous scenario switches, local imports, theme/state preservation, viewport-fitted native 1080p drawing, compact full-width subheader, shared controls and thin scrollbars, independent full-height scenario scrolling, visible footer, and mobile navigation.`);
 } finally {await browser.close();}
