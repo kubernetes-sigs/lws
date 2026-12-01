@@ -72,7 +72,7 @@ func TestConditionEventKeepsPercentInMessage(t *testing.T) {
 	r, _, recorder := lwsSchedNewReconciler(t, interceptor.Funcs{}, lws)
 
 	conditions := []metav1.Condition{{
-		Type:    string(leaderworkerset.LeaderWorkerSetConditionType("Ready")),
+		Type:    string(leaderworkerset.LeaderWorkerSetAvailable),
 		Status:  metav1.ConditionFalse,
 		Reason:  "QuotaExceeded",
 		Message: "quota 100% exceeded",

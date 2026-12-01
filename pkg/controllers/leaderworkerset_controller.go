@@ -2386,8 +2386,8 @@ func (r *LeaderWorkerSetReconciler) getOrCreateRevision(ctx context.Context, rev
 	}
 	newRevision, err := revisionutils.CreateRevision(ctx, r.Client, revision)
 	if err == nil {
-		message := fmt.Sprintf("Creating missing revision with key %s for existing LeaderWorkerSet", revisionutils.GetRevisionKey(revision))
-		r.Record.Eventf(lws, newRevision, corev1.EventTypeNormal, CreatingRevision, Create, "%s", message)
+		r.Record.Eventf(lws, newRevision, corev1.EventTypeNormal, CreatingRevision, Create,
+			"Creating missing revision with key %s for existing LeaderWorkerSet", revisionutils.GetRevisionKey(revision))
 	}
 	return newRevision, err
 }
