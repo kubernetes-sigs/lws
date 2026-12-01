@@ -122,8 +122,9 @@ func HarnessObserve(ctx context.Context, reader client.Reader, key client.Object
 			}
 		}
 		inputs := buildRolloutInputs(ds, old, target, desired, readiness)
+		var stable disaggutils.RevisionRoles
 		if inputs.proportionalCanary && len(missing) == 0 {
-			stable := canaryStableRevision(append(slices.Clone(old), target), inputs.allRoleNames, readiness)
+			stable = canaryStableRevision(append(slices.Clone(old), target), inputs.allRoleNames, readiness)
 			if compatibleCanaryRevision(stable, inputs.allRoleNames, desired) {
 				admitted, _, err := canaryDemandForRoles(ds, stable, desired)
 				if err != nil {
@@ -137,7 +138,6 @@ func HarnessObserve(ctx context.Context, reader client.Reader, key client.Object
 		restoration := []map[string]any{}
 		if len(missing) == 0 {
 			if inputs.proportionalCanary {
-				stable := canaryStableRevision(append(slices.Clone(old), target), inputs.allRoleNames, readiness)
 				others := slices.DeleteFunc(slices.Clone(old), func(r disaggutils.RevisionRoles) bool { return r.Revision == stable.Revision })
 				for _, candidate := range append(orderedRevisionCandidates(others, readiness), target) {
 					state := canaryRestorationState(old, target, stable, candidate, inputs)
