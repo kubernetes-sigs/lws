@@ -3994,18 +3994,60 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 	t.Run("active rollout keeps surge for Degraded groups", func(t *testing.T) {
 		lws := combinedRolloutLWS(4, intstr.FromInt32(1), 1)
 		// stsReplicas equals spec.replicas, so the floor guard on a surge trim
-		// cannot hide the surge target. Ordinals 0 and 1 are Degraded.
-		sts := combinedRolloutSts(lws, 4, 0, map[string]string{
+		// cannot hide the surge target. Ordinals 0 and 1 are Degraded, and
+		// ordinal 0 is still on the old revision below partition 1, so the
+		// rollout is in progress.
+		sts := combinedRolloutSts(lws, 4, 1, map[string]string{
 			leaderworkerset.ReplicasAnnotationKey: "4",
 			rolloutBaselineAnnotationKey:          "4",
 		})
-		r, _ := lwsStatusNewReconciler(t, retainedObjs(lws, 4)...)
+		objs := retainedObjs(lws, 4)
+		objs[0].(*corev1.Pod).Labels[leaderworkerset.RevisionKey] = "rev-0"
+		r, _ := lwsStatusNewReconciler(t, objs...)
 		plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
 		if err != nil {
 			t.Fatalf("planRollingUpdate() error = %v", err)
 		}
 		if plan.replicas != 5 {
 			t.Fatalf("replicas = %d, want 5", plan.replicas)
+		}
+	})
+
+	t.Run("finished canary rollout does not add surge for Degraded groups below partition", func(t *testing.T) {
+		lws := combinedRolloutLWS(6, intstr.FromInt32(1), 1)
+		lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = ptr.To[int32](2)
+		// The partition reached the user partition and ordinals 2..5 are updated
+		// and Ready, but the baseline is still recorded. Ordinals 0 and 1 are
+		// Degraded. Surging for them would scale 6 -> 7 and then back to 6.
+		sts := combinedRolloutSts(lws, 6, 2, map[string]string{
+			leaderworkerset.ReplicasAnnotationKey: "6",
+			rolloutBaselineAnnotationKey:          "6",
+		})
+		r, _ := lwsStatusNewReconciler(t, retainedObjs(lws, 6)...)
+		plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+		if err != nil {
+			t.Fatalf("planRollingUpdate() error = %v", err)
+		}
+		if plan.replicas != 6 || plan.baseline != nil {
+			t.Fatalf("(replicas, baseline) = (%d, %d), want (6, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
+		}
+	})
+
+	t.Run("finished rollout clears the baseline for exhausted leaders that are not terminating", func(t *testing.T) {
+		lws := combinedRolloutLWS(6, intstr.FromInt32(1), 1)
+		// Ordinals 0 and 1 are marked exhausted but not yet deleted, and run
+		// the target revision like every other group, so the rollout is done.
+		sts := combinedRolloutSts(lws, 6, 0, map[string]string{
+			leaderworkerset.ReplicasAnnotationKey: "6",
+			rolloutBaselineAnnotationKey:          "6",
+		})
+		r, _ := lwsStatusNewReconciler(t, newObjs(lws, 6)...)
+		plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+		if err != nil {
+			t.Fatalf("planRollingUpdate() error = %v", err)
+		}
+		if plan.replicas != 6 || plan.baseline != nil {
+			t.Fatalf("(replicas, baseline) = (%d, %d), want (6, nil)", plan.replicas, ptr.Deref(plan.baseline, -1))
 		}
 	})
 }

@@ -1111,7 +1111,12 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 			requeue:   true,
 		}, nil
 	}
-	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, rolloutActive)
+	// A recorded baseline alone does not mean surge is still needed: once the
+	// partition reached the user partition and the groups at or above it are
+	// updated, surging for Degraded groups would add an ordinal on this pass
+	// and retire it on the next, after the baseline is cleared.
+	surgeActive := rolloutActive && (stsReplicas > lwsReplicas || rolloutBaselineActive(states, partition, userPartition, lwsReplicas))
+	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, surgeActive)
 
 	// Case 5: Advance partition as far as the availability floor allows.
 	rawTarget := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
@@ -1714,9 +1719,13 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		}
 		// An exhausted group is unready until it is recovered, and keeps its
 		// terminated leader under the cleanup finalizer, so it is recorded as
-		// Degraded before the terminating and worker checks.
+		// Degraded before the terminating and worker checks. A leader that is
+		// not terminating yet keeps its revision as on the other paths.
 		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
-			states[idx] = replicaState{degraded: true}
+			states[idx] = replicaState{
+				degraded: true,
+				updated:  leaderPod.DeletionTimestamp == nil && leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+			}
 			continue
 		}
 		if leaderPod.DeletionTimestamp != nil {
