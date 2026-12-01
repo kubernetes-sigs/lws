@@ -314,6 +314,26 @@
         "id": "canary-chain-subroles--Hash--Deferred",
         "title": "Virtual roles: A stays fixed while B rolls to C · Hash · Deferred",
         "source": "/trace-player/scenarios/canary/canary-chain-subroles--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices--Ordinal--Deferred",
+        "title": "Whole-slice canary promotion and replacement · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices--Hash--Deferred",
+        "title": "Whole-slice canary promotion and replacement · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices-subroles--Ordinal--Deferred",
+        "title": "Virtual roles: Whole-slice canary promotion and replacement · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices-subroles--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices-subroles--Hash--Deferred",
+        "title": "Virtual roles: Whole-slice canary promotion and replacement · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices-subroles--Hash--Deferred.json.gz"
       }
     ]
   },

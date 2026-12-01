@@ -11,6 +11,16 @@ export function observationState(frame) {
 }
 
 function requestPhase(step, scenario) {
+  if (scenario.id.startsWith('canary-slices')) {
+    const split = step.title.match(/^Slices: ([BC]) at (\d+)%; (\d+) selected slices, (\d+) on A\.$/);
+    if (split) return {title: `${split[2]}% · ${split[3]} slices on ${split[1]}, ${split[4]} on A`,
+      lines: [split[3] === '0' ? 'All eight slices stay on A; the new template is held at zero.' : `Expected: slices 0–${Number(split[3]) - 1} roll to ${split[1]}; ${split[4]} slices remain on A.`,
+        'Every slice must retain a complete Ready revision while its replacements load.']};
+    if (step.title === 'Open readiness in selected slices.') return {title: 'Open readiness in selected slices',
+      lines: ['Ready target groups replace the previous revision within selected slices.', 'Unselected A slices and their Pods stay unchanged.']};
+    if (step.title === 'Reject partial-canary configuration changes.') return {title: 'Reject changes during a partial hold',
+      lines: ['50→25, Slices→Groups, and 8→9 slices must all be rejected.', 'The current specification and running split must remain unchanged.']};
+  }
   const request = step.title.match(/^Request (\d+)% new at (\d+) Prefill \/ (\d+) Decode: (.+)\.$/);
   if (request) {
     const [, percent, prefill, decode, split] = request;
@@ -44,10 +54,11 @@ function requestPhase(step, scenario) {
 export function buildCanaryTimeline(scenario) {
   if (!scenario.id.startsWith('canary')) throw new Error('This narration is only for the canary recordings.');
   const chain = scenario.id.startsWith('canary-chain');
+  const slices = scenario.id.startsWith('canary-slices');
   const moments = [], seenEvents = new Set();
   let time = 0, currentIndex = null, currentFrame = null, previousState;
   let phaseIndex = 0;
-  let phase = {title: 'Set up 4 Prefill / 8 Decode groups',
+  let phase = {title: slices ? 'Set up eight complete slices' : 'Set up 4 Prefill / 8 Decode groups',
     lines: ['Create A and wait for all groups to be Ready.', 'maxSurge=1 and maxUnavailable=0 for each logical role.']};
   const push = (card, duration, held = true, step = phase) => {
     moments.push({start: time, end: time + duration, frameIndex: currentIndex, frame: currentFrame,
@@ -55,11 +66,11 @@ export function buildCanaryTimeline(scenario) {
     time += duration;
   };
   push({key: 'compact-intro', heading: 'What this scenario tests', kind: 'intro', lines: [
-    'Start with 4 Prefill and 8 Decode groups; one Pod per group.',
+    slices ? 'Eight slices: one Prefill and one Decode group in each; Static scaling.' : 'Start with 4 Prefill and 8 Decode groups; one Pod per group.',
     'Each logical role uses maxSurge=1 and maxUnavailable=0.',
-    chain ? 'Hold A+B at 50%, then replace B with C in the canary half.'
+    slices ? 'Promote whole slices 0 → 25 → 50%; replace B with C; finish at 100%.' : chain ? 'Hold A+B at 50%, then replace B with C in the canary half.'
       : 'Promote 0 → 25 → 50 → 100%; reject reversal; resize through External scalers.',
-    chain ? 'Expected: A keeps its Pods and half the capacity throughout.'
+    slices ? 'Check each slice separately: serving floor, surge ceiling, revision and original A Pods.' : chain ? 'Expected: A keeps its Pods and half the capacity throughout.'
       : 'Immediate admits demand; Deferred queues it. Keep running capacity when a peer resumes.',
   ]}, chain ? 10 : 11, true, null);
 
@@ -96,7 +107,7 @@ export function buildCanaryTimeline(scenario) {
   }
   if (visited !== scenario.frames.length) throw new Error('Missing API observations.');
   const passed = scenario.outcome.passed;
-  const lines = passed === true ? [chain
+  const lines = passed === true ? [slices ? 'PASS: whole-slice promotion, protected A during B→C, rejected hold edits and final cleanup.' : chain
     ? 'PASS: A kept its specification and original Pods. C replaced B in the other half.'
     : 'PASS: forward promotion, decrease rejection, scaling policy and reuse of running Prefill capacity matched expectations.',
     'Availability and surge checks passed, including any recorded bootstrap allowance.']

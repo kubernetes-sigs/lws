@@ -4,16 +4,53 @@
 
 These assets replay historical harness recordings, not a live cluster connection. They preserve the original Canvas renderer's observations, event explanations, readiness/limit metrics, outcomes, and inspection details. API snapshots and planner previews were captured independently; the diagrams do not invent intermediate states or make them atomic. They use the same finite drawing format as the documentation animations. Every file includes original provenance, source trace and renderer hashes, and observation/card references. No controller calculations, trace-normalization engine, videos, or duplicate source traces are shipped here.
 
-The twelve canary recordings were refreshed on November 30, 2026, using the implementation merged into `main` at `207689c`. They cover Ordinal and Hash, ordinary and virtual roles, forward promotion and rejection of percentage decreases, External scaler handoff, Immediate resizing versus Deferred queued demand, retained A/B pairs, and a singleton peer resuming from zero. Four cases keep A's half unchanged while B rolls to C. Ordinal virtual-role compaction may reassign already-running Pods without starting new ones. Playback is 2:21–3:00 per resizing case and 1:00–1:05 per chained rollout, about 25:39 in total. All 1,552 successful API views remain in order: changed Pod states, counts, percentages or planner fields stay visible for at least one second; unchanged views use a short dwell. The player clock measures presentation time, while each view retains its acquisition time and planner-preview age.
+All **64 live recordings** were refreshed on November 30–December 1, 2026:
 
-These twelve passing cases combine an 11/12 full run with one successful focused rerun, not one uninterrupted green run. The Hash Deferred case exposed a harness assumption: it rejected a bounded extra group that the controller explicitly authorized with a `BootstrapSurge` Event. The corrected assertion still checks serving availability and bounds the extra slots; it requires a fresh Event belonging to the same DisaggregatedSet and naming the affected role before the checkpoint can pass. A delayed Event cannot silently erase an earlier unconfirmed excess. The focused rerun uses the same production controller. A replacement uses the whole completed scenario; observations from different attempts are never spliced together. Each drawing records its original integration commit, raw-input hashes and implementation/harness component commits in `provenance` and `source.components`:
+- **28 small and 20 large non-canary cases:** refreshed on `main` at `acd3375`. This includes the optional larger rename and all large A→B/A→B→C scaling, ordinary-rollout and virtual-role cases, starting at 37 Prefill / 19 Decode. The small cases use the first 48-case run; all large cases use complete reruns after fixing Event accumulation in the recorder (details below).
+- **Four live Slices canaries:** one 4/4 passing run on the same production code. Ordinal/Hash and ordinary/virtual roles, with eight Static slices. Each slice has one Prefill/Decode pair. Promote B through 0→25→50%, replace B with C while A stays fixed, then complete at 100%. Check exact slice assignments, serving capacity and surge in each slice, A's workload specs/Pod identities/child assignments, rejected hold edits and final cleanup. Slice autoscaling is not simulated or claimed. Playback is 1:49–2:14 per case, about 7:59 total, retaining all 433 successful API views.
+- **Twelve Groups canaries:** recorded on November 30 at `207689c`, unchanged by this refresh. These cover forward promotion and rejection of decreases, External scaler handoff, Immediate resizing versus Deferred queued demand, retained A/B pairs, and a singleton peer resuming from zero. Four keep A's half unchanged while B rolls to C. Ordinal virtual-role compaction may reassign already-running Pods without starting new ones. Playback is 25:39 total, retaining all 1,552 successful API views.
+
+The player clock measures presentation time. Each view retains its acquisition time and planner-preview age. All successful API views remain in sequence; unchanged canary waits use a short dwell, while changed Pod states, counts, percentages or planner fields remain visible for at least one second. A one-second capture target is not a claim of continuous or atomic observations.
+
+The twelve Groups cases combine an 11/12 full run with one successful focused rerun, not one uninterrupted green run. Hash Deferred exposed a harness assumption: it rejected a bounded extra group explicitly authorized by a `BootstrapSurge` Event. The corrected assertion retains the availability and excess-capacity checks and requires fresh, matching controller evidence. The focused rerun uses the same production controller. Replacements use complete scenarios; observations from separate attempts are never spliced. Each drawing records its integration commit, raw-input hashes and component commits in `provenance` and `source.components`:
 
 | Selected cases | Implementation | Harness |
 | --- | --- | --- |
 | Eleven cases from the full run | `207689c` | `704d5d8` |
 | Ordinary Hash Deferred, focused rerun | `207689c` | `8eaf478` |
+| All 28 small non-canary cases | `acd3375` | `93e7a9e` |
+| Sixteen large scaling/ordinary cases, re-recorded | `acd3375` | `b92fadf` |
+| Four large virtual-role cases, re-recorded | `acd3375` | `df25ce9` |
+| Four Slices cases | `acd3375` | `e910b53` |
 
-These are `Groups` canaries. Whole-slice behavior has a separate illustrative documentation animation; it is not presented as a live recording here. The existing small and large non-canary recordings were not regenerated in this refresh.
+All 48 scenario checks passed in the first non-canary run, but accumulated
+Events eventually made periodic API reads exceed their timeout. The final
+eight large cases had no successful periodic views. A passing test without
+observations is not published as a recording. The harness now clears earlier
+Events only after their workloads drain, keeps the raw evidence, and requires
+a periodic view of the current scenario's DisaggregatedSet UID. All twenty
+large cases were re-recorded with unchanged controller code: thirteen completed
+before a user-requested pause on November 30, and seven complete replacement
+cases ran on December 1. The interrupted case is replaced in full, not spliced.
+The original and interrupted attempts remain in local evidence; the small/Slices
+recordings are unaffected.
+
+The resumed virtual-role run exposed another harness assumption: its midpoint
+wait required exactly five Ready groups in one child, even after six became
+Ready while A still served. Readiness probes and assignments settle
+asynchronously, so exact equality can stall the scenario trigger. The check now
+requires at least the intended progress, keeps B within the existing one-third
+to two-thirds band, preserves substantial Ready A capacity, and requires another
+scheduled batch still loading. Availability and surge checks are unchanged.
+The four virtual-role cases were then re-recorded in full with this correction;
+the stalled attempt remains in local evidence.
+
+Two ordinary-rollout captures include a final API read canceled during shutdown,
+after the scenario passed and its final Ready target state was recorded. Their
+outcome cards state the passing test verdict explicitly and retain the capture
+warning separately; a recorder error is not presented as a controller failure.
+
+Slices now has live recordings in the Canary Harness, distinct from the teaching animations in the documentation. Its board has one row per slice, with Prefill and Decode side by side. Temporarily unassigned virtual Pods remain visible in a separate lane. The metrics table keeps each logical role's per-slice budgets separate; it never compares an aggregate count with a per-slice floor. Empty physical-parent placeholders have no separate budget columns. Unknown observations are not replaced with zero.
 
 Revision display names are scoped to the scenario's DisaggregatedSet owner.
 Earlier workloads still visible during setup are labeled `cleanup A`, etc.,
@@ -21,7 +58,7 @@ instead of making the current scenario's real A/B/C appear as A2/B2/C2.
 Cleanup Pods remain in the observations; only empty cleanup rows are hidden.
 The normalizer adapter's hash is included in the drawing provenance.
 
-The canary presentation removes repeated passing-check pages, duplicate trigger explanations and separate pages for recurring Events. It retains their recorded sequence and verdicts in `source.recordedSteps`, per-frame evidence, and `source.recordedOutcome`; failed checks and failed-read markers remain visible. Displayed percentages and structured canary status come from the matching raw API sample; introductions describe expected behavior. Empty cleanup placeholders from preceding cases are hidden, while any observed cleanup Pods remain visible. The compact timeline is defined in `site/scripts/canary-presentation.mjs`. Export it with the standalone renderer, applying `site/scripts/canary-renderer.mjs` to its render source in memory. These adapters change narration, dwell times and empty display rows, not the source observations or controller behavior. For these recordings, the normalizer's numeric validation also accepts a signed `pendingGrowthLimit`: the planner's `surgeCeiling - oldSpec` can legitimately be negative during shrink. Values are not clamped; replica counts remain nonnegative. The adapted normalizer hash is retained alongside the renderer hashes.
+The canary presentation removes repeated passing-check pages, duplicate trigger explanations and separate pages for recurring Events. Recorded steps, verdicts, per-frame evidence, failed checks and failed-read markers are retained. Displayed percentages and structured canary status come from the matching API sample; introductions describe expectations. Any observed cleanup Pods remain visible. Use `site/scripts/canary-presentation.mjs` and apply `site/scripts/canary-renderer.mjs` to the standalone render source in memory. For Slices, wrap the single-slice normalizer with `site/scripts/slice-trace-adapter.mjs` before export. These adapters change presentation and split resources into per-slice views, not source observations or controller behavior. The normalizer also accepts a signed `pendingGrowthLimit`: `surgeCeiling - oldSpec` can legitimately be negative during shrink. Values are not clamped; replica counts remain nonnegative. Adapted source hashes are retained in every drawing.
 
 Regenerate the bundled small/large recordings from a separate `disaggregatedset-trace-player` checkout:
 
@@ -33,7 +70,7 @@ pnpm export:harness \
   --manifest /path/to/lws/site/data/trace_player.json
 ```
 
-The exporter invokes the original renderer in all six verified LWS, Mistral, and llm-d light/dark palettes. It verifies source observation coverage, matching geometry, and pixels for every presentation card in every palette. The refreshed canary suite passed all 10,248 frame/palette comparisons with zero differing pixels. The `themes` array fixes palette order; color arrays retain the original scene's exact ink, including green/red metric semantics. There is no heuristic recoloring. Output gzip timestamps are fixed and decoded assets must fit within 16 MiB. Only the selected scenario is downloaded and decompressed in the browser.
+The exporter invokes the original renderer in all six verified LWS, Mistral, and llm-d light/dark palettes. It verifies source observation coverage, matching geometry, and pixels for every presentation card in every palette. The 52 refreshed small, large and Slices recordings retain all 3,788 successful API views and all 115,015 Pod observations, with no omissions or duplication. All 48,948 frame/palette comparisons passed with zero differing pixels. Every large case's final API view shows exactly the desired Ready target groups and no old or extra Pods. The earlier twelve Groups recordings remain unchanged. The `themes` array fixes palette order; color arrays retain the original scene's exact ink, including green/red metric semantics. There is no heuristic recoloring. Output gzip timestamps are fixed and decoded assets must fit within 16 MiB. Only the selected scenario is downloaded and decompressed in the browser.
 
 These are **prepared drawings**, not normalized traces. Import new normalized traces into the standalone tool; the small site player does not interpret cluster observations. See that tool's `docs/PREPARED_DRAWINGS.md` for details.
 

@@ -33,14 +33,15 @@ Pods, plus terminating and system Pods. Slots are synthetic resources, not GPUs.
 From the repository root:
 
 ```sh
-make disaggset-test-harness-small  # 38 small scenarios, real kind cluster
+make disaggset-test-harness-small  # 42 small scenarios, real kind cluster
 make disaggset-test-harness-large  # 20 large scenarios, real kind cluster
 
 ./test/disaggregatedset_harness/run.sh --list
 ./test/disaggregatedset_harness/run.sh large-all --dry-run  # no cluster access
-./test/disaggregatedset_harness/run.sh all --include-large --auto  # 40 runs
+./test/disaggregatedset_harness/run.sh all large-all --include-large --auto  # all 64 runs
 ./test/disaggregatedset_harness/run.sh canary canary-subroles --auto  # 8 canary runs
 ./test/disaggregatedset_harness/run.sh canary-chain canary-chain-subroles --auto  # 4 fixed-baseline A→B→C runs
+./test/disaggregatedset_harness/run.sh canary-slices canary-slices-subroles --auto  # 4 whole-slice canaries
 ./test/disaggregatedset_harness/run.sh autoscaler-handoff --auto
 ./test/disaggregatedset_harness/run.sh large-scale-down --identity hash --rollout-chain abc --auto
 ```
@@ -96,6 +97,8 @@ outage covers integer and percentage budgets.
 | `canary-subroles` | The same promotion, scaling and retention checks with Prefill and Decode sharing a physical LWS. Both identities and policies. | 4 |
 | `canary-chain` | Hold A at 50%, then replace B with C in the other half. A's spec and Pod UIDs must stay unchanged. Ordinal and Hash. | 2 |
 | `canary-chain-subroles` | The same A→B→C sequence with shared physical LWSs; also preserve A's child assignments. | 2 |
+| `canary-slices` | Eight Static slices, each with 1 Prefill/1 Decode: 0→25→50%, B→C while A stays fixed, then 100% cleanup. Reject percentage decreases and dimension/slice-count edits during the hold. Check serving capacity and surge in each slice. | 2 |
+| `canary-slices-subroles` | The same whole-slice sequence with Prefill/Decode sharing one physical LWS per slice. | 2 |
 | `large-rename` | Optional asymmetric 9/4→8/3 rename with integer rounding and shared capacity. | +2 |
 
 The emergency case seeds interrupted revision metadata while the controller is
@@ -129,11 +132,22 @@ replace B within the experimental half. A's LWS spec, Pod UIDs and subrole label
 must remain unchanged while C starts, waits for readiness, and replaces B.
 The final hold requires A and C at 2 Prefill / 4 Decode each, with no B groups.
 
-The bundled canary diagrams were re-recorded on November 27, 2026. All twelve
-selected cases passed across a full run and focused reruns; each diagram uses
-one complete recording, with its actual controller/component commits and raw
-input hashes. See `site/static/trace-player/README.md` for the selection and
-verification details. The small/large non-canary recordings were not rerun.
+Each bundled diagram uses one complete recording, with its actual
+controller/component commits and raw input hashes. See
+`site/static/trace-player/README.md` for recording dates, selected runs, outcomes
+and verification details.
+
+After each case's workloads drain, the harness deletes their accumulated Events
+from its owned namespace; they remain in that case's raw capture. This prevents
+long suites from timing out while repeatedly listing earlier cases' Events.
+Each case also requires a periodic API snapshot of its current DisaggregatedSet
+UID, so observations of the preceding workload cannot satisfy the check.
+
+Whole-slice cases keep scaling Static. Slices 0–1 move at 25%, slices 0–3 at
+50%, and all eight at 100%. During B→C, A's workload specs, Pod UIDs and child
+assignments must not change. The checks count complete same-revision serving
+pairs per slice: capacity in one slice cannot cover a missing role in another.
+Slice autoscaling is not simulated or claimed.
 
 The tests check observed whole-group availability and physical requested surge,
 including a no-worsening serving floor while admitted demand grows. A revision

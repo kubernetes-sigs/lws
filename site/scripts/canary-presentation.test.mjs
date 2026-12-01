@@ -72,3 +72,22 @@ test('only Immediate describes the retained pair and warm Ordinal reassignment',
     }
   }
 });
+
+test('whole-slice narration explains selected indices and the fixed baseline, not Groups resizing', () => {
+  const titles = [
+    'Slices: B at 0%; 0 selected slices, 8 on A.',
+    'Slices: B at 25%; 2 selected slices, 6 on A.',
+    'Slices: C at 50%; 4 selected slices, 4 on A.',
+    'Open readiness in selected slices.',
+    'Reject partial-canary configuration changes.',
+  ];
+  const timeline = buildCanaryTimeline({id: 'canary-slices-subroles', frames: [],
+    steps: titles.map((title, i) => ({id: String(i), title, frame_indices: []})), outcome: {passed: true}});
+  const triggers = timeline.moments.filter(moment => moment.card.kind === 'trigger');
+  assert.match(triggers[0].card.lines.join('\n'), /All eight slices stay on A/);
+  assert.match(triggers[1].card.lines.join('\n'), /slices 0–1 roll to B; 6 slices remain on A/);
+  assert.match(triggers[2].card.lines.join('\n'), /slices 0–3 roll to C; 4 slices remain on A/);
+  assert.match(triggers[3].card.lines.join('\n'), /Unselected A slices and their Pods stay unchanged/);
+  assert.match(triggers[4].card.lines.join('\n'), /50→25, Slices→Groups, and 8→9 slices must all be rejected/);
+  assert.doesNotMatch(timeline.moments.flatMap(m => m.card.lines).join('\n'), /External scalers|queues it|retained pair/);
+});
