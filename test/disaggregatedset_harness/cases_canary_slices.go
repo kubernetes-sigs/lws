@@ -145,13 +145,16 @@ func percentageCanarySlices(l *Lab) {
 		if stage.version == "B" && stage.percent == 50 {
 			frozen = canaryStableIdentity(s)
 			l.Checkpoint("Reject partial-canary configuration changes.", "Try 50→25, Slices→Groups, and 8→9 slices; each must be denied without changing the current specification.")
-			for _, edit := range []Object{
-				{"rolloutStrategy": Object{"canary": Object{"percent": 25}}},
-				{"rolloutStrategy": Object{"canary": Object{"dimension": "Groups"}}},
-				{"slices": 9},
+			for _, tc := range []struct {
+				edit Object
+				want string
+			}{
+				{Object{"rolloutStrategy": Object{"canary": Object{"percent": 25}}}, "cannot decrease percent"},
+				{Object{"rolloutStrategy": Object{"canary": Object{"dimension": "Groups"}}}, "cannot change dimension"},
+				{Object{"slices": 9}, "slice-count changes"},
 			} {
-				_, stderr, err := l.Options.Executor.Run(l.ctx, l.Options.Kubectl, l.Options.kube("-n", Namespace, "patch", DSResource, SetName, "--type=merge", "-p", jsonText(Object{"spec": edit})), nil)
-				l.Assert(err != nil && strings.Contains(string(stderr), "denied"), "Partial slice-canary edit was not rejected by admission")
+				_, stderr, err := l.Options.Executor.Run(l.ctx, l.Options.Kubectl, l.Options.kube("-n", Namespace, "patch", DSResource, SetName, "--type=merge", "-p", jsonText(Object{"spec": tc.edit})), nil)
+				l.Assert(err != nil && strings.Contains(string(stderr), tc.want), fmt.Sprintf("Partial slice-canary edit: expected rejection containing %q; got error %v, stderr %q", tc.want, err, stderr))
 				l.Assert(jsonText(l.Snapshot().DS["spec"]) == jsonText(s.DS["spec"]), "Rejected edit mutated the DisaggregatedSet specification")
 			}
 		}
