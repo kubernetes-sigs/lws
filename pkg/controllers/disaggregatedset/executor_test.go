@@ -822,7 +822,7 @@ func TestDeferredCompletionWaitsForSafeFinalScaleDown(t *testing.T) {
 			r := newTestReconciler(c)
 			r.LWSManager = NewLeaderWorkerSetManager(c) // Observe actual groups, not LWS status counters.
 			reconcile := func() {
-				_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, revision, resolveDesiredReplicasByRole(ds, nil))
+				_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, revision, resolveDesiredReplicasByRole(ds, nil))
 				require.NoError(t, err)
 			}
 			if identity == leaderworkersetv1.GroupIdentityHash {
@@ -984,7 +984,7 @@ func TestDeferredCompletionRedistributesOrdinalSurvivors(t *testing.T) {
 	r := newTestReconciler(f.manager.client)
 	r.LWSManager = f.manager
 	for range 12 {
-		_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), f.ds, 0, "model", map[string]int{"model/a": 1, "model/b": 1})
+		_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), f.ds, 0, "model", map[string]int{"model/a": 1, "model/b": 1})
 		require.True(t, err == nil || errors.Is(err, errReplicaGroupsPending), "%v", err)
 		s := f.observe()
 		if getLWSReplicas(s.LWS) == 2 {
@@ -2217,15 +2217,15 @@ func TestExternalTargetWaitsForSafeCleanupAfterOldSpecReachesZero(t *testing.T) 
 	executor := reconciler.createRollingUpdateExecutor()
 	desired := map[string]int{testRolePrefill: 5}
 
-	_, err := reconciler.reconcileSlice(ctx, executor, ds, 0, targetRevision, desired)
+	_, _, err := reconciler.reconcileSlice(ctx, executor, ds, 0, targetRevision, desired)
 	require.NoError(t, err)
-	_, err = reconciler.reconcileSlice(ctx, executor, ds, 0, targetRevision, desired)
+	_, _, err = reconciler.reconcileSlice(ctx, executor, ds, 0, targetRevision, desired)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 10, getTestLWSReplicas(fakeClient, testNamespace, target.Name), "five Ready groups cannot safely fund five deletions")
 	for range 2 {
 		simulateAllReady(fakeClient)
-		_, err = reconciler.reconcileSlice(ctx, executor, ds, 0, targetRevision, desired)
+		_, _, err = reconciler.reconcileSlice(ctx, executor, ds, 0, targetRevision, desired)
 		require.NoError(t, err)
 	}
 	assert.EqualValues(t, 5, getTestLWSReplicas(fakeClient, testNamespace, target.Name))
@@ -4274,7 +4274,7 @@ func TestHashSubRoleNativeRolloutStartup(t *testing.T) {
 			}})
 			r := &DisaggregatedSetReconciler{LWSManager: f.manager}
 			for range 3 {
-				_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), f.ds, 0, "target", nil)
+				_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), f.ds, 0, "target", nil)
 				require.ErrorIs(t, err, errReplicaGroupsPending, "routing repair must not unblock rollout planning")
 			}
 			after := f.observe()

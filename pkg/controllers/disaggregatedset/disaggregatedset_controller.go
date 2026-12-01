@@ -100,7 +100,7 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			r.LWSManager.pending.forget(req.NamespacedName)
 		}
 		if err == nil {
-			return ctrl.Result{}, r.cleanupComputeDomains(ctx, disaggregatedSet, 0, "")
+			return ctrl.Result{}, r.cleanupComputeDomains(ctx, disaggregatedSet, nil, "")
 		}
 		return ctrl.Result{}, nil
 	}
@@ -180,15 +180,37 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// adopted because its name is occupied by an object this DS does not own.
 	// This guard is a safety mechanism: never mutate workloads in that case.
 	unresolvedRoles := unresolvedReplicaTargetRoles(roleNames, desiredReplicasByRole)
+	var keepCurrentComputeDomains []bool
 	if len(unresolvedRoles) > 0 {
+		keepCurrentComputeDomains = make([]bool, sliceCount)
+		for i := range keepCurrentComputeDomains {
+			keepCurrentComputeDomains[i] = true
+		}
 		log.Info("Waiting for replica targets before reconciling slices", "roles", unresolvedRoles)
 		result.RequeueAfter = time.Second
 	} else {
 		if err := r.syncMaxUnavailable(ctx, disaggregatedSet, desiredReplicasByRole); err != nil {
 			return ctrl.Result{}, err
 		}
+		admitted, hasWaiting, sliceStates, bySlice, err := r.admitSlices(ctx, executor, disaggregatedSet, sliceCount, revision, desiredReplicasByRole)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		keepCurrentComputeDomains = admitted
+		slotReleased := false
 		for slice := range sliceCount {
-			sliceResult, err := r.reconcileSlice(ctx, executor, disaggregatedSet, slice, revision, desiredReplicasByRole)
+			var sliceResult ctrl.Result
+			var err error
+			if admitted[slice] {
+				heldBefore := executor.heldSlices
+				var completed bool
+				sliceResult, completed, err = r.reconcileSlice(ctx, executor, disaggregatedSet, slice, revision, desiredReplicasByRole)
+				if err == nil && sliceStates != nil && sliceStates[slice] == sliceRolling && (completed || executor.heldSlices > heldBefore) {
+					slotReleased = true
+				}
+			} else {
+				sliceResult, err = r.reconcileWaitingSlice(ctx, executor, disaggregatedSet, slice, revision, bySlice[slice], desiredReplicasByRole)
+			}
 			if errors.Is(err, errReplicaGroupsPending) {
 				sliceResult, err = ctrl.Result{RequeueAfter: time.Second}, nil
 				observationPending = true
@@ -199,10 +221,13 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 			result = earliestRequeue(result, sliceResult)
 		}
+		if slotReleased && hasWaiting {
+			result = earliestRequeue(result, ctrl.Result{RequeueAfter: time.Second})
+		}
 	}
-	// Cleanup keeps every ComputeDomain that a child LWS or a current slice still
-	// needs, so it is safe to run when a slice failed to reconcile.
-	if err := r.cleanupComputeDomains(ctx, disaggregatedSet, sliceCount, revision); err != nil {
+	// Cleanup keeps every ComputeDomain that a child LWS or an admitted slice
+	// still needs, so it is safe to run when a slice failed to reconcile.
+	if err := r.cleanupComputeDomains(ctx, disaggregatedSet, keepCurrentComputeDomains, revision); err != nil {
 		errs = append(errs, err)
 	}
 	reconcileErr := errors.Join(errs...)
@@ -391,22 +416,22 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 	slice int,
 	revision string,
 	desiredReplicasByRole map[string]int,
-) (ctrl.Result, error) {
+) (ctrl.Result, bool, error) {
 	if err := r.LWSManager.prepareSlice(ctx, disaggregatedSet, slice); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if err := r.syncGroupReplacementPolicies(ctx, disaggregatedSet, slice); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if r.LWSManager.pending != nil {
 		if err := r.LWSManager.pending.observed(ctx, disaggregatedSet.UID, strconv.Itoa(slice)); err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	}
 
 	oldRevisions, newRevision, err := executor.LWSManager.GetRevisionRolesList(ctx, disaggregatedSet, slice, revision)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if r.LWSManager.pending != nil {
 		// This also guards steady-state scaling and changes of rollout target.
@@ -416,7 +441,7 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 		if newRevision != nil {
 			target = *newRevision
 		}
-		if _, err := r.LWSManager.observeRolloutReadiness(ctx, oldRevisions, target); err != nil {
+		if _, err := r.LWSManager.observeRolloutReadiness(ctx, oldRevisions, target, executor.prefetchedReadiness); err != nil {
 			if errors.Is(err, errReplicaGroupsPending) {
 				// Hash replacement groups may need routing labels to start.
 				// Finish that work while waiting; syncSubRoles still prevents
@@ -427,12 +452,12 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 							continue
 						}
 						if _, syncErr := r.LWSManager.syncSubRoles(ctx, disaggregatedSet, lws, subRoleUpdate{}); syncErr != nil && !errors.Is(syncErr, errReplicaGroupsPending) {
-							return ctrl.Result{}, syncErr
+							return ctrl.Result{}, false, syncErr
 						}
 					}
 				}
 			}
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	}
 
@@ -444,7 +469,7 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 				reason = EventReasonUnexpectedComputeDomainOwner
 			}
 			r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeWarning, reason, "Create", "%s", err.Error())
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	}
 
@@ -453,23 +478,23 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 	// so it can wait for the target revision to become Ready before declaring
 	// the rollout complete. The old objects are deleted only after that check.
 	var result ctrl.Result
+	var complete bool
 	if len(oldRevisions) > 0 {
-		var complete bool
 		result, complete, err = executor.ReconcileRevisionTransition(ctx, disaggregatedSet, slice, revision, oldRevisions, newRevision, desiredReplicasByRole)
 		if err != nil {
-			return result, err
+			return result, false, err
 		}
 		if err := r.cleanupDrainedLWS(ctx, disaggregatedSet, slice, revision, complete); err != nil {
-			return result, err
+			return result, false, err
 		}
 	} else {
 		result, err = r.reconcileCurrentRevision(ctx, disaggregatedSet, slice, revision, newRevision, desiredReplicasByRole)
 		if err != nil {
-			return result, err
+			return result, false, err
 		}
 	}
 
-	return result, nil
+	return result, complete, nil
 }
 
 // earliestRequeue keeps the soonest non-zero RequeueAfter across roles and slices.
@@ -480,7 +505,7 @@ func earliestRequeue(a, b ctrl.Result) ctrl.Result {
 	return a
 }
 
-func (r *DisaggregatedSetReconciler) cleanupComputeDomains(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, sliceCount int, revision string) error {
+func (r *DisaggregatedSetReconciler) cleanupComputeDomains(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, keepCurrentSlices []bool, revision string) error {
 	if !features.Enabled(features.AutoComputeDomain) {
 		return nil
 	}
@@ -488,7 +513,7 @@ func (r *DisaggregatedSetReconciler) cleanupComputeDomains(ctx context.Context, 
 	if err != nil {
 		return fmt.Errorf("clean up ComputeDomains: %w", err)
 	}
-	if err := computedomain.CleanupDisaggregatedSetComputeDomains(ctx, r.Client, ds, remainingLWS, sliceCount, revision); err != nil {
+	if err := computedomain.CleanupDisaggregatedSetComputeDomains(ctx, r.Client, ds, remainingLWS, keepCurrentSlices, revision); err != nil {
 		return fmt.Errorf("clean up ComputeDomains: %w", err)
 	}
 	return nil
@@ -627,14 +652,21 @@ func (r *DisaggregatedSetReconciler) reconcileCurrentRevisionRole(ctx context.Co
 // its Hash LWS, old revisions included. DS rollouts never replace groups in
 // place, so the policy only affects recovery and applies mid-rollout too.
 func (r *DisaggregatedSetReconciler) syncGroupReplacementPolicies(ctx context.Context, disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, slice int) error {
-	roleConfigs := disaggregatedsetutils.GetRoleConfigs(disaggregatedSet)
 	lwsList, err := r.LWSManager.ListForSlice(ctx, disaggregatedSet, slice, "")
 	if err != nil {
 		return fmt.Errorf("failed to list LWS for groupReplacementPolicy sync: %w", err)
 	}
+	return r.syncGroupReplacementPoliciesForLWS(ctx, disaggregatedSet, lwsList)
+}
+
+func (r *DisaggregatedSetReconciler) syncGroupReplacementPoliciesForLWS(ctx context.Context, disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, lwsList []*leaderworkersetv1.LeaderWorkerSet) error {
+	var roleConfigs map[string]*disaggregatedsetv1.DisaggregatedRoleSpec
 	for _, lws := range lwsList {
 		if lws.Spec.GroupIdentity != leaderworkersetv1.GroupIdentityHash {
 			continue
+		}
+		if roleConfigs == nil {
+			roleConfigs = disaggregatedsetutils.GetRoleConfigs(disaggregatedSet)
 		}
 		config, ok := roleConfigs[lws.Labels[disaggregatedsetv1.RoleLabelKey]]
 		if !ok {
@@ -754,7 +786,10 @@ func (r *DisaggregatedSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&disaggregatedsetv1.DisaggregatedSet{}).
 		Owns(&disaggregatedsetv1.DisaggregatedSetRoleScaler{}).
-		WatchesRawSource(observer.Source(disaggregatedSetRequest)).
+		WatchesRawSource(observer.Source(func(lws *leaderworkersetv1.LeaderWorkerSet) (ctrl.Request, bool) {
+			r.LWSManager.pending.observeEvent(lws)
+			return disaggregatedSetRequest(lws)
+		})).
 		Named("disaggregatedset")
 	if features.Enabled(features.AutoComputeDomain) {
 		ctrlBuilder = ctrlBuilder.

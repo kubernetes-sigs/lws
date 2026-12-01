@@ -111,23 +111,33 @@ func (executor *RollingUpdateExecutor) admitCanaryDemand(ctx context.Context, ds
 	return admitted, nil
 }
 
+func readCanaryDemandCounts(role *disaggv1.DisaggregatedRoleSpec, stable disaggutils.RevisionRoles) (map[string]int, error) {
+	lws := stable.Roles[role.Name]
+	if lws == nil {
+		return nil, nil
+	}
+	counts, err := subRoleCounts(lws, canaryDemandAnnotation)
+	if err != nil {
+		return nil, err
+	}
+	if counts != nil {
+		return counts, nil
+	}
+	if len(role.SubRoles) == 0 {
+		return map[string]int{"": stable.GetInitialReplicasPerRole(role.Name)}, nil
+	}
+	return subRoleCounts(lws, disaggv1.InitialSubRoleReplicasAnnotationKey)
+}
+
 // Keep calculation separate from persistence so read-only planner previews use
 // the same demand gate without writing baseline annotations.
 func canaryDemandForRoles(ds *disaggv1.DisaggregatedSet, stable disaggutils.RevisionRoles, desired map[string]int) (map[string]int, map[string]map[string]int, error) {
 	admitted := maps.Clone(desired)
 	byRole := make(map[string]map[string]int, len(ds.Spec.Roles))
 	for _, role := range ds.Spec.Roles {
-		lws := stable.Roles[role.Name]
-		counts, err := subRoleCounts(lws, canaryDemandAnnotation)
+		counts, err := readCanaryDemandCounts(&role, stable)
 		if err != nil {
 			return nil, nil, err
-		}
-		if counts == nil {
-			if len(role.SubRoles) == 0 {
-				counts = map[string]int{"": stable.GetInitialReplicasPerRole(role.Name)}
-			} else if counts, err = subRoleCounts(lws, disaggv1.InitialSubRoleReplicasAnnotationKey); err != nil {
-				return nil, nil, err
-			}
 		}
 		for _, leaf := range roleLeaves(&role) {
 			name := childRoleKey(role.Name, leaf.Name)

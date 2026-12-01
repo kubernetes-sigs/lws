@@ -268,14 +268,15 @@ func CleanupLWSComputeDomains(ctx context.Context, c client.Client, lws *leaderw
 }
 
 // CleanupDisaggregatedSetComputeDomains deletes obsolete DisaggregatedSet-owned
-// ComputeDomains once their (slice, revision) has no remaining child LWSs and
-// no Pod references their ResourceClaimTemplate.
+// ComputeDomains once their (slice, revision) has no remaining child LWSs, is
+// not an admitted current-revision slice, and no Pod references their
+// ResourceClaimTemplate.
 func CleanupDisaggregatedSetComputeDomains(
 	ctx context.Context,
 	c client.Client,
 	ds *disaggregatedsetv1.DisaggregatedSet,
 	childLWS []*leaderworkersetv1.LeaderWorkerSet,
-	desiredSlices int,
+	keepCurrentSlices []bool,
 	currentRevision string,
 ) error {
 	owned, err := listManagedComputeDomains(ctx, c, ds.Namespace, disaggregatedsetv1.SetNameLabelKey, ds.Name, ds.UID)
@@ -288,8 +289,10 @@ func CleanupDisaggregatedSetComputeDomains(
 
 	desired := make(map[string]struct{})
 	if ds.DeletionTimestamp.IsZero() && DisaggregatedSetNeedsSliceDomain(ds) {
-		for slice := range desiredSlices {
-			desired[SliceComputeDomainName(ds, slice, currentRevision)] = struct{}{}
+		for slice, keep := range keepCurrentSlices {
+			if keep {
+				desired[SliceComputeDomainName(ds, slice, currentRevision)] = struct{}{}
+			}
 		}
 	}
 	for _, child := range childLWS {

@@ -65,3 +65,22 @@ For example, with `maxUnavailable: 1`, a 4-group Decode role being replaced repo
 A scale-up is judged against the new target. Raising Decode from 4 to 6 with `maxUnavailable: 1` sets the floor to 5, so the condition is False until one new group is Ready. Use a larger `maxUnavailable`, such as a percentage, if scale-ups should not count as a shortfall.
 
 These checks govern ordinary rollout steps; they cannot prevent unrelated Pod or node failures or guarantee enough GPU capacity. For changing replica counts, see [Scaling during a rollout](../#scaling-during-a-rollout). The [design proposal](https://github.com/kubernetes-sigs/lws/tree/main/keps/766-DisaggregatedSet#n-dimensional-rolling-update-algorithm) also covers interrupted rollouts and bounded recovery.
+
+## Pace rollouts across slices
+
+For a multi-slice `DisaggregatedSet`, per-role `maxSurge` and `maxUnavailable` govern updates inside each slice. By default, every slice rolls in parallel.
+
+Set `spec.rolloutStrategy.maxConcurrentSlices` to limit how many slices roll out at once:
+
+```yaml
+spec:
+  slices: 4
+  rolloutStrategy:
+    maxConcurrentSlices: 1
+```
+
+The field accepts an integer of at least `1` or a percentage from `"1%"` to `"100%"` of `spec.slices`. Percentages round down with a minimum of `1`.
+
+The controller admits waiting slices in ascending slice index order as active slices finish. Waiting slices stay on the old revision, follow `spec.scalingPolicy`, and do not create target-revision LeaderWorkerSet or `ComputeDomain` objects until admission.
+
+`maxConcurrentSlices` composes with `spec.rolloutStrategy.canary` in both `Groups` and `Slices` dimensions. `canary` sets the target split for the current step, and `maxConcurrentSlices` bounds how many slices move toward that split in parallel. See [Slices in DisaggregatedSet](../slices/#pacing-rollouts-across-slices) for details.
