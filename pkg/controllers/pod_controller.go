@@ -740,9 +740,10 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	}
 	// A configured restart budget or backoff is evaluated and charged against
 	// the LWS for this decision. The cached fields gate the call so a default
-	// workload does not GET the LeaderWorkerSet from the API server. When the
-	// informer observes that either field was enabled, the next reconcile
-	// enforces it. Any recreate-triggering failure contributes to the same counter.
+	// workload skips chargeGroupRestart and avoids a second cached
+	// LeaderWorkerSet read and annotation parse. When the informer observes
+	// that either field was enabled, the next reconcile enforces it. Any
+	// recreate-triggering failure contributes to the same counter.
 	// A previous reconcile may have persisted the charge but failed to delete
 	// the leader. Retry that deletion without charging, exhausting, or backing
 	// off this same failure again, even if the Pod cache still shows it alive.

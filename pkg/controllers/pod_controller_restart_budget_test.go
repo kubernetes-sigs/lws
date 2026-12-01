@@ -593,9 +593,11 @@ func TestHandleRestartPolicyUnsetCachedBudgetSkipsLiveEvaluation(t *testing.T) {
 			base := fake.NewClientBuilder().WithScheme(restartBudgetTestScheme(t)).WithObjects(live, leader).Build()
 			reads := &restartBudgetGetCounter{Reader: base}
 			// r.Get follows the informer, which has not yet observed the new budget or backoff.
+			var cachedLWSGets int
 			cli := interceptor.NewClient(base, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if target, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok {
+						cachedLWSGets++
 						cached.DeepCopyInto(target)
 						return nil
 					}
@@ -606,8 +608,8 @@ func TestHandleRestartPolicyUnsetCachedBudgetSkipsLiveEvaluation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("handleRestartPolicy() error = %v", err)
 			}
-			if reads.lws != 0 || reads.pods != 0 {
-				t.Fatalf("unset cached budget consulted the live reader: lwsGets=%d podGets=%d", reads.lws, reads.pods)
+			if cachedLWSGets != 1 || reads.lws != 0 || reads.pods != 0 {
+				t.Fatalf("unexpected LWS/Pod reads: cachedLWSGets=%d liveLWSGets=%d livePodGets=%d", cachedLWSGets, reads.lws, reads.pods)
 			}
 			gotLWS := mustGet(t, base, client.ObjectKeyFromObject(live), &leaderworkerset.LeaderWorkerSet{})
 			if diff := cmp.Diff(tc.limit, gotLWS.Spec.LeaderWorkerTemplate.MaxGroupRestarts); diff != "" {
