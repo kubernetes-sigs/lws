@@ -58,7 +58,7 @@ func sliceCanarySettled(l *Lab, s Snapshot, target string, percent int) bool {
 	return true
 }
 
-func sliceCanarySafety(l *Lab, s Snapshot) bool {
+func sliceCanarySafety(l *Lab, s Snapshot) {
 	for index := range 8 {
 		view := sliceView(s, index)
 		serving := Targets{}
@@ -88,7 +88,6 @@ func sliceCanarySafety(l *Lab, s Snapshot) bool {
 			l.Assert(count <= ceiling, fmt.Sprintf("Slice %d exceeded requested surge for %s", index, parent))
 		}
 	}
-	return true
 }
 
 func percentageCanarySlices(l *Lab) {
