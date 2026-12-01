@@ -118,6 +118,10 @@ const (
 	// GroupRestartBackoff indicates that group recreation is delayed by restart backoff.
 	GroupRestartBackoff = "GroupRestartBackoff"
 
+	// GroupFrozen indicates that group recreation was skipped because the group
+	// is frozen for inspection.
+	GroupFrozen = "GroupFrozen"
+
 	// InvalidTemplate is the condition reason recorded when the API server
 	// permanently rejects the rendered workload template, so retries can never
 	// succeed without a spec change.
