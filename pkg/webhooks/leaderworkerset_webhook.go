@@ -22,19 +22,23 @@ import (
 	"math"
 	"strconv"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
+	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -49,6 +53,9 @@ import (
 type LeaderWorkerSetWebhook struct {
 	SchedulerProvider schedulerprovider.ProviderType
 	RESTMapper        meta.RESTMapper
+	// Reader reads the leader StatefulSet when an update changes
+	// volumeClaimTemplates. Without it such updates are always rejected.
+	Reader client.Reader
 }
 
 // SetupLeaderWorkerSetWebhook will setup the manager to manage the webhooks
@@ -60,6 +67,9 @@ func SetupLeaderWorkerSetWebhook(mgr ctrl.Manager, options ...LeaderWorkerSetWeb
 	}
 	if hook.RESTMapper == nil {
 		hook.RESTMapper = mgr.GetRESTMapper()
+	}
+	if hook.Reader == nil {
+		hook.Reader = mgr.GetAPIReader()
 	}
 	return ctrl.NewWebhookManagedBy(mgr, &v1.LeaderWorkerSet{}).
 		WithDefaulter(hook).
@@ -169,14 +179,7 @@ func (r *LeaderWorkerSetWebhook) ValidateUpdate(ctx context.Context, oldLws, new
 	if newSubGroupPolicy == nil && oldSubGroupPolicy != nil {
 		allErrs = append(allErrs, field.Invalid(subGroupSizePath, oldSubGroupPolicy.SubGroupSize, "cannot remove subGroupSize after enabled"))
 	}
-	// StatefulSet volumeClaimTemplates are immutable. A change that reaches the
-	// StatefulSets would make every later apply of them fail, which stops
-	// scaling and rollouts. Fields that are not copied to the StatefulSets are
-	// left mutable.
-	if !apiequality.Semantic.DeepEqual(controllerutils.GetPVCApplyConfiguration(newLws), controllerutils.GetPVCApplyConfiguration(oldLws)) {
-		allErrs = append(allErrs, field.Forbidden(specPath.Child("leaderWorkerTemplate", "volumeClaimTemplates"),
-			"volumeClaimTemplates cannot be changed after creation, except for fields that are not copied to the StatefulSets"))
-	}
+	allErrs = append(allErrs, r.validateVolumeClaimTemplatesUpdate(ctx, oldLws, newLws)...)
 	if newLws.Spec.NetworkConfig != nil && newLws.Spec.NetworkConfig.SubdomainPolicy == nil {
 		allErrs = append(allErrs, field.Invalid(specPath.Child("networkConfig", "subdomainPolicy"), newLws.Spec.NetworkConfig.SubdomainPolicy, "cannot set subdomainPolicy as null"))
 	}
@@ -190,6 +193,59 @@ func (r *LeaderWorkerSetWebhook) ValidateUpdate(ctx context.Context, oldLws, new
 	}
 
 	return append(warnings, placementPolicyWarnings(newLws)...), allErrs.ToAggregate()
+}
+
+// validateVolumeClaimTemplatesUpdate rejects an update that changes the
+// volumeClaimTemplates copied to the StatefulSets, which are immutable there.
+// A change would make every later apply of the StatefulSets fail and stop
+// scaling and rollouts. Fields that are not copied stay mutable.
+//
+// An update is still admitted when the new templates match the live leader
+// StatefulSet. This lets an object whose templates were changed before this
+// check existed be reverted to the templates its StatefulSet was created with.
+func (r *LeaderWorkerSetWebhook) validateVolumeClaimTemplatesUpdate(ctx context.Context, oldLws, newLws *v1.LeaderWorkerSet) field.ErrorList {
+	newTemplates := normalizedPVCApplyConfigs(newLws.Namespace, newLws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates)
+	if apiequality.Semantic.DeepEqual(newTemplates, normalizedPVCApplyConfigs(oldLws.Namespace, oldLws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates)) {
+		return nil
+	}
+	path := field.NewPath("spec", "leaderWorkerTemplate", "volumeClaimTemplates")
+	forbidden := field.ErrorList{field.Forbidden(path,
+		"volumeClaimTemplates cannot be changed after creation, except for fields that are not copied to the StatefulSets or to match the templates of the existing leader StatefulSet")}
+	if r.Reader == nil {
+		return forbidden
+	}
+	var sts appsv1.StatefulSet
+	if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: newLws.Namespace, Name: newLws.Name}, &sts); err != nil {
+		// Without a leader StatefulSet there is nothing stuck to recover, and
+		// one may be about to be created from the old templates.
+		if apierrors.IsNotFound(err) {
+			return forbidden
+		}
+		return field.ErrorList{field.InternalError(path, fmt.Errorf("reading the leader StatefulSet: %w", err))}
+	}
+	if !metav1.IsControlledBy(&sts, newLws) {
+		return forbidden
+	}
+	if apiequality.Semantic.DeepEqual(newTemplates, normalizedPVCApplyConfigs(newLws.Namespace, sts.Spec.VolumeClaimTemplates)) {
+		return nil
+	}
+	return forbidden
+}
+
+// normalizedPVCApplyConfigs returns the claim templates the controller applies
+// to the StatefulSets, with the defaults the API server fills in, so that
+// writing a default explicitly does not count as a change.
+func normalizedPVCApplyConfigs(namespace string, templates []corev1.PersistentVolumeClaim) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
+	lws := &v1.LeaderWorkerSet{}
+	lws.Namespace = namespace
+	lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = templates
+	configs := controllerutils.GetPVCApplyConfiguration(lws)
+	for _, cfg := range configs {
+		if cfg.Spec != nil && cfg.Spec.VolumeMode == nil {
+			cfg.Spec.WithVolumeMode(corev1.PersistentVolumeFilesystem)
+		}
+	}
+	return configs
 }
 
 func (r *LeaderWorkerSetWebhook) validateVolcanoTopology(oldLws, lws *v1.LeaderWorkerSet) field.ErrorList {
