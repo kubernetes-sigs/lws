@@ -343,7 +343,7 @@ internalCertManagement:
 gangSchedulingManagement:
   schedulerProvider: $SCHEDULER_PROVIDER"
     fi
-    if [ "$SCHEDULER_PROVIDER" == "kubernetes" ]; then
+    if [ "$SCHEDULER_PROVIDER" == "kubernetes" ] || [ "$SCHEDULER_PROVIDER" == "volcano" ]; then
         config_content="$config_content
 featureGates:
   WorkloadAwareScheduling: true"
