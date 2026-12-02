@@ -21,7 +21,9 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/test/wrappers"
@@ -195,5 +197,43 @@ func TestLeaderDeploymentApplyConfigSizeOneHasNoGate(t *testing.T) {
 		if gate.ConditionType != nil && *gate.ConditionType == leaderworkerset.GroupReadyConditionType {
 			t.Error("size 1 groups must not carry the group-ready readiness gate")
 		}
+	}
+}
+
+func TestDeploymentRolloutBaselineFallbacks(t *testing.T) {
+	deployment := func(replicas, available int32, annotations map[string]string) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(replicas)},
+			Status:     appsv1.DeploymentStatus{AvailableReplicas: available},
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		baseline    func(*appsv1.Deployment, int32) int32
+		deploy      *appsv1.Deployment
+		lwsReplicas int32
+		want        int32
+	}{
+		{"corrupted baseline falls back to the deployment size", resolveDeploymentRolloutBaseline,
+			deployment(4, 4, map[string]string{rolloutBaselineAnnotationKey: "not-an-int", leaderworkerset.ReplicasAnnotationKey: "4"}), 6, 4},
+		{"negative baseline falls back to the deployment size", resolveDeploymentRolloutBaseline,
+			deployment(4, 4, map[string]string{rolloutBaselineAnnotationKey: "-3", leaderworkerset.ReplicasAnnotationKey: "4"}), 6, 4},
+		{"overflowing baseline falls back to the deployment size", resolveDeploymentRolloutBaseline,
+			deployment(4, 4, map[string]string{rolloutBaselineAnnotationKey: "99999999999999999999", leaderworkerset.ReplicasAnnotationKey: "4"}), 6, 4},
+		{"missing replicas annotation uses the deployment size", currentDeploymentRolloutBaseline,
+			deployment(4, 4, nil), 6, 4},
+		{"missing replicas annotation is capped at spec.replicas", currentDeploymentRolloutBaseline,
+			deployment(4, 4, nil), 3, 3},
+		{"corrupted replicas annotation uses the deployment size", currentDeploymentRolloutBaseline,
+			deployment(4, 4, map[string]string{leaderworkerset.ReplicasAnnotationKey: "-1"}), 6, 4},
+		{"inherited baseline is capped at spec.replicas", supersedingDeploymentRolloutBaseline,
+			deployment(4, 4, map[string]string{rolloutBaselineAnnotationKey: "2", leaderworkerset.ReplicasAnnotationKey: "4"}), 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.baseline(tc.deploy, tc.lwsReplicas); got != tc.want {
+				t.Errorf("baseline = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
