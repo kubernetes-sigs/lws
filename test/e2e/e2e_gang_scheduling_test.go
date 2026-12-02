@@ -588,8 +588,11 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
 		})
 
-		ginkgo.It("Should reject topology constraints combined with the exclusive-topology annotation", func() {
-			lws.Annotations = map[string]string{leaderworkerset.ExclusiveKeyAnnotationKey: "topology.kubernetes.io/zone"}
+		ginkgo.It("Should reject topology constraints combined with group exclusive placement", func() {
+			lws.Spec.PlacementPolicy = &leaderworkerset.PlacementPolicy{
+				Type:     leaderworkerset.PlacementExclusiveTopology,
+				Topology: "topology.kubernetes.io/zone",
+			}
 			lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{
 				SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
 					Basic: &schedulingv1alpha3.WorkloadCompositePodGroupBasicSchedulingPolicy{},
