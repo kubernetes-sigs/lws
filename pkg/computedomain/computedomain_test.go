@@ -1152,6 +1152,103 @@ func TestReconcilerDeletesComputeDomainOfDeletedOwner(t *testing.T) {
 	}
 }
 
+// releaseAndDeleteIfUnreferenced can act on a ComputeDomain read before another writer changed it:
+// another controller can add its own finalizer, and the LeaderWorkerSet cleanup and Reconciler can
+// both release the same ComputeDomain.
+func TestReleaseAndDeleteIfUnreferencedStaleComputeDomain(t *testing.T) {
+	const driverFinalizer = "resource.nvidia.com/computeDomain"
+	protection := leaderworkersetv1.ComputeDomainProtectionFinalizer
+	tests := []struct {
+		name       string
+		finalizers []string
+		// change updates the stored ComputeDomain after the copy passed to releaseAndDeleteIfUnreferenced is read.
+		change       func(ctx context.Context, c client.Client, stored *ComputeDomain) error
+		wantConflict bool
+		// wantFinalizers is nil when the ComputeDomain must be gone.
+		wantFinalizers []string
+		wantDeleting   bool
+	}{
+		{
+			name:       "a finalizer added by another controller after the read is kept",
+			finalizers: []string{protection},
+			change: func(ctx context.Context, c client.Client, stored *ComputeDomain) error {
+				stored.Finalizers = append(stored.Finalizers, driverFinalizer)
+				return c.Update(ctx, stored)
+			},
+			wantConflict:   true,
+			wantFinalizers: []string{protection, driverFinalizer},
+		},
+		{
+			name:           "only the protection finalizer is removed from an up-to-date copy",
+			finalizers:     []string{protection, driverFinalizer},
+			wantFinalizers: []string{driverFinalizer},
+			wantDeleting:   true,
+		},
+		{
+			name:       "a ComputeDomain released and deleted after the read is not an error",
+			finalizers: []string{protection},
+			change: func(ctx context.Context, c client.Client, stored *ComputeDomain) error {
+				stored.Finalizers = nil
+				if err := c.Update(ctx, stored); err != nil {
+					return err
+				}
+				return c.Delete(ctx, stored)
+			},
+		},
+		{
+			name: "a released ComputeDomain deleted after the read is not an error",
+			change: func(ctx context.Context, c client.Client, stored *ComputeDomain) error {
+				return c.Delete(ctx, stored)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, cd, _ := terminatingTestFixtures()
+			cd.DeletionTimestamp = nil
+			cd.Finalizers = tc.finalizers
+			c := newFakeClient(t, cd)
+			key := client.ObjectKeyFromObject(cd)
+			read := &ComputeDomain{}
+			if err := c.Get(ctx, key, read); err != nil {
+				t.Fatalf("get ComputeDomain: %v", err)
+			}
+			if tc.change != nil {
+				if err := tc.change(ctx, c, read.DeepCopy()); err != nil {
+					t.Fatalf("change stored ComputeDomain: %v", err)
+				}
+			}
+
+			err := releaseAndDeleteIfUnreferenced(ctx, c, read)
+			if tc.wantConflict {
+				if !apierrors.IsConflict(err) {
+					t.Fatalf("expected a conflict for the stale ComputeDomain, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("releaseAndDeleteIfUnreferenced: %v", err)
+			}
+			got := &ComputeDomain{}
+			err = c.Get(ctx, key, got)
+			if tc.wantFinalizers == nil {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("expected ComputeDomain to be gone, got err=%v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected ComputeDomain to remain: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantFinalizers, got.Finalizers); diff != "" {
+				t.Fatalf("unexpected finalizers (-want +got):\n%s", diff)
+			}
+			if deleting := !got.DeletionTimestamp.IsZero(); deleting != tc.wantDeleting {
+				t.Fatalf("expected deleting=%v, got %v", tc.wantDeleting, deleting)
+			}
+		})
+	}
+}
+
 func TestReconcilerIgnoresUnmanagedComputeDomain(t *testing.T) {
 	ctx := context.Background()
 	cd := &ComputeDomain{
