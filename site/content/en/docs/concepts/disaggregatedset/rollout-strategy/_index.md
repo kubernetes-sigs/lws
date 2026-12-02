@@ -70,9 +70,9 @@ A settled, fully Ready hold reports `Progressing=True` with reason `CanaryHeld`,
 
 Some requests cannot form a valid canary:
 
-- A positive partial group canary (`1`–`99`) cannot split a one-group role. Keep that whole slice on A and continue scaling it, so it remains a complete serving revision. `Progressing` explains the limitation rather than reporting a successful canary hold. Whole-slice canaries can avoid this limitation when at least two slices exist.
-- If another role resumes from zero at one group, keep already-issued canary groups in its peers. For example, retain Prefill A/B while Decode resumes on A only. B's Prefill does not count as serving until B also has Decode; further canary growth waits for Decode to split. This is not a settled hold.
-- With Immediate in the corresponding direction, existing roles may scale to and from zero. If every role reaches zero during a canary, keep A and the target's LWS templates at zero; scaling up restores the split rather than promoting the target. In slice mode, role resizing keeps the same selected slices.
+- A new positive partial group canary (`1`–`99`) cannot split a one-group role. The DisaggregatedSet controller keeps that whole slice on A and continues scaling it, so it remains a complete serving revision. `Progressing` explains the limitation rather than reporting a successful canary hold. Whole-slice canaries can avoid this limitation when at least two slices exist.
+- If another role resumes from zero at one group, the controller keeps already-issued canary groups in its peers. For example, it retains Prefill A/B while Decode resumes on A only. B's Prefill does not count as serving until B also has Decode; further canary growth waits for Decode to split. This is not a settled hold.
+- With Immediate in the corresponding direction, the controller can scale existing roles to and from zero. If every role reaches zero during a canary, it keeps A and the target's LWS templates at zero; scaling up restores the split rather than promoting the target. In slice mode, role resizing keeps the same selected slices.
 - The recorded baseline must still contain the requested role/sub-role templates. Finish renames or role-layout changes before starting another canary. A missing template or ambiguous baseline identity cannot safely be guessed: `Progressing` explains why work is waiting. There is no separate canary-blocked condition.
 
 ### When autoscaling asks for one group
