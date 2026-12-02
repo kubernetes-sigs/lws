@@ -174,7 +174,9 @@ Immediate doubles demand, then halves it. Both revisions resize; availability an
 <details id="canary-complete-slices">
 <summary>Canary complete slices</summary>
 
-For small roles, divide complete slices instead of each role's groups. Use Static scaling; slice autoscaling and External scaling with multiple slices are not supported. Set this with the new templates:
+For small roles, divide complete slices instead of each role's groups. Use Static scaling; slice autoscaling and External scaling with multiple slices are not supported.
+
+This example requires eight slices already running. If needed, change `spec.slices` in a separate Git commit and wait for completion first. Then commit the new templates and this configuration **without changing the slice count**:
 
 ```yaml
 spec:
