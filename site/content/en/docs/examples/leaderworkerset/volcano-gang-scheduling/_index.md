@@ -28,7 +28,7 @@ release name or namespace, its scheduler runs as
 `system:serviceaccount:<namespace>:<release>-scheduler`. Add that name to
 `metadataProtection.bindingAnnotationUsernames` in Helm, or to the
 `bindingAnnotationUsernames` variable in
-`charts/lws/files/metadata-protection-policy.yaml` for kubectl. Otherwise the
+`charts/lws/files/metadata-protection-policy.yaml` for Kustomize. Otherwise the
 policy denies Volcano's bindings and the pods are not scheduled.
 
 ## Enable the Volcano provider
