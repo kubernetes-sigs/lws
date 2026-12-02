@@ -27,6 +27,7 @@ const (
 	BootstrapSurgeStep               // One temporary surge slot to unblock coordination.
 	UnavailableFallbackStep          // One extra unavailable replica after scheduler rejection.
 	TargetRebalanceStep              // Reclaim safe surplus in a renamed-role target.
+	ZeroTargetReleaseStep            // One group of a zero-target role beyond maxUnavailable.
 )
 
 type UpdateStep struct {
@@ -62,7 +63,8 @@ func prepareRolloutPlan(state RolloutState) rolloutPlan {
 }
 
 // ComputeNextStep prefers ordinary progress, then recovery of target surplus,
-// then one bootstrap surge slot. Scheduler rejection is the last resort.
+// then one bootstrap surge slot, then releasing a group of a zero-target role.
+// Scheduler rejection is the last resort.
 func ComputeNextStep(state RolloutState) *UpdateStep {
 	if !validRolloutState(state) {
 		return nil
@@ -75,6 +77,9 @@ func ComputeNextStep(state RolloutState) *UpdateStep {
 		return step
 	}
 	if step := plan.bootstrapStep(); step != nil {
+		return step
+	}
+	if step := zeroTargetReleaseStep(plan.snapshot); step != nil {
 		return step
 	}
 	past := furthestOldTargets(snapshotWithUnavailableFallback(plan.snapshot))
@@ -275,6 +280,70 @@ func snapshotWithBootstrapSurge(snapshot rolloutSnapshot, phase, normalLimits Ro
 		}
 	}
 	return bootstrap, needed
+}
+
+// A role with target 0 has no capacity left to protect, like a removed role.
+// When nothing else can progress it may release one group despite
+// maxUnavailable: 0. Otherwise moving all groups to a peer that has no surge
+// deadlocks: the peer waits for released capacity, and this role waits for a
+// Ready replacement.
+func snapshotWithZeroTargetRelease(snapshot rolloutSnapshot) rolloutSnapshot {
+	release := snapshot
+	release.Config = slices.Clone(snapshot.Config)
+	for i, desired := range snapshot.Target.DesiredReplicas {
+		if desired == 0 {
+			release.Config[i].MaxUnavailable = max(release.Config[i].MaxUnavailable, 1)
+		}
+	}
+	return release
+}
+
+func zeroTargetReleaseStep(snapshot rolloutSnapshot) *UpdateStep {
+	// A target group that is not Ready yet may still unblock ordinary progress.
+	for i, spec := range snapshot.Target.SpecReplicas {
+		if snapshot.Target.ReadyReplicas[i] < spec {
+			return nil
+		}
+	}
+	past := furthestOldTargets(snapshotWithZeroTargetRelease(snapshot))
+	released := false
+	for i, replicas := range past {
+		if replicas == snapshot.ActiveOld.SpecReplicas[i] {
+			continue
+		}
+		if snapshot.Target.DesiredReplicas[i] != 0 {
+			return nil
+		}
+		released = true
+	}
+	if !released || !snapshot.afterOldDrain(past).targetCanGrow() {
+		return nil
+	}
+	return &UpdateStep{Past: past, New: slicesClone(snapshot.Target.SpecReplicas), Kind: ZeroTargetReleaseStep}
+}
+
+func (snapshot rolloutSnapshot) afterOldDrain(past RoleReplicaState) rolloutSnapshot {
+	state := snapshot.RolloutState
+	old := state.ActiveOld.RevisionState
+	state.ActiveOld.SpecReplicas = slicesClone(past)
+	state.ActiveOld.ReadyReplicas = slicesClone(old.ReadyReplicas)
+	state.ActiveOld.RawReadyReplicas = slicesClone(old.RawReadyReplicas)
+	for i, replicas := range past {
+		state.ActiveOld.ReadyReplicas[i] = min(old.ReadyReplicas[i], replicas)
+		state.ActiveOld.RawReadyReplicas[i] = min(old.RawReadyReplicas[i], replicas)
+	}
+	return snapshotForRolloutState(state)
+}
+
+// A release that lets no target role grow only costs availability.
+func (snapshot rolloutSnapshot) targetCanGrow() bool {
+	next := furthestNewTargets(snapshot, targetReplicasForActiveRevision(snapshot), hardNewReplicaLimits(snapshot))
+	for i, replicas := range next {
+		if replicas > snapshot.Target.SpecReplicas[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // Persistent scheduler rejection may spend one extra unavailable replica, but
