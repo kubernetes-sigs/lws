@@ -19,6 +19,18 @@ To use the native Kubernetes scheduler instead, see
 Install Volcano in your cluster by following the
 [Volcano installation guide](https://volcano.sh/docs/gettingstarted/installation/).
 
+This page assumes the default Volcano install, where the scheduler runs as the
+`volcano-scheduler` service account in the `volcano-system` namespace. LWS
+[metadata protection](../../../installation/) is on by default and lets only
+`system:kube-scheduler` and that service account write protected pod
+annotations when binding pods. If you installed Volcano with another Helm
+release name or namespace, its scheduler runs as
+`system:serviceaccount:<namespace>:<release>-scheduler`. Add that name to
+`metadataProtection.bindingAnnotationUsernames` in Helm, or to the
+`bindingAnnotationUsernames` variable in
+`charts/lws/files/metadata-protection-policy.yaml` for kubectl. Otherwise the
+policy denies Volcano's bindings and the pods are not scheduled.
+
 ## Enable the Volcano provider
 
 With Helm, add this value to the install or upgrade command in the
