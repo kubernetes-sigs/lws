@@ -15,7 +15,8 @@ import (
 
 func TestEvidenceRetainsRawResponseOnlyOnFailure(t *testing.T) {
 	pod := Object{"kind": "Pod", "metadata": Object{"name": "demo-0"}, "status": Object{"phase": "Running"}}
-	valid := jsonText(Object{"kind": "List", "items": []Object{pod}})
+	parent := Object{"kind": "DisaggregatedSet", "metadata": Object{"name": SetName, "uid": "parent-uid"}}
+	valid := jsonText(Object{"kind": "List", "items": []Object{parent, pod}})
 	for _, tc := range []struct {
 		name, stdout, wantError string
 		err                     error
@@ -40,6 +41,9 @@ func TestEvidenceRetainsRawResponseOnlyOnFailure(t *testing.T) {
 				}
 			}
 			require.NoError(t, e.Close())
+			require.Equal(t, tc.wantError == "", e.HasSnapshot("ordinary--Hash--Deferred", "parent-uid"))
+			require.False(t, e.HasSnapshot("other-case", "parent-uid"))
+			require.False(t, e.HasSnapshot("ordinary--Hash--Deferred", "previous-parent"))
 			raw, readErr := os.ReadFile(filepath.Join(root, "film-recording", "snapshots.jsonl"))
 			require.NoError(t, readErr)
 			var row Object

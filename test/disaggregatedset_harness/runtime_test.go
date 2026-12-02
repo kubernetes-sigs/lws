@@ -18,6 +18,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResetClearsOnlyOwnedNamespaceEventsAfterPreviousWorkloadsDrain(t *testing.T) {
+	e := &fakeExecutor{run: func(c command) ([]byte, []byte, error) {
+		if slices.Contains(c.args, "node") && slices.Contains(c.args, "get") {
+			return []byte(jsonText(Object{"status": Object{"allocatable": Object{Slot: "64"}}})), nil, nil
+		}
+		return []byte(`{"kind":"List","items":[]}`), nil, nil
+	}}
+	l := testLab(t, e)
+	require.NoError(t, catch(l.Reset))
+	var cleared bool
+	for i, call := range e.calls {
+		if !slices.Contains(call.args, "events") {
+			continue
+		}
+		require.False(t, cleared)
+		cleared = true
+		require.Equal(t, l.Options.kube("-n", Namespace, "delete", "events", "--all", "--wait=false", "--timeout=30s"), call.args)
+		require.Greater(t, i, 1)
+		require.Contains(t, e.calls[i-1].args, DSResource+",lws,pods,dsrs", "drain check must precede Event cleanup")
+	}
+	require.True(t, cleared)
+}
+
 func ownershipFixture(t *testing.T) (Options, Object, Object, *fakeExecutor) {
 	t.Helper()
 	root := t.TempDir()

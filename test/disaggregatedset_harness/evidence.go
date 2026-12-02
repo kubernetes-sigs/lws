@@ -20,6 +20,7 @@ type Evidence struct {
 	directory, caseID string
 	files             map[string]*os.File
 	seq               map[string]int
+	recordedParents   map[string]bool
 	err               error
 	cancel            context.CancelFunc
 	done              chan struct{}
@@ -30,7 +31,7 @@ func NewEvidence(runDir, commit string) (*Evidence, error) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return nil, err
 	}
-	e := &Evidence{directory: dir, files: map[string]*os.File{}, seq: map[string]int{}}
+	e := &Evidence{directory: dir, files: map[string]*os.File{}, seq: map[string]int{}, recordedParents: map[string]bool{}}
 	err := writeJSON(filepath.Join(dir, "metadata.json"), Object{
 		"schemaVersion":           2,
 		"startedAt":               unix(time.Now()),
@@ -61,6 +62,12 @@ func (e *Evidence) CurrentCase() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.caseID
+}
+
+func (e *Evidence) HasSnapshot(caseID, parentUID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return parentUID != "" && e.recordedParents[caseID+"/"+parentUID]
 }
 
 func (e *Evidence) Emit(stream string, row Object) {
@@ -135,7 +142,13 @@ func (e *Evidence) Start(ctx context.Context, o Options) error {
 			var items []Object
 			items, err = parseResourceList(out)
 			if err == nil {
-				row["state"] = stateOf(items)
+				state := stateOf(items)
+				row["state"] = state
+				if parentUID := uid(state.DS); parentUID != "" {
+					e.mu.Lock()
+					e.recordedParents[id+"/"+parentUID] = true
+					e.mu.Unlock()
+				}
 			}
 		}
 		if err != nil {

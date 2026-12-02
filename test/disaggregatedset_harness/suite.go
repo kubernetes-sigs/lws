@@ -25,22 +25,28 @@ type Result struct {
 }
 
 var scenarios = map[string]func(*Lab){
-	"ordinary":           ordinary,
-	"scale-up":           scaleUp,
-	"scale-down":         scaleDown,
-	"autoscaler-handoff": autoscalerHandoff,
-	"rename":             func(l *Lab) { renamedRollout(l, pair(2, 2), pair(2, 2), 1) },
-	"rename-outage":      renameOutage,
-	"restart-rollback":   restartRollback,
-	"subroles":           subroles,
-	"native-restart":     nativeRestart,
-	"outage":             outage,
-	"emergency":          emergency,
-	"large-rename":       func(l *Lab) { renamedRollout(l, pair(9, 4), pair(8, 3), 4) },
-	"large-scale-up":     largeScaleUp,
-	"large-scale-down":   largeScaleDown,
-	"large-ordinary":     largeOrdinary,
-	"large-subroles":     largeSubroles,
+	"ordinary":               ordinary,
+	"scale-up":               scaleUp,
+	"scale-down":             scaleDown,
+	"autoscaler-handoff":     autoscalerHandoff,
+	"rename":                 func(l *Lab) { renamedRollout(l, pair(2, 2), pair(2, 2), 1) },
+	"rename-outage":          renameOutage,
+	"restart-rollback":       restartRollback,
+	"subroles":               subroles,
+	"native-restart":         nativeRestart,
+	"outage":                 outage,
+	"emergency":              emergency,
+	"canary":                 percentageCanary,
+	"canary-subroles":        percentageCanary,
+	"canary-chain":           percentageCanaryChain,
+	"canary-chain-subroles":  percentageCanaryChain,
+	"canary-slices":          percentageCanarySlices,
+	"canary-slices-subroles": percentageCanarySlices,
+	"large-rename":           func(l *Lab) { renamedRollout(l, pair(9, 4), pair(8, 3), 4) },
+	"large-scale-up":         largeScaleUp,
+	"large-scale-down":       largeScaleDown,
+	"large-ordinary":         largeOrdinary,
+	"large-subroles":         largeSubroles,
 }
 
 // ExecuteSuite validates ownership before any mutation, creates native raw
@@ -140,6 +146,9 @@ func runCase(l *Lab) (err error) {
 		l.Reset()
 		scenarios[l.Case.Name](l)
 		l.Wait("Read-only planner bounds captured", func(Snapshot) bool { return l.HasDiagnostic() }, 20*time.Second, 0, nil)
+		l.Wait("Periodic API snapshots captured for this scenario", func(s Snapshot) bool {
+			return l.evidence == nil || l.evidence.HasSnapshot(l.Case.ID(), uid(s.DS))
+		}, 20*time.Second, 0, nil)
 	})
 	if err != nil && l.ctx.Err() == nil {
 		captureErr := catch(func() {
