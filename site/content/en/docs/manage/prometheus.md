@@ -7,65 +7,89 @@ description: >
 ---
 
 
-This page shows how you configure LWS to use prometheus metrics.
+Use a Prometheus Operator ServiceMonitor to scrape metrics from the LWS controller manager.
 
 ## Before you begin
 
-Make sure you the following conditions are set:
-
 - A Kubernetes cluster is running.
 - The kubectl command-line tool has communication with your cluster.
-- Prometheus is [installed](https://prometheus-operator.dev/docs/getting-started/installation/)
-- Cert Manager can be optionally [installed](https://cert-manager.io/docs/installation/)
+- [Prometheus Operator](https://prometheus-operator.dev/docs/getting-started/installation/)
+  and the ServiceMonitor CRD are installed.
+- For metrics certificate verification, install
+  [cert-manager](https://cert-manager.io/docs/installation/).
 
 LWS supports either Kustomize or installation via a Helm chart.
 
 ### Kustomize Installation
 
-1. Enable `prometheus` in `config/default/kustomization.yaml` and uncomment all sections with 'PROMETHEUS'.
+In `config/default/kustomization.yaml`, uncomment `../prometheus` in `resources`,
+then apply the manifests from the repository root.
+
+```shell
+kubectl apply --server-side -k config/default
+```
 
 #### Kustomize Prometheus with certificates
 
-If you want to enable TLS verification for the metrics endpoint, follow the directions below.
+To verify the metrics server certificate, make the following changes before
+applying the manifests.
 
-1. Set `internalCertManagement.enable` to `false` in the LWS configuration.
-2. Comment out the `internalcert` folder in `config/default/kustomization.yaml`.
-3. Enable `cert-manager` in `config/default/kustomization.yaml` and uncomment all sections with 'CERTMANAGER'.
-4. To enable secure metrics with TLS protection, uncomment all sections with 'PROMETHEUS-WITH-CERTS'.
+1. Follow the [cert-manager Kustomize configuration](../cert_manager/#kustomize-installation).
+2. In `config/default/kustomization.yaml`, enable `cert_metrics_manager_patch.yaml`
+   to mount the metrics certificate in the controller manager.
+3. In `config/components/prometheus/kustomization.yaml`, enable the
+   `monitor_tls_patch.yaml` patch under `[PROMETHEUS-WITH-CERTS]`.
 
 ### Helm Installation
 
 #### Prometheus installation
 
-LWS can also supports helm deployment for Prometheus.
+Set `enablePrometheus` in your Helm values file and pass the file with
+`--values` when you [install LWS](../../installation/#install-by-helm) or
+[upgrade it](../../installation/#upgrade-by-helm).
 
-1. Set `enablePrometheus` in your values.yaml file to true.
+```yaml
+enablePrometheus: true
+```
+
+The chart creates the ServiceMonitor in the LWS release namespace. Check that
+your Prometheus instance selects that namespace and the ServiceMonitor's labels.
+If your instance selects a release label, set `serviceMonitor.extraLabels`
+to match it. In this example, Prometheus selects `release: platform-monitoring`.
+
+```yaml
+enablePrometheus: true
+serviceMonitor:
+  extraLabels:
+    release: platform-monitoring
+```
+
+The chart's RoleBinding references the `prometheus-k8s` and `prometheus-operator`
+ServiceAccounts in the `monitoring` namespace. If your installation uses other
+ServiceAccounts, check that they have the required access in the LWS namespace.
 
 #### Helm Prometheus with certificates
 
-If you want to secure the metrics endpoints with external certificates:
-
-1. Set `internalCertManagement.enable` to `false` in the LWS configuration.
-2. Set both `enableCertManager` and `enablePrometheus` to true.
-3. Provide values for the tlsConfig, see the example below:
-
-An example for your tlsConfig in the helm chart could be as follows:
+Enable both Prometheus and cert-manager in your Helm values file.
 
 ```yaml
-...
-metrics:
-  prometheusNamespace: monitoring
-# tls configs for serviceMonitor
-  serviceMonitor:
-    tlsConfig:
-      serverName: lws-controller-manager-metrics-service.lws-system.svc
-      ca:
-        secret:
-          name: lws-metrics-server-cert
-          key: ca.crt
+enablePrometheus: true
+enableCertManager: true
 ```
 
-The secrets must reference the cert manager generated secrets.
+The chart sets the ServiceMonitor's TLS server name from the metrics Service
+and release namespace. The ServiceMonitor uses the CA from the Secret that
+cert-manager populates.
+
+Wait for the metrics certificate and check the ServiceMonitor. The commands
+use release `lws` and namespace `lws-system`.
+
+```shell
+kubectl -n lws-system wait --for=condition=Ready certificate/lws-metrics-cert --timeout=5m
+kubectl -n lws-system get servicemonitor lws-controller-manager-metrics-monitor
+```
+
+In Prometheus, verify that the LWS `/metrics` targets are up.
 
 ## LWS metrics
 
