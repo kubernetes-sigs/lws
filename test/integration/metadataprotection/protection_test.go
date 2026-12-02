@@ -221,6 +221,7 @@ func TestMetadataProtection(t *testing.T) {
 			"leaderworkerset.sigs.k8s.io/subgroup-exclusive-topology",
 			"leaderworkerset.sigs.k8s.io/experimental-recreate-group-after-start",
 			"leaderworkerset.sigs.k8s.io/recover",
+			"leaderworkerset.sigs.k8s.io/freeze",
 			"leaderworkerset.sigs.k8s.io/auto-compute-domain",
 			"leaderworkerset.sigs.k8s.io/compute-domain-containers",
 			"disaggregatedset.x-k8s.io/auto-compute-domain",
