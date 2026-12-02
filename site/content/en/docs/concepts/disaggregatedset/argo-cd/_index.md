@@ -49,6 +49,9 @@ data:
         return {status = status, message = progressing.message or progressing.reason}
     end
     if available ~= nil then
+        if obj.status.canary ~= nil then
+            return {status = "Progressing", message = "Waiting for previous canary baseline cleanup"}
+        end
         return {status = "Healthy", message = available.message or "All roles are ready"}
     end
     return waiting
@@ -63,7 +66,7 @@ kubectl --context YOUR_CONTEXT -n argocd patch configmap argocd-cm \
 
 This replaces the health customization for this kind, not other ConfigMap entries. If Git or Helm manages `argocd-cm`, make the change there instead. Argo CD loads it automatically; refresh the Application to see the result.
 
-The check reports **Healthy** for a Ready partial hold (`CanaryHeld`) or a completed rollout, and **Progressing** while work remains or status is stale. Healthy is not approval to promote: check application errors, latency and model output yourself.
+The check reports **Healthy** for a Ready partial hold (`CanaryHeld`) or a completed rollout, and **Progressing** while work remains or status is stale. At 100% or omission, it waits for `status.canary` to clear after baseline cleanup, even if `Available=True`. Healthy is not approval to promote: check application errors, latency and model output yourself.
 
 {{% alert title="Readiness during a canary" color="warning" %}}
 `Available=True` requires every desired group to be Ready **on the new revision**. At 25%, 3 A + 1 B can all be Ready while `Available=False`. The Argo CD health check above reports this settled hold as **Healthy**. Monitor `MinimumReplicasAvailable` and application health for serving capacity.
