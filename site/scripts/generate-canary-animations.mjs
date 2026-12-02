@@ -51,7 +51,7 @@ class Scene {
     this.add({type: 'path', points: [[x1, y1], [x2, y2]], stroke, lineWidth});
   }
   hit(x, y, width, height, label, detail) {this.hits.push({x, y, width, height, label, detail});}
-  frame({percent, counts, ready = counts, desired = [4, 8], admitted = desired, seconds = .4, cue, action, zero = false}) {
+  frame({percent, counts, ready = counts, desired = [4, 8], admitted = desired, seconds = .4, cue, action}) {
     this.items = []; this.hits = [];
     const target = this.replacement ? 2 : 1;
     const quota = admitted.map(d => percent === 100 ? d : percent === 0 ? 0 : Math.min(d - 1, Math.ceil(d * percent / 100)));
@@ -80,8 +80,7 @@ class Scene {
         }
         const pending = counts[revision][i] - ready[revision][i];
         const count = counts[revision][i];
-        const retained = !count && zero && revision === target;
-        const label = retained ? 'LWS retained · replicas: 0' : `${count} ${count === 1 ? 'group' : 'groups'} · ${ready[revision][i]} Ready${pending ? ` · ${pending} starting` : ''}`;
+        const label = `${count} ${count === 1 ? 'group' : 'groups'} · ${ready[revision][i]} Ready${pending ? ` · ${pending} starting` : ''}`;
         this.text(x, y + 74, label, 24, muted);
       });
     });
