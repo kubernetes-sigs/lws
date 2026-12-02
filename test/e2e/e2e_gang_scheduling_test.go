@@ -21,6 +21,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -518,6 +519,88 @@ var _ = ginkgo.Describe("leaderWorkerSet e2e gang scheduling tests", func() {
 
 			testing.ExpectWASPodGroupsScheduled(ctx, k8sClient, lws, 6, 3, 3)
 			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+		})
+
+		ginkgo.It("Should keep a topology-constrained gang pending until a node joins the topology domain", func() {
+			// A test-specific key keeps the spec independent of how the cluster
+			// nodes are labeled: no node carries it until the spec adds it.
+			topologyKey := "example.com/" + ns.Name
+			lws.Spec.Replicas = ptr.To[int32](1)
+			lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+				SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+					Topology: []schedulingv1alpha3.TopologyConstraint{{Key: topologyKey}},
+				},
+			}
+
+			ginkgo.By("checking that no gang member binds while no node is in a topology domain")
+			testing.MustCreateLws(ctx, k8sClient, lws)
+			assertPending := func(g gomega.Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{leaderworkerset.SetNameLabelKey: lws.Name})).To(gomega.Succeed())
+				g.Expect(pods.Items).To(gomega.HaveLen(2))
+				for _, pod := range pods.Items {
+					g.Expect(pod.Spec.SchedulingGroup).NotTo(gomega.BeNil())
+					g.Expect(pod.Spec.NodeName).To(gomega.BeEmpty())
+				}
+			}
+			gomega.Eventually(assertPending, timeout, interval).Should(gomega.Succeed())
+			gomega.Consistently(assertPending, 10*time.Second, interval).Should(gomega.Succeed())
+
+			ginkgo.By("checking that the PodGroup carries the topology constraint")
+			podGroups := &schedulingv1beta1.PodGroupList{}
+			gomega.Expect(k8sClient.List(ctx, podGroups, client.InNamespace(ns.Name), client.MatchingLabels{leaderworkerset.SetNameLabelKey: lws.Name})).To(gomega.Succeed())
+			gomega.Expect(podGroups.Items).To(gomega.HaveLen(1))
+			gomega.Expect(podGroups.Items[0].Spec.SchedulingConstraints).NotTo(gomega.BeNil())
+			gomega.Expect(podGroups.Items[0].Spec.SchedulingConstraints.Topology).To(gomega.HaveLen(1))
+			gomega.Expect(podGroups.Items[0].Spec.SchedulingConstraints.Topology[0].Key).To(gomega.Equal(topologyKey))
+
+			ginkgo.By("adding every node to one topology domain")
+			const domain = "domain-a"
+			setTopologyLabel := func(remove bool) {
+				nodes := &corev1.NodeList{}
+				gomega.Expect(k8sClient.List(ctx, nodes)).To(gomega.Succeed())
+				for i := range nodes.Items {
+					gomega.Eventually(func(g gomega.Gomega) {
+						node := &corev1.Node{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&nodes.Items[i]), node)).To(gomega.Succeed())
+						original := node.DeepCopy()
+						if remove {
+							delete(node.Labels, topologyKey)
+						} else {
+							node.Labels[topologyKey] = domain
+						}
+						g.Expect(k8sClient.Patch(ctx, node, client.MergeFrom(original))).To(gomega.Succeed())
+					}, timeout, interval).Should(gomega.Succeed())
+				}
+			}
+			setTopologyLabel(false)
+			ginkgo.DeferCleanup(setTopologyLabel, true)
+
+			ginkgo.By("waiting for the gang to schedule inside the domain")
+			testing.ExpectWASPodGroupsScheduled(ctx, k8sClient, lws, 2, 2)
+			pods := &corev1.PodList{}
+			gomega.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{leaderworkerset.SetNameLabelKey: lws.Name})).To(gomega.Succeed())
+			for _, pod := range pods.Items {
+				node := &corev1.Node{}
+				gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, node)).To(gomega.Succeed())
+				gomega.Expect(node.Labels[topologyKey]).To(gomega.Equal(domain), "pod %s landed outside the topology domain", pod.Name)
+			}
+			testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+		})
+
+		ginkgo.It("Should reject topology constraints combined with the exclusive-topology annotation", func() {
+			lws.Annotations = map[string]string{leaderworkerset.ExclusiveKeyAnnotationKey: "topology.kubernetes.io/zone"}
+			lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+				SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+					Basic: &schedulingv1alpha3.WorkloadCompositePodGroupBasicSchedulingPolicy{},
+				},
+				SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+					Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+				},
+			}
+			err := k8sClient.Create(ctx, lws)
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("cannot be combined with exclusive topology"))
 		})
 	})
 })
