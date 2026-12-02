@@ -57,22 +57,17 @@ func TestZeroTargetReleaseStep(t *testing.T) {
 		"a role that keeps a target keeps its budget": {
 			initial: RoleReplicaState{1, 0}, target: RoleReplicaState{1, 2},
 			config:   []RollingUpdateConfig{{MaxSurge: 1}, {MaxUnavailable: 1}},
-			wantKind: OrdinaryStep, wantPast: RoleReplicaState{1, 0},
+			wantKind: OrdinaryStep, wantPast: RoleReplicaState{1, 0}, wantNew: RoleReplicaState{1, 2},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			state := newSimulationState(tc.initial, tc.target, tc.config)
 			step := ComputeNextStep(state)
-			if tc.wantNew == nil && step == nil {
-				return
-			}
 			require.NotNil(t, step)
 			assert.Equal(t, tc.wantKind, step.Kind)
 			assert.Equal(t, tc.wantPast, step.Past)
-			if tc.wantNew != nil {
-				assert.Equal(t, tc.wantNew, step.New)
-			}
+			assert.Equal(t, tc.wantNew, step.New)
 			require.NoError(t, validateUpdateStep(state, step))
 		})
 	}
@@ -111,7 +106,7 @@ func TestZeroTargetSubRoleRollout(t *testing.T) {
 				recorder := executor.Record.(*events.FakeRecorder)
 				desired := resolveDesiredReplicasByRole(old.ds, nil)
 				groups := func(f *subRoleFixture) int { return len(f.observe().Groups) }
-				complete, drainedBeforeGrowth := false, false
+				complete, drainedBeforeGrowth, outage, targetReady := false, false, false, 0
 				for i := 0; i < 24 && !complete; i++ {
 					var err error
 					_, complete, err = executor.reconcileExistingRollout(t.Context(), old.ds, 0,
@@ -120,10 +115,15 @@ func TestZeroTargetSubRoleRollout(t *testing.T) {
 					old.native()
 					target.native()
 					drainedBeforeGrowth = drainedBeforeGrowth || groups(old)+groups(target) == 0
-					markZeroTargetGroupsReady(t, target)
+					outage = outage || groups(old) == 0 && targetReady == 0
+					if i >= 6 { // New groups start slowly, so an early drain shows as an outage.
+						markZeroTargetGroupsReady(t, target)
+						targetReady = groups(target)
+					}
 					target.sync()
 				}
 				require.True(t, complete)
+				assert.Equal(t, tc.wantRelease, outage, "the parent loses its last Ready group only when y cannot surge")
 				assert.Equal(t, tc.wantRelease, drainedBeforeGrowth, "x drains before y has a group only when y cannot surge")
 				require.JSONEq(t, `{"x":0,"y":2}`, target.observe().LWS.Annotations[subRoleReplicasAnnotation])
 
@@ -170,27 +170,40 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 2})
 }
 
-// Under Deferred scale-down an External role keeps its target Spec while old
-// capacity overlaps it, so its target is not 0 and maxUnavailable: 0 still
-// protects the old revision's last Ready group.
-func TestDeferredExternalRoleIsNotReleased(t *testing.T) {
-	createdAt := time.Now()
-	objects := revisionLWSObjects("old", [2]int32{1, 0}, [2]int32{1, 0}, [2]int32{1, 0}, createdAt)
-	objects = append(objects, revisionLWSObjects("new", [2]int32{1, 0}, [2]int32{}, [2]int32{1, 2}, createdAt.Add(time.Hour))...)
-	fakeClient := newTestClient(objects...)
-	executor := newTestExecutor(fakeClient)
-	recorder := executor.Record.(*events.FakeRecorder)
-	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
-	ds.Spec.Roles[0].Scaling = &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}
-
-	_, complete := reconcileExistingForTest(t, executor, ds, "new")
-	require.False(t, complete)
-	assert.EqualValues(t, 1, getTestLWSReplicas(fakeClient, testNamespace, "test-0-old-"+testRoleNames()[0]))
-	emitted := ""
-	for len(recorder.Events) > 0 {
-		emitted += <-recorder.Events
+// Under Deferred scale-down an External sub-role keeps its target Spec while
+// old capacity overlaps it. Its rollout target is then 1 although the desired
+// count is 0, so maxUnavailable: 0 still protects the old Ready group.
+func TestDeferredExternalSubRoleIsNotReleased(t *testing.T) {
+	old := newSubRoleFixture(t, 0, "x")
+	target := old.withRevision("target", "x")
+	for _, group := range target.observe().Groups {
+		for _, pod := range group.Pods {
+			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning}
+			require.NoError(t, target.manager.client.Status().Update(t.Context(), pod))
+		}
 	}
-	assert.NotContains(t, emitted, EventReasonZeroTargetRelease)
+	old.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{{Name: "model", SubRoles: []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+		{Name: "x", Replicas: ptr.To[int32](0), MaxSurge: ptr.To(intstr.FromInt(1)), MaxUnavailable: ptr.To(intstr.FromInt(0)),
+			Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
+		{Name: "y", Replicas: ptr.To[int32](2), MaxSurge: ptr.To(intstr.FromInt(0)), MaxUnavailable: ptr.To(intstr.FromInt(1))},
+	}}}
+	executor := newTestExecutor(old.manager.client)
+	executor.LWSManager = old.manager
+	desired := map[string]int{"model/x": 0, "model/y": 2}
+
+	encoded, err := maxUnavailableAnnotation(old.ds, []string{"model/x", "model/y"}, desired)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model/x":0,"model/y":1}`, encoded)
+
+	for range 6 {
+		_, complete, err := executor.reconcileExistingRollout(t.Context(), old.ds, 0,
+			disaggregatedsetutils.RevisionRolesList{old.revision("old")}, target.revision("target"), desired)
+		require.NoError(t, err)
+		require.False(t, complete)
+		old.native()
+		target.native()
+		require.Len(t, old.observe().Groups, 1, "the target x group is not Ready")
+	}
 }
 
 func markZeroTargetGroupsReady(t *testing.T, f *subRoleFixture) {
