@@ -69,7 +69,7 @@ This replaces the health customization for this kind, not other ConfigMap entrie
 The check reports **Healthy** for a Ready partial hold (`CanaryHeld`) or a completed rollout, and **Progressing** while work remains or status is stale. At 100% or omission, it waits for `status.canary` to clear after baseline cleanup, even if `Available=True`. Healthy is not approval to promote: check application errors, latency and model output yourself.
 
 {{% alert title="Readiness during a canary" color="warning" %}}
-`Available=True` requires every desired group to be Ready **on the new revision**. At 25%, 3 A + 1 B can all be Ready while `Available=False`. The Argo CD health check above reports this settled hold as **Healthy**. Monitor `MinimumReplicasAvailable` and application health for serving capacity.
+`Available=True` requires every desired group to be Ready **on the new revision**. At 25%, 3 A + 1 B can all be Ready while `Available=False`. The Argo CD health check above reports this settled hold as **Healthy**. Monitor serving counts and application health alongside `MinimumReplicasAvailable`: a queued Deferred increase can make that condition False without losing serving capacity. See [availability during a rollout](../rollout-strategy/#watch-availability-during-a-rollout).
 {{% /alert %}}
 
 ### Connect your deployment repository

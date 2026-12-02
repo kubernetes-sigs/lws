@@ -129,16 +129,18 @@ The new revision counts as replacement serving capacity only once it has a Ready
 
 The DisaggregatedSet reports two different signals:
 
-- `Available` is **completion**: every role has reached its desired count, with all of it Ready and updated. It is False during every rollout and scale-up, even when nothing has stopped serving.
-- `MinimumReplicasAvailable` is **serving capacity**: every role and sub-role has at least its availability floor. It stays True through a rollout or scale-up that remains within each role's `maxUnavailable`. Use it for readiness checks and alerts.
+- `Available` means every role has reached its desired count, with all of it Ready and updated. It can be False while existing groups still serve, and True before empty old LWS objects finish being deleted.
+- `MinimumReplicasAvailable` compares serving capacity with the availability floor for the **latest requested demand**. A requested scale-up can make it False even when all existing groups remain Ready.
 
-A successful partial canary hold reports `Progressing=True` with reason `CanaryHeld` and **`Available=False`**, even when all requested groups are Ready and serving. Do not use `Available=False` alone as an outage alert during a hold. Monitor `MinimumReplicasAvailable` alongside application health; the replica floor does not check errors, latency, or model output.
+A successful partial canary hold reports `Progressing=True` with reason `CanaryHeld` and **`Available=False`**, even when all requested groups are Ready and serving. Do not use `Available=False` alone as an outage alert during a hold. Monitor serving counts and application health alongside `MinimumReplicasAvailable`, accounting for pending demand; the replica floor does not check errors, latency, or model output.
 
-During a partial canary, serving capacity follows the demand the controller has admitted, not a queued Deferred request. Requesting zero does not make a still-required role optional; a queued increase from an admitted zero does not reactivate it yet. Status still exposes the latest requested counts so the queued change remains visible.
+During a partial canary, the **planner's floor** and the **role requirements used to count `availableReplicas`** follow admitted demand, not a queued Deferred request. Requesting zero does not make a still-required role optional; a queued increase from an admitted zero does not reactivate it yet.
+
+However, `minAvailableReplicas` and `MinimumReplicasAvailable` still use the latest **requested** demand. For example, a Deferred request from 4 to 8 groups with `maxUnavailable: 0` leaves 4 serving groups but raises the reported minimum to 8. The condition becomes False without any loss of serving capacity; do not treat this queued increase alone as an outage.
 
 Each entry in `status.roleStatuses` (and its `subRoleStatuses`) shows the numbers behind it:
 
-- `minAvailableReplicas` is the floor, `desired - maxUnavailable` per slice, totalled across slices. It is unset while the role's target is unknown, and the condition is then `Unknown`, unless another role is already below its floor, which makes it `False`.
+- `minAvailableReplicas` is the requested-demand floor, `desired - maxUnavailable` per slice, totalled across slices. It is unset while the role's target is unknown, and the condition is then `Unknown`, unless another role is already below its floor, which makes it `False`.
 - `availableReplicas` counts Ready groups that can actually serve: those in a revision of a slice where **every required role** has a Ready group. A Ready Prefill group in the old revision does not count without a Ready old Decode, even when new Decode groups are Ready.
 
 For example, with `maxUnavailable: 1`, a 4-group Decode role being replaced reports `minAvailableReplicas: 3`. While three old groups still serve, `MinimumReplicasAvailable` stays True; if one more is lost before its replacement is Ready, it becomes False and names the role, for example `decode (2/3)`.
