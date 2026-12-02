@@ -4052,6 +4052,73 @@ func TestPlainScaleDownWithDegradedGroupsConverges(t *testing.T) {
 	})
 }
 
+// TestPlainScaleDownWithDegradedGroupsAndSurgeConverges covers the same scale-down
+// with a surge budget. A Degraded group never becomes Ready, so with no active
+// rollout it must not keep a surge replica. During a rollout it still does.
+func TestPlainScaleDownWithDegradedGroupsAndSurgeConverges(t *testing.T) {
+	ctx := context.Background()
+	newObjs := func(lws *leaderworkerset.LeaderWorkerSet, count int, size int32, terminating bool) []client.Object {
+		var objs []client.Object
+		for i := range count {
+			pod := lwsStatusLeaderPod(lws, i, "rev-1", i >= 2)
+			if i < 2 {
+				if pod.Annotations == nil {
+					pod.Annotations = map[string]string{}
+				}
+				pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] = "true"
+				if terminating {
+					// In a cluster the exhausted leader is terminating, held by
+					// the group cleanup finalizer until the group is recovered.
+					pod.Finalizers = append(pod.Finalizers, "test/hold")
+					pod.DeletionTimestamp = ptr.To(metav1.Now())
+				}
+			}
+			objs = append(objs, pod)
+			if size > 1 {
+				objs = append(objs, lwsStatusWorkerSts(lws, i, "rev-1", true))
+			}
+		}
+		return objs
+	}
+	// Ordinals 0 and 1 are Degraded, the others Ready. Scale 6 -> 4.
+	for _, tc := range []struct {
+		name                     string
+		maxUnavailable, maxSurge int32
+		stsReplicas              int32
+		annotations              map[string]string
+		wantReplicas             int32
+	}{
+		{name: "scale-down pass, maxUnavailable 1", maxUnavailable: 1, maxSurge: 1, stsReplicas: 6, annotations: map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"}, wantReplicas: 4},
+		{name: "surplus ordinal, maxUnavailable 1", maxUnavailable: 1, maxSurge: 1, stsReplicas: 5, annotations: map[string]string{leaderworkerset.ReplicasAnnotationKey: "4"}, wantReplicas: 4},
+		{name: "scale-down pass, maxUnavailable 0", maxSurge: 1, stsReplicas: 6, annotations: map[string]string{leaderworkerset.ReplicasAnnotationKey: "6"}, wantReplicas: 4},
+		{name: "surplus ordinal, maxUnavailable 0", maxSurge: 1, stsReplicas: 5, annotations: map[string]string{leaderworkerset.ReplicasAnnotationKey: "4"}, wantReplicas: 4},
+		// A recorded baseline marks an active rollout. Degraded groups still
+		// count as unavailable there, so the surge replica stays.
+		{name: "active rollout keeps the surge replica", maxSurge: 1, stsReplicas: 5, annotations: map[string]string{leaderworkerset.ReplicasAnnotationKey: "4", rolloutBaselineAnnotationKey: "4"}, wantReplicas: 5},
+	} {
+		for _, leader := range []string{"exhausted", "exhausted and terminating"} {
+			for _, size := range []int32{1, 2} {
+				t.Run(fmt.Sprintf("%s/%s leader/size %d", tc.name, leader, size), func(t *testing.T) {
+					lws := combinedRolloutLWS(4, intstr.FromInt32(tc.maxUnavailable), tc.maxSurge)
+					lws.Spec.LeaderWorkerTemplate.Size = ptr.To(size)
+					sts := combinedRolloutSts(lws, tc.stsReplicas, 0, tc.annotations)
+					r, _ := lwsStatusNewReconciler(t, newObjs(lws, int(tc.stsReplicas), size, leader != "exhausted")...)
+					plan, err := r.planRollingUpdate(ctx, lws, sts, "rev-1", false)
+					if err != nil {
+						t.Fatalf("planRollingUpdate() error = %v", err)
+					}
+					if plan.replicas != tc.wantReplicas {
+						t.Fatalf("replicas = %d, want %d", plan.replicas, tc.wantReplicas)
+					}
+					if _, active := tc.annotations[rolloutBaselineAnnotationKey]; !active && plan.baseline != nil {
+						t.Fatalf("baseline = %d, want nil", *plan.baseline)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestDegradedGroupsDoNotKeepRolloutBaseline verifies that a Degraded group
 // on the target revision does not keep a finished rollout active, even though
 // its leader is retained while terminating. A baseline kept for it would hold
