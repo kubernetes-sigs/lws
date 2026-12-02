@@ -77,7 +77,7 @@ var _ = BeforeSuite(func() {
 	testEnv = &envtest.Environment{
 		ControlPlane: envtest.ControlPlane{
 			APIServer: &envtest.APIServer{Args: []string{
-				"--feature-gates=GenericWorkload=true",
+				"--feature-gates=GenericWorkload=true,TopologyAwareWorkloadScheduling=true",
 				"--runtime-config=scheduling.k8s.io/v1beta1=true",
 			}},
 		},
