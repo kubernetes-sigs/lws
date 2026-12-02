@@ -1,0 +1,208 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package disaggregatedset
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
+
+	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
+)
+
+func TestZeroTargetReleaseStep(t *testing.T) {
+	cases := map[string]struct {
+		initial, target RoleReplicaState
+		config          []RollingUpdateConfig
+		wantKind        StepKind
+		wantPast        RoleReplicaState
+		wantNew         RoleReplicaState
+	}{
+		// kubernetes-sigs/lws#1292: y cannot surge and x cannot become
+		// unavailable, so neither moves without the release.
+		"peer without surge releases the zero-target role": {
+			initial: RoleReplicaState{1, 0}, target: RoleReplicaState{0, 2},
+			config:   []RollingUpdateConfig{{MaxSurge: 1}, {MaxUnavailable: 1}},
+			wantKind: ZeroTargetReleaseStep, wantPast: RoleReplicaState{0, 0}, wantNew: RoleReplicaState{0, 0},
+		},
+		"peer with surge grows first and the zero-target role stays": {
+			initial: RoleReplicaState{1, 0}, target: RoleReplicaState{0, 2},
+			config:   []RollingUpdateConfig{{MaxSurge: 1}, {MaxSurge: 1}},
+			wantKind: OrdinaryStep, wantPast: RoleReplicaState{1, 0}, wantNew: RoleReplicaState{0, 1},
+		},
+		// An External role under Deferred scale-down keeps a positive target.
+		"a role that keeps a target keeps its budget": {
+			initial: RoleReplicaState{1, 0}, target: RoleReplicaState{1, 2},
+			config:   []RollingUpdateConfig{{MaxSurge: 1}, {MaxUnavailable: 1}},
+			wantKind: OrdinaryStep, wantPast: RoleReplicaState{1, 0},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			state := newSimulationState(tc.initial, tc.target, tc.config)
+			step := ComputeNextStep(state)
+			if tc.wantNew == nil && step == nil {
+				return
+			}
+			require.NotNil(t, step)
+			assert.Equal(t, tc.wantKind, step.Kind)
+			assert.Equal(t, tc.wantPast, step.Past)
+			if tc.wantNew != nil {
+				assert.Equal(t, tc.wantNew, step.New)
+			}
+			require.NoError(t, validateUpdateStep(state, step))
+		})
+	}
+}
+
+func TestZeroTargetReleaseStepIsRejectedWhenOrdinaryProgressExists(t *testing.T) {
+	state := newSimulationState(RoleReplicaState{1, 0}, RoleReplicaState{0, 2}, []RollingUpdateConfig{{MaxSurge: 1}, {MaxSurge: 1}})
+	step := &UpdateStep{Past: RoleReplicaState{0, 0}, New: RoleReplicaState{0, 0}, Kind: ZeroTargetReleaseStep}
+	require.Error(t, validateUpdateStep(state, step))
+}
+
+// The reproducer from kubernetes-sigs/lws#1292 through the executor, with
+// native StatefulSet/ReplicaSet simulation and subrole assignment.
+func TestZeroTargetSubRoleRollout(t *testing.T) {
+	cases := map[string]struct {
+		ySurge, yUnavailable int
+		wantRelease          bool
+	}{
+		// y cannot surge, so x is released first with a Warning event.
+		"peer without surge": {ySurge: 0, yUnavailable: 1, wantRelease: true},
+		// y can surge, so x keeps serving until y is Ready.
+		"peer with surge": {ySurge: 1, yUnavailable: 0, wantRelease: false},
+	}
+	for name, tc := range cases {
+		for _, identity := range []leaderworkersetv1.GroupIdentityType{leaderworkersetv1.GroupIdentityOrdinal, leaderworkersetv1.GroupIdentityHash} {
+			t.Run(name+"/"+string(identity), func(t *testing.T) {
+				old := newSubRoleFixtureForIdentity(t, identity, 0, "x")
+				target := old.withRevision("target")
+				old.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{{Name: "model", SubRoles: []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+					{Name: "x", Replicas: ptr.To[int32](0), MaxSurge: ptr.To(intstr.FromInt(1)), MaxUnavailable: ptr.To(intstr.FromInt(0))},
+					{Name: "y", Replicas: ptr.To[int32](2), MaxSurge: ptr.To(intstr.FromInt(tc.ySurge)), MaxUnavailable: ptr.To(intstr.FromInt(tc.yUnavailable))},
+				}}}
+				old.ds.Spec.Roles[0].Spec.GroupIdentity = identity
+				executor := newTestExecutor(old.manager.client)
+				executor.LWSManager = old.manager
+				recorder := executor.Record.(*events.FakeRecorder)
+				desired := resolveDesiredReplicasByRole(old.ds, nil)
+				groups := func(f *subRoleFixture) int { return len(f.observe().Groups) }
+				complete, drainedBeforeGrowth := false, false
+				for i := 0; i < 24 && !complete; i++ {
+					var err error
+					_, complete, err = executor.reconcileExistingRollout(t.Context(), old.ds, 0,
+						disaggregatedsetutils.RevisionRolesList{old.revision("old")}, target.revision("target"), desired)
+					require.NoError(t, err)
+					old.native()
+					target.native()
+					drainedBeforeGrowth = drainedBeforeGrowth || groups(old)+groups(target) == 0
+					markZeroTargetGroupsReady(t, target)
+					target.sync()
+				}
+				require.True(t, complete)
+				assert.Equal(t, tc.wantRelease, drainedBeforeGrowth, "x drains before y has a group only when y cannot surge")
+				require.JSONEq(t, `{"x":0,"y":2}`, target.observe().LWS.Annotations[subRoleReplicasAnnotation])
+
+				emitted := ""
+				for len(recorder.Events) > 0 {
+					emitted += <-recorder.Events
+				}
+				assert.Equal(t, tc.wantRelease, strings.Contains(emitted, EventReasonZeroTargetRelease), emitted)
+				if tc.wantRelease {
+					assert.Contains(t, emitted, "model/x")
+				}
+			})
+		}
+	}
+}
+
+// Ordinary roles are planner leaves like sub-roles, so moving all groups from
+// one role to another without surge uses the same release.
+func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
+	createdAt := time.Now()
+	objects := revisionLWSObjects("old", [2]int32{1, 0}, [2]int32{1, 0}, [2]int32{1, 0}, createdAt)
+	objects = append(objects, revisionLWSObjects("new", [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
+	fakeClient := newTestClient(objects...)
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+
+	_, complete := reconcileExistingForTest(t, executor, ds, "new")
+	require.False(t, complete)
+	assertRevisionReplicas(t, fakeClient, "old", [2]int32{})
+	assertRevisionReplicas(t, fakeClient, "new", [2]int32{})
+	emitted := ""
+	for len(recorder.Events) > 0 {
+		emitted += <-recorder.Events
+	}
+	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
+	assert.Contains(t, emitted, testRoleNames()[0])
+
+	for tick := 0; tick < 12 && !complete; tick++ {
+		simulateAllReady(fakeClient)
+		_, complete = reconcileExistingForTest(t, executor, ds, "new")
+	}
+	require.True(t, complete)
+	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 2})
+}
+
+// Under Deferred scale-down an External role keeps its target Spec while old
+// capacity overlaps it, so its target is not 0 and maxUnavailable: 0 still
+// protects the old revision's last Ready group.
+func TestDeferredExternalRoleIsNotReleased(t *testing.T) {
+	createdAt := time.Now()
+	objects := revisionLWSObjects("old", [2]int32{1, 0}, [2]int32{1, 0}, [2]int32{1, 0}, createdAt)
+	objects = append(objects, revisionLWSObjects("new", [2]int32{1, 0}, [2]int32{}, [2]int32{1, 2}, createdAt.Add(time.Hour))...)
+	fakeClient := newTestClient(objects...)
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+	ds.Spec.Roles[0].Scaling = &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}
+
+	_, complete := reconcileExistingForTest(t, executor, ds, "new")
+	require.False(t, complete)
+	assert.EqualValues(t, 1, getTestLWSReplicas(fakeClient, testNamespace, "test-0-old-"+testRoleNames()[0]))
+	emitted := ""
+	for len(recorder.Events) > 0 {
+		emitted += <-recorder.Events
+	}
+	assert.NotContains(t, emitted, EventReasonZeroTargetRelease)
+}
+
+func markZeroTargetGroupsReady(t *testing.T, f *subRoleFixture) {
+	t.Helper()
+	for _, group := range f.observe().Groups {
+		for _, pod := range group.Pods {
+			if pod.Spec.NodeName == "" {
+				pod.Spec.NodeName = "node"
+				require.NoError(t, f.manager.client.Update(t.Context(), pod))
+			}
+			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+			require.NoError(t, f.manager.client.Status().Update(t.Context(), pod))
+		}
+	}
+}

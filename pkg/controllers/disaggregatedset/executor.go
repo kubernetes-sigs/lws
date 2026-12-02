@@ -48,6 +48,7 @@ const (
 	EventReasonScalingDown            = "ScalingDown"
 	EventReasonBootstrapSurge         = "BootstrapSurge"
 	EventReasonAvailabilityFallback   = "AvailabilityFallback"
+	EventReasonZeroTargetRelease      = "ZeroTargetRelease"
 	EventReasonRevisionDrainBlocked   = "RevisionDrainBlocked"
 	EventReasonCanaryHeld             = "CanaryHeld"
 	EventReasonInitialReplicasMissing = "InitialReplicasMissing"
@@ -455,7 +456,7 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		}
 		// Remember the first emergency step, but prefer ordinary progress from
 		// any candidate before exceeding a configured surge ceiling.
-		if step.Kind == BootstrapSurgeStep {
+		if emergencyStep(step) {
 			if selectedStep == nil {
 				selectedRevision, selectedState, selectedStep = candidate, state, step
 			}
@@ -464,7 +465,7 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		// Keep looking for an ordinary old drain before reducing the target.
 		// A safe target reduction still beats an emergency bootstrap step.
 		if targetRevisionScalesDown(state, step) {
-			if selectedStep == nil || selectedStep.Kind == BootstrapSurgeStep {
+			if selectedStep == nil || emergencyStep(selectedStep) {
 				selectedRevision, selectedState, selectedStep = candidate, state, step
 			}
 			continue
@@ -494,6 +495,12 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		return candidate, state, step, nil
 	}
 	return selectedRevision, selectedState, nil, nil
+}
+
+// Emergency steps exceed a configured budget. Ordinary progress from any
+// candidate revision is preferred over them.
+func emergencyStep(step *UpdateStep) bool {
+	return step.Kind == BootstrapSurgeStep || step.Kind == ZeroTargetReleaseStep
 }
 
 func targetRevisionScalesDown(state RolloutState, step *UpdateStep) bool {
@@ -554,6 +561,11 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		if err := drain(); err != nil {
 			return err
 		}
+	}
+	if selectedStep.Kind == ZeroTargetReleaseStep {
+		roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep)
+		log.Info("Released a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Released one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and the rollout could not otherwise progress", roles, selectedRevision.Revision, slice)
 	}
 	if selectedStep.Kind == UnavailableFallbackStep {
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
@@ -1106,7 +1118,7 @@ func validateStepStructure(state RolloutState, step *UpdateStep) error {
 	if step == nil {
 		return fmt.Errorf("step is nil")
 	}
-	if step.Kind > TargetRebalanceStep {
+	if step.Kind > ZeroTargetReleaseStep {
 		return fmt.Errorf("unknown step kind %d", step.Kind)
 	}
 	if len(step.Past) != len(state.Config) || len(step.New) != len(state.Config) {
@@ -1138,7 +1150,17 @@ func (plan rolloutPlan) boundsForStep(step *UpdateStep) (rolloutSnapshot, RoleRe
 		return bootstrap, hardNewReplicaLimits(bootstrap), nil
 	}
 	if plan.bootstrapStep() != nil {
-		return snapshot, nil, fmt.Errorf("availability fallback used while bootstrap surge is available")
+		return snapshot, nil, fmt.Errorf("availability relaxed while bootstrap surge is available")
+	}
+	release := zeroTargetReleaseStep(snapshot)
+	if step.Kind == ZeroTargetReleaseStep {
+		if release == nil || !slices.Equal(step.Past, release.Past) || !slices.Equal(step.New, release.New) {
+			return snapshot, nil, fmt.Errorf("zero-target release does not match the bounded planner target")
+		}
+		return snapshotWithZeroTargetRelease(snapshot), limits, nil
+	}
+	if release != nil {
+		return snapshot, nil, fmt.Errorf("availability fallback used while a zero-target release is available")
 	}
 	fallback := snapshotWithUnavailableFallback(snapshot)
 	if !slices.Equal(step.Past, furthestOldTargets(fallback)) || !slices.Equal(step.New, snapshot.Target.SpecReplicas) {
@@ -1190,6 +1212,16 @@ func bootstrapSurgeRoleNames(roleNames []string, state RolloutState, step *Updat
 	roles := make([]string, 0, len(roleNames))
 	for i, name := range roleNames {
 		if step.New[i] > min(normalLimits[i], phaseTargets[i]) {
+			roles = append(roles, name)
+		}
+	}
+	return roles
+}
+
+func zeroTargetReleaseRoleNames(roleNames []string, state RolloutState, step *UpdateStep) []string {
+	roles := make([]string, 0, len(roleNames))
+	for i, name := range roleNames {
+		if state.Target.DesiredReplicas[i] == 0 && step.Past[i] < state.ActiveOld.SpecReplicas[i] {
 			roles = append(roles, name)
 		}
 	}
