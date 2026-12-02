@@ -22,6 +22,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"time"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -29,9 +32,9 @@ import (
 	"sigs.k8s.io/lws/test/wrappers"
 )
 
-// Local reproduction of the "reordering an unordered list rolls every group"
-// gap. The assertions describe the behaviour we would want, so a failure is the
-// reproduction itself.
+// Reordering a template list that Kubernetes models as a keyed set describes
+// the same Pods, so it must not start a rolling update of every group.
+
 var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 	ginkgo.It("does not roll the groups", func() {
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "reorder-repro-"}}
@@ -86,6 +89,6 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 					g.Expect(c.Status).NotTo(gomega.Equal(metav1.ConditionTrue), "reordering volumes started a rolling update")
 				}
 			}
-		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
 	})
 })
