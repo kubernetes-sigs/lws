@@ -38,9 +38,11 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
 
 		lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(2).Size(2).Obj()
-		lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Tolerations = []corev1.Toleration{
-			{Key: "a-taint", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
-			{Key: "b-taint", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+		// volumes carries patchMergeKey="name" in the core API, so Kubernetes
+		// itself treats it as a keyed set rather than an ordered sequence.
+		lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes = []corev1.Volume{
+			{Name: "a-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "b-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		}
 		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
 
@@ -59,14 +61,14 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 		revisionBefore := before.Labels[leaderworkerset.RevisionKey]
 		gomega.Expect(revisionBefore).NotTo(gomega.BeEmpty())
 
-		// Swap the two tolerations. Nothing about the desired Pods changes.
+		// Swap the two volumes. Nothing about the desired Pods changes.
 		gomega.Eventually(func() error {
 			var current leaderworkerset.LeaderWorkerSet
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
 				return err
 			}
-			t := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Tolerations
-			t[0], t[1] = t[1], t[0]
+			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
+			v[0], v[1] = v[1], v[0]
 			return k8sClient.Update(ctx, &current)
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 
@@ -75,13 +77,13 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 		gomega.Consistently(func(g gomega.Gomega) {
 			var after appsv1.StatefulSet
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &after)).To(gomega.Succeed())
-			g.Expect(after.Labels[leaderworkerset.RevisionKey]).To(gomega.Equal(revisionBefore), "reordering tolerations started a new revision")
+			g.Expect(after.Labels[leaderworkerset.RevisionKey]).To(gomega.Equal(revisionBefore), "reordering volumes started a new revision")
 
 			var current leaderworkerset.LeaderWorkerSet
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current)).To(gomega.Succeed())
 			for _, c := range current.Status.Conditions {
 				if c.Type == string(leaderworkerset.LeaderWorkerSetUpdateInProgress) {
-					g.Expect(c.Status).NotTo(gomega.Equal(metav1.ConditionTrue), "reordering tolerations started a rolling update")
+					g.Expect(c.Status).NotTo(gomega.Equal(metav1.ConditionTrue), "reordering volumes started a rolling update")
 				}
 			}
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
