@@ -45,6 +45,13 @@ footer {
   // Embedded SVGs follow the selected theme, including Light on a dark OS.
   :root[data-bs-theme="light"] { color-scheme: light; }
 
+  .td-content details {
+    margin-block: 1rem;
+    border-bottom: 1px solid var(--bs-border-color);
+    > summary { cursor: pointer; font-weight: 600; padding-block: .75rem; }
+    &[open] > summary { margin-bottom: .75rem; }
+  }
+
   // Keep documentation tables within the page as the viewport narrows.
   .td-content table:not(.td-initial) {
     display: table;

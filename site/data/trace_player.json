@@ -360,6 +360,31 @@
         "id": "gating",
         "title": "Revision gating with llm-d",
         "source": "/animations/gating.json"
+      },
+      {
+        "id": "canary-promotion",
+        "title": "Promote a canary from 0% to 100%",
+        "source": "/animations/canary-promotion.json"
+      },
+      {
+        "id": "canary-replacement",
+        "title": "Keep A while B rolls to C",
+        "source": "/animations/canary-replacement.json"
+      },
+      {
+        "id": "canary-deferred",
+        "title": "Deferred queues demand, not promotion",
+        "source": "/animations/canary-deferred.json"
+      },
+      {
+        "id": "canary-slices",
+        "title": "Canary complete slices",
+        "source": "/animations/canary-slices.json"
+      },
+      {
+        "id": "canary-scaling",
+        "title": "Scale both shares during a canary",
+        "source": "/animations/canary-scaling.json"
       }
     ]
   }
