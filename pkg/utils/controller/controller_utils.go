@@ -85,12 +85,12 @@ func GetPVCApplyConfiguration(lws *leaderworkerset.LeaderWorkerSet) []*coreapply
 		if pvc.Spec.VolumeMode != nil {
 			pvcSpecApplyConfig = pvcSpecApplyConfig.WithVolumeMode(*pvc.Spec.VolumeMode)
 		}
-		if pvc.Spec.Resources.Requests != nil || pvc.Spec.Resources.Limits != nil {
+		if len(pvc.Spec.Resources.Requests) > 0 || len(pvc.Spec.Resources.Limits) > 0 {
 			vrrApplyConfig := coreapplyv1.VolumeResourceRequirementsApplyConfiguration{}
-			if pvc.Spec.Resources.Requests != nil {
+			if len(pvc.Spec.Resources.Requests) > 0 {
 				vrrApplyConfig.Requests = &pvc.Spec.Resources.Requests
 			}
-			if pvc.Spec.Resources.Limits != nil {
+			if len(pvc.Spec.Resources.Limits) > 0 {
 				vrrApplyConfig.Limits = &pvc.Spec.Resources.Limits
 			}
 			pvcSpecApplyConfig = pvcSpecApplyConfig.WithResources(&vrrApplyConfig)

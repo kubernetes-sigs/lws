@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -199,7 +200,7 @@ func TestCanaryResizesBothRevisions(t *testing.T) {
 						_, err = newTestReconciler(c).reconcileCurrentRevision(t.Context(), ds, 0, "new", target, desired)
 						require.NoError(t, err)
 					} else {
-						_, complete, err := executor.reconcileExistingRollout(t.Context(), ds, old, *target, desired)
+						_, complete, err := executor.reconcileExistingRollout(t.Context(), ds, 0, old, *target, desired)
 						require.NoError(t, err)
 						require.NoError(t, newTestReconciler(c).cleanupDrainedLWS(t.Context(), ds, 0, "new", complete))
 					}
@@ -232,6 +233,7 @@ func TestCanaryResizesBothRevisions(t *testing.T) {
 						if oldCounts[i]+newCounts[i] > max(previous[i], desired[name]+1) {
 							require.Contains(t, emitted, EventReasonBootstrapSurge, "exceeding ordinary surge must use the existing explicit recovery")
 							require.Contains(t, emitted, name)
+							require.Contains(t, emitted, "for slice 0")
 							require.LessOrEqual(t, oldCounts[i]+newCounts[i], desired[name]+2, "at most one extra bootstrap group")
 						}
 					}
@@ -435,7 +437,7 @@ func TestCanaryRestrictionsAndRetiredHistory(t *testing.T) {
 				desired := map[string]int{"prefill": tc.desired}
 				inputs, err := executor.prepareRolloutInputs(t.Context(), ds, old, target, desired)
 				require.NoError(t, err)
-				result, handled, err := executor.reconcileCanaryRestoration(t.Context(), ds, old, target, desired, inputs)
+				result, handled, err := executor.reconcileCanaryRestoration(t.Context(), ds, 0, old, target, desired, inputs)
 				require.NoError(t, err)
 				require.Zero(t, result.RequeueAfter, "unchanged history waits for an object event")
 				require.Equal(t, tc.message != "", handled)
@@ -499,9 +501,9 @@ func TestCanaryExistingRolesCanResize(t *testing.T) {
 			}
 			assertRevisionReplicas(t, c, "old", tc.wantOld)
 			assertRevisionReplicas(t, c, "new", tc.wantNew)
-			statuses, _, _, err := executor.LWSManager.collectRoleStatuses(t.Context(), ds, testRoleNames(), "new", resolveDesiredReplicasByRole(ds, nil))
+			observed, err := executor.LWSManager.collectRoleStatuses(t.Context(), ds, testRoleNames(), "new", resolveDesiredReplicasByRole(ds, nil))
 			require.NoError(t, err)
-			for i, status := range statuses {
+			for i, status := range observed.roles {
 				require.Equal(t, tc.wantOld[i]+tc.wantNew[i], status.AvailableReplicas)
 			}
 			if tc.desired[0] == 1 {
@@ -656,7 +658,7 @@ func TestCanaryNativeGroupsAndSubRoles(t *testing.T) {
 						for range 80 {
 							// Retention relies on observed groups, not in-memory executor state.
 							executor = &RollingUpdateExecutor{LWSManager: f.manager, Record: &events.FakeRecorder{}}
-							_, _, err := executor.reconcileExistingRollout(t.Context(), f.ds, disaggutils.RevisionRolesList{old.revision("old")}, f.revision("model"), desired)
+							_, _, err := executor.reconcileExistingRollout(t.Context(), f.ds, 0, disaggutils.RevisionRolesList{old.revision("old")}, f.revision("model"), desired)
 							require.NoError(t, err)
 							settled = true
 							if dimension == disaggv1.CanaryDimensionGroups && phase.percent == 50 && phase.desired[0] == 1 {
@@ -767,7 +769,7 @@ func TestCanaryStableGrowthCountsEveryOldRevision(t *testing.T) {
 	executor := newTestExecutor(c)
 	inputs, err := executor.prepareRolloutInputs(t.Context(), ds, old, target, desired)
 	require.NoError(t, err)
-	_, handled, err := executor.reconcileCanaryRestoration(t.Context(), ds, old, target, desired, inputs)
+	_, handled, err := executor.reconcileCanaryRestoration(t.Context(), ds, 0, old, target, desired, inputs)
 	require.NoError(t, err)
 	require.True(t, handled)
 	for i, want := range []int32{6, 1} {
@@ -1077,7 +1079,7 @@ func TestCanaryMixedScalingAndRestart(t *testing.T) {
 		for range 100 {
 			old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "new")
 			require.NoError(t, err)
-			_, _, err = executor.reconcileExistingRollout(t.Context(), ds, old, *target, desired)
+			_, _, err = executor.reconcileExistingRollout(t.Context(), ds, 0, old, *target, desired)
 			require.NoError(t, err)
 			require.Empty(t, executor.canaryMessage)
 			settled = advanceCanaryReadiness(t, c, func(lws *leaderv1.LeaderWorkerSet) int32 {
@@ -1185,7 +1187,7 @@ func TestCanaryRestoresAnchorAcrossInterruptedRollouts(t *testing.T) {
 					for range 100 {
 						old, latest, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "2")
 						require.NoError(t, err)
-						_, _, err = executor.reconcileExistingRollout(t.Context(), ds, old, *latest, map[string]int{"prefill": desired[0], "decode": desired[1]})
+						_, _, err = executor.reconcileExistingRollout(t.Context(), ds, 0, old, *latest, map[string]int{"prefill": desired[0], "decode": desired[1]})
 						require.NoError(t, err)
 						ready := map[string]int{}
 						settled = advanceCanaryReadiness(t, c, func(lws *leaderv1.LeaderWorkerSet) int32 {
@@ -1543,12 +1545,15 @@ func TestCanaryRestorationReleasesUnschedulableBootstrapCapacity(t *testing.T) {
 				assertRevisionReplicas(t, c, "previous", [2]int32{1, 3})
 				assertRevisionReplicas(t, c, "stable", [2]int32{1, 2})
 			}
-			emitted := ""
+			var emittedEvents []string
 			for len(recorder.Events) > 0 {
-				emitted += <-recorder.Events
+				emittedEvents = append(emittedEvents, <-recorder.Events)
 			}
+			emitted := strings.Join(emittedEvents, "\n")
 			require.Equal(t, 1, strings.Count(emitted, EventReasonAvailabilityFallback))
 			require.Equal(t, 1, strings.Count(emitted, EventReasonBootstrapSurge))
+			require.Contains(t, emitted, "Created one bootstrap replica for roles [decode] while restoring the stable canary share for slice 0")
+			require.Contains(t, emitted, "Temporarily relaxed availability by at most one replica per role while retiring revision current for slice 0 to release excess bootstrap capacity for scheduler-unschedulable stable roles [prefill]")
 		})
 	}
 }
@@ -1574,4 +1579,126 @@ func TestCanaryMixedResizeCanDrainWhileBaselineLoads(t *testing.T) {
 			assertRevisionReplicas(t, c, "current", [2]int32{6, 1})
 		})
 	}
+}
+
+func TestCanaryRestorationEventsIncludeSliceIndex(t *testing.T) {
+	t.Parallel()
+
+	desired := [2]int32{1, 4}
+	ds := newTwoRoleTestDisaggregatedSet(desired, [2]int{1, 1}, [2]int{})
+	ds.Spec.Slices = ptr.To(int32(2))
+	setCanaryPercent(ds, 0)
+
+	var objects []client.Object
+	for slice := range 2 {
+		objects = append(objects, sliceRevisionLWSObjects(slice, "stable", [2]int32{1, 1}, [2]int32{0, 1}, desired, time.Unix(0, 0))...)
+		objects = append(objects, sliceRevisionLWSObjects(slice, "previous", [2]int32{1, 3}, [2]int32{1, 3}, desired, time.Unix(1, 0))...)
+		objects = append(objects, sliceRevisionLWSObjects(slice, "current", [2]int32{1, 1}, [2]int32{1, 1}, desired, time.Unix(2, 0))...)
+		pod := podWithSchedulingCondition(
+			corev1.PodPending,
+			corev1.ConditionFalse,
+			corev1.PodReasonUnschedulable,
+			metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)),
+		)
+		pod.Name = fmt.Sprintf("restoring-prefill-slice-%d", slice)
+		pod.Namespace = testNamespace
+		pod.Labels = map[string]string{leaderv1.SetNameLabelKey: fmt.Sprintf("test-%d-stable-prefill", slice)}
+		objects = append(objects, pod)
+	}
+
+	c := newTestClient(objects...)
+	executor := newTestExecutor(c)
+	recorder := executor.Record.(*events.FakeRecorder)
+	desiredByRole := resolveDesiredReplicasByRole(ds, nil)
+
+	for slice := range 2 {
+		// Reconcile twice: first triggers BootstrapSurge on decode, second triggers AvailabilityFallback on prefill.
+		for range 2 {
+			old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, slice, "current")
+			require.NoError(t, err)
+			require.NotNil(t, target)
+			_, complete, err := executor.ReconcileRevisionTransition(t.Context(), ds, slice, "current", old, target, desiredByRole)
+			require.NoError(t, err)
+			require.False(t, complete)
+		}
+
+		var emitted []string
+		for len(recorder.Events) > 0 {
+			emitted = append(emitted, <-recorder.Events)
+		}
+		joined := strings.Join(emitted, "\n")
+		require.Contains(t, joined, fmt.Sprintf("%s Created one bootstrap replica for roles [decode] while restoring the stable canary share for slice %d", EventReasonBootstrapSurge, slice))
+		require.Contains(t, joined, fmt.Sprintf("%s Temporarily relaxed availability by at most one replica per role while retiring revision current for slice %d to release excess bootstrap capacity for scheduler-unschedulable stable roles [prefill]", EventReasonAvailabilityFallback, slice))
+		if slice > 0 {
+			require.NotContains(t, joined, "for slice 0")
+		}
+	}
+}
+
+func TestCanaryRestorationEventsNotDeduplicatedAcrossSlices(t *testing.T) {
+	t.Parallel()
+
+	desired := [2]int32{1, 4}
+	ds := newTwoRoleTestDisaggregatedSet(desired, [2]int{1, 1}, [2]int{})
+	ds.Spec.Slices = ptr.To(int32(2))
+	setCanaryPercent(ds, 0)
+
+	var objects []client.Object
+	for slice := range 2 {
+		objects = append(objects, sliceRevisionLWSObjects(slice, "stable", [2]int32{1, 1}, [2]int32{0, 1}, desired, time.Unix(0, 0))...)
+		objects = append(objects, sliceRevisionLWSObjects(slice, "previous", [2]int32{1, 3}, [2]int32{1, 3}, desired, time.Unix(1, 0))...)
+		objects = append(objects, sliceRevisionLWSObjects(slice, "current", [2]int32{1, 1}, [2]int32{1, 1}, desired, time.Unix(2, 0))...)
+		pod := podWithSchedulingCondition(
+			corev1.PodPending,
+			corev1.ConditionFalse,
+			corev1.PodReasonUnschedulable,
+			metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)),
+		)
+		pod.Name = fmt.Sprintf("restoring-prefill-slice-%d", slice)
+		pod.Namespace = testNamespace
+		pod.Labels = map[string]string{leaderv1.SetNameLabelKey: fmt.Sprintf("test-%d-stable-prefill", slice)}
+		objects = append(objects, pod)
+	}
+
+	c := newTestClient(objects...)
+	executor := newTestExecutor(c)
+	recorder, sink := newTestEventBroadcaster(t, c.Scheme())
+	executor.Record = recorder
+	desiredByRole := resolveDesiredReplicasByRole(ds, nil)
+
+	for slice := range 2 {
+		for range 2 {
+			old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, slice, "current")
+			require.NoError(t, err)
+			require.NotNil(t, target)
+			_, complete, err := executor.ReconcileRevisionTransition(t.Context(), ds, slice, "current", old, target, desiredByRole)
+			require.NoError(t, err)
+			require.False(t, complete)
+		}
+	}
+
+	var bs0, bs1, af0, af1 *eventsv1.Event
+	var collapsed []*eventsv1.Event
+	sink.waitFor(t, "distinct canary restoration events for slices 0 and 1", func(created, patched []*eventsv1.Event) bool {
+		for _, ev := range patched {
+			if ev.Reason == EventReasonBootstrapSurge || ev.Reason == EventReasonAvailabilityFallback {
+				collapsed = append(collapsed, ev)
+				return true
+			}
+		}
+		bs0 = findCreatedEvent(created, EventReasonBootstrapSurge, "Bootstrap", "for slice 0")
+		bs1 = findCreatedEvent(created, EventReasonBootstrapSurge, "Bootstrap", "for slice 1")
+		af0 = findCreatedEvent(created, EventReasonAvailabilityFallback, "ReleaseCapacity", "for slice 0")
+		af1 = findCreatedEvent(created, EventReasonAvailabilityFallback, "ReleaseCapacity", "for slice 1")
+		return bs0 != nil && bs1 != nil && af0 != nil && af1 != nil
+	})
+	require.Empty(t, collapsed, "canary restoration events for distinct slices must not collapse into an EventSeries")
+	require.NotNil(t, bs0.Related)
+	require.NotNil(t, bs1.Related)
+	require.NotNil(t, af0.Related)
+	require.NotNil(t, af1.Related)
+	require.Equal(t, "test-0-stable-decode", bs0.Related.Name)
+	require.Equal(t, "test-1-stable-decode", bs1.Related.Name)
+	require.Equal(t, "test-0-current-prefill", af0.Related.Name)
+	require.Equal(t, "test-1-current-prefill", af1.Related.Name)
 }

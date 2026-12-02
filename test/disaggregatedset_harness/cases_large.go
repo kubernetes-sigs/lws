@@ -94,16 +94,26 @@ func largeRelease(l *Lab, s Snapshot, version string, targets Targets) {
 	}
 }
 
-func largeProgress(l *Lab, version string, targets, floors, ceilings Targets) Snapshot {
-	return l.Wait(version+" reaches Ready "+describe(targets)+"; next batch loading", func(s Snapshot) bool {
-		bounds(l, s, floors, ceilings, nil)
-		for r, n := range targets {
-			c := l.Count(s, version, r)
-			if c.Ready != n || c.Scheduled <= n || c.Scheduled != c.Spec {
-				return false
-			}
+func largeMidpointReady(l *Lab, s Snapshot, version string, targets, desired Targets) bool {
+	// Probes and child assignments settle asynchronously after readiness gates
+	// open. An extra Ready group is valid while both revisions stay in the
+	// midpoint band; exact equality can otherwise wait forever.
+	if !midpointVisible(l, s, desired) {
+		return false
+	}
+	for r, n := range targets {
+		c := l.Count(s, version, r)
+		if c.Ready < n || c.Scheduled <= c.Ready || c.Scheduled != c.Spec {
+			return false
 		}
-		return true
+	}
+	return true
+}
+
+func largeProgress(l *Lab, version string, targets, desired, floors, ceilings Targets) Snapshot {
+	return l.Wait(version+" has at least "+describe(targets)+" Ready; A serves and next batch loads", func(s Snapshot) bool {
+		bounds(l, s, floors, ceilings, nil)
+		return largeMidpointReady(l, s, version, targets, desired)
 	}, 480*time.Second, 3, func(s Snapshot) { largeRelease(l, s, version, targets) })
 }
 
@@ -245,8 +255,8 @@ func largeMixed(l *Lab, virtual, percentage bool, bootstrap *firstGroupBootstrap
 	}
 	l.Checkpoint("Start B; keep readiness closed until each batch is released.", "Change physical templates A → B; preserve rollout budgets.")
 	l.Update(Update{Version: "B", Ready: boolPtr(false)})
-	l.Checkpoint("Bring B halfway through startup; A serves and next B batch loads.", "Release exactly "+describe(progress)+" through readiness files.")
-	largeProgress(l, "B", progress, floors, ceilings)
+	l.Checkpoint("Bring B halfway through startup; A serves and next B batch loads.", "Aim for "+describe(progress)+" Ready through readiness files; keep both A and B in the midpoint band.")
+	largeProgress(l, "B", progress, desired, floors, ceilings)
 	midpoint := func(s Snapshot) bool { return bounds(l, s, floors, ceilings, nil) && midpointVisible(l, s, desired) }
 	state := l.Hold("Mid-rollout: substantial A and B both still Ready", 8, midpoint)
 	target := "B"

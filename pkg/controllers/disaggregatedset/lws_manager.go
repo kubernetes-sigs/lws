@@ -89,15 +89,83 @@ type replicaReadiness struct {
 // Child keys use LWS-name/child; ordinary keys retain the physical LWS name.
 type rolloutReadiness map[string]replicaReadiness
 
+type cachedLWSReadiness struct {
+	uid             types.UID
+	generation      int64
+	resourceVersion string
+	readiness       replicaReadiness
+	ordinary        bool
+}
+
+// cachedReadiness caches per-LWS readiness observations within a single
+// Reconcile pass so admitted canary slices do not re-observe unchanged LWS
+// objects after admitSlices already observed them.
+type cachedReadiness map[string]cachedLWSReadiness
+
+func (c cachedReadiness) record(old disaggregatedsetutils.RevisionRolesList, target *disaggregatedsetutils.RevisionRoles, observed rolloutReadiness) {
+	recordRev := func(rev disaggregatedsetutils.RevisionRoles) {
+		for _, lws := range rev.Roles {
+			if lws.ResourceVersion == "" || !lws.DeletionTimestamp.IsZero() {
+				continue
+			}
+			obs, ok := observed[lws.Name]
+			if !ok {
+				continue
+			}
+			c[lws.Name] = cachedLWSReadiness{
+				uid:             lws.UID,
+				generation:      lws.Generation,
+				resourceVersion: lws.ResourceVersion,
+				readiness:       obs,
+				ordinary:        lws.Annotations[subRoleReplicasAnnotation] == "",
+			}
+		}
+	}
+	for _, rev := range old {
+		recordRev(rev)
+	}
+	if target != nil {
+		recordRev(*target)
+	}
+}
+
+func (c cachedReadiness) observe(ctx context.Context, manager *LeaderWorkerSetManager, sets []*leaderworkersetv1.LeaderWorkerSet, requireOrdinary bool) (rolloutReadiness, error) {
+	if len(c) == 0 || len(sets) == 0 {
+		return manager.observeReadiness(ctx, sets)
+	}
+	result := make(rolloutReadiness, len(sets))
+	var misses []*leaderworkersetv1.LeaderWorkerSet
+	for _, lws := range sets {
+		entry, ok := c[lws.Name]
+		if ok && lws.ResourceVersion != "" && lws.DeletionTimestamp.IsZero() &&
+			entry.uid == lws.UID && entry.generation == lws.Generation &&
+			entry.resourceVersion == lws.ResourceVersion &&
+			(!requireOrdinary || entry.ordinary) {
+			result[lws.Name] = entry.readiness
+			continue
+		}
+		misses = append(misses, lws)
+	}
+	if len(misses) == 0 {
+		return result, nil
+	}
+	observed, err := manager.observeReadiness(ctx, misses)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(result, observed)
+	return result, nil
+}
+
 // Check each physical workload before assigning children or planning a slice.
-func (manager *LeaderWorkerSetManager) observeRolloutReadiness(ctx context.Context, old disaggregatedsetutils.RevisionRolesList, target disaggregatedsetutils.RevisionRoles) (rolloutReadiness, error) {
+func (manager *LeaderWorkerSetManager) observeRolloutReadiness(ctx context.Context, old disaggregatedsetutils.RevisionRolesList, target disaggregatedsetutils.RevisionRoles, cached cachedReadiness) (rolloutReadiness, error) {
 	var workloads []*leaderworkersetv1.LeaderWorkerSet
 	for _, revision := range append(slices.Clone(old), target) {
 		for _, lws := range revision.Roles {
 			workloads = append(workloads, lws)
 		}
 	}
-	return manager.observeReadiness(ctx, workloads)
+	return cached.observe(ctx, manager, workloads, false)
 }
 
 func (readiness rolloutReadiness) role(revision disaggregatedsetutils.RevisionRoles, name string) replicaReadiness {
@@ -131,6 +199,17 @@ func (manager *LeaderWorkerSetManager) collectRolloutObservations(
 	old disaggregatedsetutils.RevisionRolesList,
 	target disaggregatedsetutils.RevisionRoles,
 	desired map[string]int,
+) (rolloutReadiness, error) {
+	return manager.collectRolloutObservationsWithCache(ctx, ds, old, target, desired, nil)
+}
+
+func (manager *LeaderWorkerSetManager) collectRolloutObservationsWithCache(
+	ctx context.Context,
+	ds *disaggregatedsetv1.DisaggregatedSet,
+	old disaggregatedsetutils.RevisionRolesList,
+	target disaggregatedsetutils.RevisionRoles,
+	desired map[string]int,
+	cached cachedReadiness,
 ) (rolloutReadiness, error) {
 	revisions := append(slices.Clone(old), target)
 	pending := false
@@ -169,12 +248,69 @@ func (manager *LeaderWorkerSetManager) collectRolloutObservations(
 			ordinary = append(ordinary, lws)
 		}
 	}
-	observed, err := manager.observeReadiness(ctx, ordinary)
+	observed, err := cached.observe(ctx, manager, ordinary, true)
 	if err != nil {
 		return nil, err
 	}
 	maps.Copy(result, observed)
 	return result, nil
+}
+
+// observeSliceReadinessReadOnly observes readiness for a slice's revisions
+// without mutating any LWS metadata or Pod labels.
+func (manager *LeaderWorkerSetManager) observeSliceReadinessReadOnly(
+	ctx context.Context,
+	old disaggregatedsetutils.RevisionRolesList,
+	target *disaggregatedsetutils.RevisionRoles,
+) (rolloutReadiness, bool, bool, error) {
+	result := make(rolloutReadiness)
+	var ordinary []*leaderworkersetv1.LeaderWorkerSet
+	oldSubRolePlan, newSubRolePlan := false, false
+	revisions := slices.Clone(old)
+	if target != nil {
+		revisions = append(revisions, *target)
+	}
+	for i, revision := range revisions {
+		isTarget := target != nil && i == len(old)
+		for _, lws := range revision.Roles {
+			if lws.Annotations[subRolePlanAnnotation] != "" {
+				if isTarget {
+					newSubRolePlan = true
+				} else {
+					oldSubRolePlan = true
+				}
+			}
+			if lws.Annotations[subRoleReplicasAnnotation] == "" {
+				ordinary = append(ordinary, lws)
+				continue
+			}
+			issued, err := subRoleCounts(lws, subRoleReplicasAnnotation)
+			if err != nil {
+				return nil, oldSubRolePlan, newSubRolePlan, err
+			}
+			initial, err := subRoleCounts(lws, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey)
+			if err != nil {
+				return nil, oldSubRolePlan, newSubRolePlan, err
+			}
+			s, err := replicagroups.Observe(ctx, manager.reader, lws)
+			if err != nil {
+				return nil, oldSubRolePlan, newSubRolePlan, err
+			}
+			if s == nil || s.LWS.Generation != lws.Generation || !s.LWS.DeletionTimestamp.IsZero() {
+				return nil, oldSubRolePlan, newSubRolePlan, errReplicaGroupsPending
+			}
+			if manager.pending != nil && !s.DeletionsObserved() {
+				return nil, oldSubRolePlan, newSubRolePlan, errReplicaGroupsPending
+			}
+			observeSubRoleReadiness(&subRoleState{lws: lws, snapshot: s, issued: issued, initial: initial}, result)
+		}
+	}
+	observed, err := manager.observeReadiness(ctx, ordinary)
+	if err != nil {
+		return nil, oldSubRolePlan, newSubRolePlan, err
+	}
+	maps.Copy(result, observed)
+	return result, oldSubRolePlan, newSubRolePlan, nil
 }
 
 func observeSubRoleReadiness(state *subRoleState, observed rolloutReadiness) {
@@ -384,6 +520,9 @@ func (manager *LeaderWorkerSetManager) Create(
 		existing := &leaderworkersetv1.LeaderWorkerSet{}
 		if getErr := manager.reader.Get(ctx, types.NamespacedName{Name: lwsName, Namespace: disaggregatedSet.Namespace}, existing); getErr != nil {
 			if apierrors.IsNotFound(getErr) {
+				if manager.pending != nil && shouldRecordRolloutCreate(disaggregatedSet, slice) {
+					manager.pending.recordCreate(disaggregatedSet, slice, leaderWorkerSet)
+				}
 				return errReplicaGroupsPending
 			}
 			return fmt.Errorf("failed to get existing LeaderWorkerSet %s after create conflict: %w", lwsName, getErr)
@@ -393,16 +532,21 @@ func (manager *LeaderWorkerSetManager) Create(
 		}
 		return nil
 	}
-	if manager.pending != nil && leaderWorkerSet.UID != "" {
-		// This successful creation supplied a new UID: no previous leader
-		// could have left a conditional request against it. Skip takeover,
-		// but growth must still use the object read from the informer.
-		manager.pending.mu.Lock()
-		if manager.pending.initialized == nil {
-			manager.pending.initialized = make(map[types.UID]client.ObjectKey)
+	if manager.pending != nil {
+		if shouldRecordRolloutCreate(disaggregatedSet, slice) {
+			manager.pending.recordCreate(disaggregatedSet, slice, leaderWorkerSet)
 		}
-		manager.pending.initialized[leaderWorkerSet.UID] = client.ObjectKeyFromObject(disaggregatedSet)
-		manager.pending.mu.Unlock()
+		if leaderWorkerSet.UID != "" {
+			// This successful creation supplied a new UID: no previous leader
+			// could have left a conditional request against it. Skip takeover,
+			// but growth must still use the object read from the informer.
+			manager.pending.mu.Lock()
+			if manager.pending.initialized == nil {
+				manager.pending.initialized = make(map[types.UID]client.ObjectKey)
+			}
+			manager.pending.initialized[leaderWorkerSet.UID] = client.ObjectKeyFromObject(disaggregatedSet)
+			manager.pending.mu.Unlock()
+		}
 	}
 
 	log := logf.FromContext(ctx)
@@ -418,6 +562,14 @@ func (manager *LeaderWorkerSetManager) Scale(ctx context.Context, ds *disaggrega
 }
 
 func (manager *LeaderWorkerSetManager) scale(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, observed *leaderworkersetv1.LeaderWorkerSet, replicas int, strategy *leaderworkersetv1.RolloutStrategy) error {
+	return manager.scaleInternal(ctx, ds, observed, replicas, strategy, false)
+}
+
+func (manager *LeaderWorkerSetManager) scaleForRollout(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, observed *leaderworkersetv1.LeaderWorkerSet, replicas int, strategy *leaderworkersetv1.RolloutStrategy) error {
+	return manager.scaleInternal(ctx, ds, observed, replicas, strategy, true)
+}
+
+func (manager *LeaderWorkerSetManager) scaleInternal(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, observed *leaderworkersetv1.LeaderWorkerSet, replicas int, strategy *leaderworkersetv1.RolloutStrategy, rollout bool) error {
 	if strategy != nil && int(getLWSReplicas(observed)) == replicas {
 		candidate := observed.DeepCopy()
 		if !setRolloutStrategy(candidate, strategy) {
@@ -445,10 +597,49 @@ func (manager *LeaderWorkerSetManager) scale(ctx context.Context, ds *disaggrega
 		return nil
 	}
 	patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
-	if err := manager.mutate(ctx, leaderWorkerSet, false, func(ctx context.Context) error {
+	if err := manager.mutateWithRollout(ctx, leaderWorkerSet, false, rollout, func(ctx context.Context) error {
 		return manager.client.Patch(ctx, leaderWorkerSet, patch)
 	}); err != nil {
 		return fmt.Errorf("failed to scale LeaderWorkerSet %s: %w", name, err)
+	}
+
+	return nil
+}
+
+// scaleWaitingUnpartitioned scales an unpartitioned old-revision LWS on a
+// waiting slice, updating initial-replicas (and canary-admitted-replicas when
+// present) atomically with Spec.Replicas so admission never observes an
+// intermediate mismatch.
+func (manager *LeaderWorkerSetManager) scaleWaitingUnpartitioned(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, observed *leaderworkersetv1.LeaderWorkerSet, replicas int) error {
+	name := observed.Name
+	leaderWorkerSet := &leaderworkersetv1.LeaderWorkerSet{}
+	if err := manager.reader.Get(ctx, types.NamespacedName{Name: name, Namespace: ds.Namespace}, leaderWorkerSet); err != nil {
+		return fmt.Errorf("failed to get LeaderWorkerSet %s for waiting-slice scaling: %w", name, err)
+	}
+	if !metav1.IsControlledBy(leaderWorkerSet, ds) {
+		return fmt.Errorf("LeaderWorkerSet %s exists but is not controlled by DisaggregatedSet %s; refusing to scale it", name, ds.Name)
+	}
+	if leaderWorkerSet.UID != observed.UID || leaderWorkerSet.Generation != observed.Generation ||
+		getLWSReplicas(leaderWorkerSet) != getLWSReplicas(observed) || !leaderWorkerSet.DeletionTimestamp.IsZero() ||
+		leaderWorkerSet.Annotations[subRoleReplicasAnnotation] != "" {
+		return errReplicaGroupsPending
+	}
+
+	before := leaderWorkerSet.DeepCopy()
+	leaderWorkerSet.Spec.Replicas = ptr.To(int32(replicas))
+	setRolloutStrategy(leaderWorkerSet, nil)
+	setInitialReplicasAnnotation(leaderWorkerSet, replicas)
+	if leaderWorkerSet.Annotations[canaryDemandAnnotation] != "" {
+		setSubRoleJSON(leaderWorkerSet, canaryDemandAnnotation, map[string]int{"": replicas})
+	}
+	if equality.Semantic.DeepEqual(before.Spec, leaderWorkerSet.Spec) && maps.Equal(before.Annotations, leaderWorkerSet.Annotations) {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+	if err := manager.mutateWithRollout(ctx, leaderWorkerSet, false, false, func(ctx context.Context) error {
+		return manager.client.Patch(ctx, leaderWorkerSet, patch)
+	}); err != nil {
+		return fmt.Errorf("failed to scale waiting LeaderWorkerSet %s: %w", name, err)
 	}
 
 	return nil
@@ -807,6 +998,10 @@ func (manager *LeaderWorkerSetManager) UpdateInitialReplicas(
 }
 
 func (manager *LeaderWorkerSetManager) mutate(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, deleting bool, apply func(context.Context) error) error {
+	return manager.mutateWithRollout(ctx, lws, deleting, false, apply)
+}
+
+func (manager *LeaderWorkerSetManager) mutateWithRollout(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, deleting, rollout bool, apply func(context.Context) error) error {
 	if getLWSReplicas(lws) > 0 && strings.HasPrefix(lws.Annotations[observationReceiptAnnotation], unscaledReceiptPrefix) {
 		// End bootstrap in the same conditional write that first starts Pods,
 		// including callers without receipt tracking (e.g. unit-test clients).
@@ -817,7 +1012,7 @@ func (manager *LeaderWorkerSetManager) mutate(ctx context.Context, lws *leaderwo
 	}
 	// Classify after receipt tracking has handled the original API error. In
 	// particular, a timeout must keep its barrier until the outcome is observed.
-	return retryStaleWrite(manager.pending.mutate(ctx, lws, deleting, apply))
+	return retryStaleWrite(manager.pending.mutate(ctx, lws, deleting, rollout, apply))
 }
 
 // prepareSlice invalidates conditional LWS requests left in flight by a previous
@@ -875,14 +1070,32 @@ func isUnscaledCreation(lws *leaderworkersetv1.LeaderWorkerSet) bool {
 
 // pendingWrites remembers conditional mutations until the informer observes them.
 // Every such write in a slice must be observed before its next rollout step.
-// Creation is untracked because new LWS objects always start at zero replicas.
+// Unobserved rollout creations are also tracked so slice concurrency admission
+// cannot over-admit past maxConcurrentSlices while the informer catches up.
 type pendingWrites struct {
 	client.Reader
-	mu     sync.Mutex
-	writes map[client.ObjectKey]*pendingWrite
+	mu          sync.Mutex
+	writes      map[client.ObjectKey]*pendingWrite
+	nextSeq     uint64
+	observedSeq map[types.UID]observedWatermark
+	// Unobserved creations recorded for slice concurrency admission.
+	creates map[client.ObjectKey]*pendingCreate
 	// UIDs created here or whose writes were observed; restart repeats takeover.
 	// The parent key allows cleanup when a DisaggregatedSet disappears.
 	initialized map[types.UID]client.ObjectKey
+}
+
+type observedWatermark struct {
+	parent client.ObjectKey
+	seq    uint64
+}
+
+type pendingCreate struct {
+	owner  types.UID
+	parent client.ObjectKey
+	slice  string
+	uid    types.UID
+	seq    uint64
 }
 
 type pendingWrite struct {
@@ -892,6 +1105,8 @@ type pendingWrite struct {
 	uid     types.UID
 	receipt string
 	deleted bool
+	rollout bool
+	seq     uint64
 	// Version read from this informer and used as the mutation precondition.
 	baseVersion string
 	// Replaying the same conditional mutation resolves an ambiguous transport
@@ -899,13 +1114,190 @@ type pendingWrite struct {
 	retry func(context.Context) error
 }
 
-func (o *pendingWrites) mutate(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, deleting bool, apply func(context.Context) error) error {
+func isCreateObserved(created pendingCreate, lws *leaderworkersetv1.LeaderWorkerSet) bool {
+	return created.uid == "" || lws.UID == created.uid || lws.DeletionTimestamp.IsZero()
+}
+
+func (o *pendingWrites) advanceObservedLocked(owner types.UID, parent client.ObjectKey, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	if o.observedSeq == nil {
+		o.observedSeq = make(map[types.UID]observedWatermark)
+	}
+	if current := o.observedSeq[owner]; seq > current.seq {
+		o.observedSeq[owner] = observedWatermark{parent: parent, seq: seq}
+	}
+}
+
+func (o *pendingWrites) recordCreate(ds *disaggregatedsetv1.DisaggregatedSet, slice int, lws *leaderworkersetv1.LeaderWorkerSet) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.creates == nil {
+		o.creates = make(map[client.ObjectKey]*pendingCreate)
+	}
+	o.nextSeq++
+	o.creates[client.ObjectKeyFromObject(lws)] = &pendingCreate{
+		owner:  ds.UID,
+		parent: client.ObjectKeyFromObject(ds),
+		slice:  strconv.Itoa(slice),
+		uid:    lws.UID,
+		seq:    o.nextSeq,
+	}
+}
+
+// observeEvent records that the LWS informer processed an add, update, or
+// delete event (including tombstones) for lws. When a child is created and
+// externally deleted before the next Reconcile runs, the watch notification
+// clears its pending-create reservation without an uncached API-server read.
+func (o *pendingWrites) observeEvent(lws *leaderworkersetv1.LeaderWorkerSet) {
+	if lws == nil {
+		return
+	}
+	key := client.ObjectKeyFromObject(lws)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	current := o.creates[key]
+	if current == nil {
+		return
+	}
+	if current.uid != "" && lws.UID != current.uid {
+		return
+	}
+	o.advanceObservedLocked(current.owner, current.parent, current.seq)
+	delete(o.creates, key)
+}
+
+// pendingRolloutSlices returns the set of slice labels that still have an
+// unobserved rollout creation or rollout scale mutation waiting to enter the
+// informer cache. Acquires the ledger mutex once per reconcile rather than per
+// slice.
+func (o *pendingWrites) pendingRolloutSlices(ctx context.Context, owner types.UID) sets.Set[string] {
+	o.mu.Lock()
+	watermark := o.observedSeq[owner].seq
+	parent := o.observedSeq[owner].parent
+	var creates map[client.ObjectKey]pendingCreate
+	for key, created := range o.creates {
+		if created.owner == owner {
+			if creates == nil {
+				creates = make(map[client.ObjectKey]pendingCreate)
+			}
+			creates[key] = *created
+		}
+	}
+	var writes map[client.ObjectKey]pendingWrite
+	for key, written := range o.writes {
+		if written.owner == owner && written.rollout {
+			if writes == nil {
+				writes = make(map[client.ObjectKey]pendingWrite)
+			}
+			writes[key] = *written
+		}
+	}
+	o.mu.Unlock()
+
+	if len(creates) == 0 && len(writes) == 0 {
+		return nil
+	}
+
+	pending := sets.New[string]()
+	var resolvedCreates map[client.ObjectKey]pendingCreate
+	var notFoundCreates map[client.ObjectKey]pendingCreate
+	markResolved := func(key client.ObjectKey, created pendingCreate) {
+		if resolvedCreates == nil {
+			resolvedCreates = make(map[client.ObjectKey]pendingCreate)
+		}
+		resolvedCreates[key] = created
+	}
+
+	for key, created := range creates {
+		if o.Reader == nil {
+			pending.Insert(created.slice)
+			continue
+		}
+		lws := &leaderworkersetv1.LeaderWorkerSet{}
+		err := o.Get(ctx, key, lws)
+		if err == nil && isCreateObserved(created, lws) {
+			markResolved(key, created)
+			if created.seq > watermark {
+				watermark = created.seq
+				parent = created.parent
+			}
+			continue
+		}
+		if apierrors.IsNotFound(err) {
+			if notFoundCreates == nil {
+				notFoundCreates = make(map[client.ObjectKey]pendingCreate)
+			}
+			notFoundCreates[key] = created
+			continue
+		}
+		pending.Insert(created.slice)
+	}
+
+	for key, written := range writes {
+		if o.Reader == nil {
+			pending.Insert(written.slice)
+			continue
+		}
+		lws := &leaderworkersetv1.LeaderWorkerSet{}
+		err := o.Get(ctx, key, lws)
+		if err != nil && !apierrors.IsNotFound(err) {
+			pending.Insert(written.slice)
+			continue
+		}
+		seen := apierrors.IsNotFound(err) || lws.UID != written.uid || !lws.DeletionTimestamp.IsZero()
+		receiptObserved := err == nil && !written.deleted && lws.DeletionTimestamp.IsZero() &&
+			lws.UID == written.uid && lws.Annotations[observationReceiptAnnotation] == written.receipt
+		if receiptObserved && written.seq > watermark {
+			watermark = written.seq
+			parent = written.parent
+		}
+		obsolete := written.retry != nil && written.baseVersion != "" && err == nil &&
+			lws.UID == written.uid && lws.ResourceVersion != written.baseVersion
+		if !seen && !receiptObserved && !obsolete {
+			pending.Insert(written.slice)
+		}
+	}
+
+	// Within a single DisaggregatedSet, reconciles are sequential and the LWS
+	// informer delivers events in etcd ResourceVersion order. Once a strictly
+	// later create or write receipt for this owner is observed, an earlier
+	// creation that still returns NotFound was already deleted.
+	for key, created := range notFoundCreates {
+		if created.seq < watermark {
+			markResolved(key, created)
+			continue
+		}
+		pending.Insert(created.slice)
+	}
+
+	if len(resolvedCreates) > 0 || watermark > 0 {
+		o.mu.Lock()
+		if watermark > 0 {
+			o.advanceObservedLocked(owner, parent, watermark)
+		}
+		for key, created := range resolvedCreates {
+			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
+				delete(o.creates, key)
+			}
+		}
+		o.mu.Unlock()
+	}
+	return pending
+}
+
+func (o *pendingWrites) mutate(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, deleting, rollout bool, apply func(context.Context) error) error {
 	owner := metav1.GetControllerOf(lws)
 	if owner == nil {
 		return errors.New("observed writes require a controller-owned LeaderWorkerSet")
 	}
 	key := client.ObjectKeyFromObject(lws)
 	o.mu.Lock()
+	// Any mutation or deletion acts on an already-observed LWS, so clear any
+	// pending-create entry for this key to avoid stale NotFound reservations
+	// after a subsequent deletion.
+	delete(o.creates, key)
 	previous, exists := o.writes[key]
 	var previousWrite pendingWrite
 	if exists {
@@ -920,7 +1312,7 @@ func (o *pendingWrites) mutate(ctx context.Context, lws *leaderworkersetv1.Leade
 	written := &pendingWrite{
 		owner: owner.UID, parent: client.ObjectKey{Namespace: lws.Namespace, Name: owner.Name},
 		slice: lws.Labels[disaggregatedsetv1.SliceLabelKey], uid: lws.UID,
-		deleted: deleting, baseVersion: lws.ResourceVersion,
+		deleted: deleting, rollout: rollout, baseVersion: lws.ResourceVersion,
 	}
 	if !deleting {
 		if lws.Annotations == nil {
@@ -934,6 +1326,8 @@ func (o *pendingWrites) mutate(ctx context.Context, lws *leaderworkersetv1.Leade
 	}
 	// Record before the request, including when its outcome is not known.
 	o.mu.Lock()
+	o.nextSeq++
+	written.seq = o.nextSeq
 	o.writes[key] = written
 	o.mu.Unlock()
 	err := apply(ctx)
@@ -957,9 +1351,19 @@ func (o *pendingWrites) forget(parent client.ObjectKey) {
 			delete(o.writes, key)
 		}
 	}
+	for key, created := range o.creates {
+		if created.parent == parent {
+			delete(o.creates, key)
+		}
+	}
 	for uid, owner := range o.initialized {
 		if owner == parent {
 			delete(o.initialized, uid)
+		}
+	}
+	for owner, wm := range o.observedSeq {
+		if wm.parent == parent {
+			delete(o.observedSeq, owner)
 		}
 	}
 }
@@ -974,7 +1378,30 @@ func (o *pendingWrites) observed(ctx context.Context, owner types.UID, slice str
 			writes[key] = *written
 		}
 	}
+	var creates map[client.ObjectKey]pendingCreate
+	for key, created := range o.creates {
+		if created.owner == owner && (slice == "" || created.slice == slice) {
+			if creates == nil {
+				creates = make(map[client.ObjectKey]pendingCreate)
+			}
+			creates[key] = *created
+		}
+	}
 	o.mu.Unlock()
+	for key, created := range creates {
+		if o.Reader == nil {
+			continue
+		}
+		lws := &leaderworkersetv1.LeaderWorkerSet{}
+		if err := o.Get(ctx, key, lws); err == nil && isCreateObserved(created, lws) {
+			o.mu.Lock()
+			o.advanceObservedLocked(created.owner, created.parent, created.seq)
+			if current := o.creates[key]; current != nil && current.seq == created.seq && current.owner == created.owner {
+				delete(o.creates, key)
+			}
+			o.mu.Unlock()
+		}
+	}
 	for key, written := range writes {
 		if err := o.checkWrite(ctx, key, written); err != nil {
 			return err
@@ -1005,6 +1432,7 @@ func (o *pendingWrites) checkWrite(ctx context.Context, key client.ObjectKey, wr
 		if current := o.writes[key]; current != nil && current.receipt == written.receipt && current.uid == written.uid {
 			delete(o.writes, key)
 			if receiptObserved {
+				o.advanceObservedLocked(written.owner, written.parent, written.seq)
 				if o.initialized == nil {
 					o.initialized = make(map[types.UID]client.ObjectKey)
 				}

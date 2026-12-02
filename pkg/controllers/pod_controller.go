@@ -70,6 +70,7 @@ import (
 // PodReconciler reconciles a LeaderWorkerSet object
 type PodReconciler struct {
 	client.Client
+	apiReader         client.Reader // live LWS read after a restart-budget conflict, and the live leader check
 	Scheme            *runtime.Scheme
 	Record            events.EventRecorder
 	SchedulerProvider schedulerprovider.SchedulerProvider
@@ -303,7 +304,7 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 			pod.Name,
 			leaderworkerset.LeaderPodNameAnnotationKey)
 		log.Error(errors.New(errMsg), "validate leader's annotations")
-		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, errMsg)
+		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, "%s", errMsg)
 		return ctrl.Result{}, nil
 	}
 
@@ -493,12 +494,12 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		}
 		if err = r.Create(ctx, workerStatefulSet); err != nil {
 			if client.IgnoreAlreadyExists(err) != nil {
-				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to create worker statefulset for leader pod %s: %v", pod.Name, err))
+				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create worker statefulset for leader pod %s: %v", pod.Name, err)
 				return ctrl.Result{}, err
 			}
 			return backoffResult, nil
 		}
-		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeNormal, GroupsProgressing, Create, fmt.Sprintf("Created worker statefulset for leader pod %s", pod.Name))
+		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeNormal, GroupsProgressing, Create, "Created worker statefulset for leader pod %s", pod.Name)
 	} else {
 		recreated, err := r.recreateGroupSplitByUpgrade(ctx, &leaderWorkerSet, &pod, &workerSts)
 		if err != nil || recreated {
@@ -676,12 +677,12 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		}
 		// The LWS disappeared after the caller read it. Release any retained
 		// Pods and stop here; the stale LWS must not trigger group recreation.
-		if podutils.LeaderPod(pod) {
-			return true, ctrl.Result{}, r.removeGroupRestartBudgetFinalizersForGroup(ctx, &leader)
-		}
-		return true, ctrl.Result{}, r.removePodGroupRestartBudgetFinalizer(ctx, &pod)
+		return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 	}
 	leaderWorkerSet = freshLWS
+	if leaderWorkerSet.DeletionTimestamp != nil {
+		return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+	}
 	// if the leader pod is being deleted, we don't need to send deletion requests
 	if leader.DeletionTimestamp != nil {
 		return true, ctrl.Result{}, nil
@@ -732,58 +733,56 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 				// runs after the ownership checks so that pods of a replaced group do not
 				// report on the group that replaced them.
 				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, GroupUnschedulable, Update,
-					fmt.Sprintf("Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod))
+					"Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod)
 				return false, ctrl.Result{}, nil
 			}
 		}
 	}
-	// If a restart budget or backoff is configured, enforce it: any recreate-triggering
-	// failure contributes to the same counter.
-	var count int32
+	// A configured restart budget or backoff is evaluated and charged against
+	// the LWS for this decision. The cached fields gate the call so a default
+	// workload skips chargeGroupRestart and avoids a second cached
+	// LeaderWorkerSet read and annotation parse. When the informer observes
+	// that either field was enabled, the next reconcile enforces it. Any
+	// recreate-triggering failure contributes to the same counter.
 	// A previous reconcile may have persisted the charge but failed to delete
 	// the leader. Retry that deletion without charging, exhausting, or backing
 	// off this same failure again, even if the Pod cache still shows it alive.
 	if (maxGroupRestarts != nil || restartBackoff != nil) && !alreadyCharged {
-		var err error
-		count, err = r.getPersistedGroupRestartCount(&leaderWorkerSet, &leader)
+		charge, err := r.chargeGroupRestart(ctx, &leaderWorkerSet, &leader)
 		if err != nil {
-			return false, ctrl.Result{}, fmt.Errorf("reading persisted group restart count for %s: %w", leader.Name, err)
+			if apierrors.IsNotFound(err) {
+				return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+			}
+			return false, ctrl.Result{}, fmt.Errorf("updating group restart count for %s: %w", leader.Name, err)
 		}
-		if maxGroupRestarts != nil && count >= *maxGroupRestarts {
+		switch charge.action {
+		case groupRestartActionDeleting:
+			return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+		case groupRestartActionStaleLeader:
+			return true, ctrl.Result{}, nil
+		case groupRestartActionExhausted:
 			deleted, err := r.terminateExhaustedGroup(ctx, &leaderWorkerSet, &leader)
 			return deleted, ctrl.Result{}, err
-		}
-		if restartBackoff != nil {
-			delay := computeBackoffDelay(restartBackoff, count)
-			if !leader.CreationTimestamp.IsZero() {
-				elapsed := time.Since(leader.CreationTimestamp.Time)
-				if elapsed < delay {
-					requeueAfter := delay - elapsed
-					log.V(2).Info("Backing off group recreation", "leader", leader.Name, "requeueAfter", requeueAfter, "restartCount", count)
-					if leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] == "" {
-						patch := client.MergeFrom(leader.DeepCopy())
-						if leader.Annotations == nil {
-							leader.Annotations = make(map[string]string)
-						}
-						// Mark that a recreation decision has been made and is pending backoff.
-						// The annotation is cleaned up automatically when the leader pod is deleted during recreation.
-						leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] = time.Now().Format(time.RFC3339)
-						if err := r.Patch(ctx, &leader, patch); err != nil {
-							return false, ctrl.Result{}, err
-						}
-						r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupRestartBackoff, Update,
-							fmt.Sprintf("Backing off recreation of group %s for %v (restart count %d)",
-								leader.Labels[leaderworkerset.GroupIndexLabelKey], requeueAfter, count))
-						if r.counted.first("backoff", leader.UID) {
-							metrics.GroupRestartBackedOff(leaderWorkerSet.Namespace, leaderWorkerSet.Name)
-						}
-					}
-					return false, ctrl.Result{RequeueAfter: requeueAfter}, nil
+		case groupRestartActionBackoff:
+			log.V(2).Info("Backing off group recreation", "leader", leader.Name, "requeueAfter", charge.requeueAfter, "restartCount", charge.count)
+			if leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] == "" {
+				// Lock on resourceVersion so a same-name replacement Pod is never marked pending.
+				patch := client.MergeFromWithOptions(leader.DeepCopy(), client.MergeFromWithOptimisticLock{})
+				if leader.Annotations == nil {
+					leader.Annotations = make(map[string]string)
+				}
+				leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] = time.Now().Format(time.RFC3339)
+				if err := r.Patch(ctx, &leader, patch); err != nil {
+					return false, ctrl.Result{}, err
+				}
+				r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupRestartBackoff, Update,
+					"Backing off recreation of group %s for %v (restart count %d)",
+					leader.Labels[leaderworkerset.GroupIndexLabelKey], charge.requeueAfter, charge.count)
+				if r.counted.first("backoff", leader.UID) {
+					metrics.GroupRestartBackedOff(leaderWorkerSet.Namespace, leaderWorkerSet.Name)
 				}
 			}
-		}
-		if err := r.persistGroupRestartCount(ctx, &leaderWorkerSet, &leader, count+1); err != nil {
-			return false, ctrl.Result{}, fmt.Errorf("updating group restart count for %s: %w", leader.Name, err)
+			return false, ctrl.Result{RequeueAfter: charge.requeueAfter}, nil
 		}
 	}
 	deletionOpt := metav1.DeletePropagationForeground
@@ -792,7 +791,8 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		Preconditions:     &metav1.Preconditions{UID: &leader.UID},
 	}); err != nil {
 		// The cache can still show a leader that is gone or replaced. Never
-		// delete a same-name replacement on behalf of the previous group.
+		// delete a same-name replacement on behalf of the previous group, and
+		// retain any charge just persisted so a concurrent restart is not under-counted.
 		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			return false, ctrl.Result{}, err
 		}
@@ -887,35 +887,84 @@ func parseGroupRestartChargedLeaders(raw string) (map[string]string, error) {
 	return charged, nil
 }
 
-func (r *PodReconciler) getPersistedGroupRestartCount(lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) (int32, error) {
-	if lws.Annotations == nil {
-		return 0, nil
-	}
-	counts, err := parseGroupRestartCounts(lws.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey])
-	if err != nil {
-		return 0, err
-	}
-	return counts[groupRestartCountKey(leader)], nil
+type groupRestartChargeAction int
+
+const (
+	groupRestartActionCharge groupRestartChargeAction = iota
+	groupRestartActionExhausted
+	groupRestartActionBackoff
+	groupRestartActionDeleting
+	groupRestartActionStaleLeader
+)
+
+type groupRestartChargeResult struct {
+	action       groupRestartChargeAction
+	count        int32
+	requeueAfter time.Duration
 }
 
-func (r *PodReconciler) persistGroupRestartCount(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod, next int32) error {
-	// Note: When only restartBackoff is configured (without maxGroupRestarts),
-	// this counter increases with each recreation without an upper bound.
-	// This is expected; computeBackoffDelay caps exponentiation at maxBackoffExponent
-	// and returns capSeconds for higher counts.
-	key := client.ObjectKeyFromObject(lws)
-	countKey := groupRestartCountKey(leader)
-	token := chargedLeaderToken(leader.UID)
-	return mutateGroupRestartCounts(ctx, r.Client, key, func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
-		// A retry may observe a newer count written by another reconcile. Never
-		// overwrite it with a value computed from a stale LWS object.
-		if uid, found := charged[countKey]; (found && uid == token) || counts[countKey] >= next {
+func (r *PodReconciler) liveReader() client.Reader {
+	if r.apiReader != nil {
+		return r.apiReader
+	}
+	return r.Client
+}
+
+// chargeGroupRestart evaluates maxGroupRestarts and restartBackoff inside the
+// conflict-retry loop and records a new charge after liveReader confirms leader
+// is still the live Pod. The LeaderWorkerSet is read from the cached client
+// first; only a conflict retries through liveReader, so a group waiting in
+// backoff does not GET the LWS from the API server on every worker update.
+func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) (groupRestartChargeResult, error) {
+	key, countKey, token := client.ObjectKeyFromObject(lws), groupRestartCountKey(leader), chargedLeaderToken(leader.UID)
+	var result groupRestartChargeResult
+	err := mutateGroupRestartCountsWithReader(ctx, r.liveReader(), r.Client, key, func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
+		result = groupRestartChargeResult{action: groupRestartActionCharge}
+		if latest.DeletionTimestamp != nil {
+			result = groupRestartChargeResult{action: groupRestartActionDeleting}
 			return false, nil
 		}
-		counts[countKey] = next
-		charged[countKey] = token
+		maxGroupRestarts, restartBackoff := latest.Spec.LeaderWorkerTemplate.MaxGroupRestarts, latest.Spec.LeaderWorkerTemplate.RestartBackoff
+		if (maxGroupRestarts == nil && restartBackoff == nil) || charged[countKey] == token {
+			return false, nil
+		}
+		count := counts[countKey]
+		if maxGroupRestarts != nil && count >= *maxGroupRestarts {
+			result = groupRestartChargeResult{action: groupRestartActionExhausted}
+			return false, nil
+		}
+		if restartBackoff != nil && !leader.CreationTimestamp.IsZero() {
+			if rem := computeBackoffDelay(restartBackoff, count) - time.Since(leader.CreationTimestamp.Time); rem > 0 {
+				result = groupRestartChargeResult{action: groupRestartActionBackoff, count: count, requeueAfter: rem}
+				return false, nil
+			}
+		}
+		var liveLeader corev1.Pod
+		err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(leader), &liveLeader)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		if apierrors.IsNotFound(err) || liveLeader.UID != leader.UID || liveLeader.DeletionTimestamp != nil {
+			result.action = groupRestartActionStaleLeader
+			return false, nil
+		}
+		if liveLeader.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
+			// The cached leader can still lack this annotation and carry an older
+			// resourceVersion. terminateExhaustedGroup patches that object, so hand
+			// it the live Pod and let the optimistic lock match.
+			*leader = liveLeader
+			result = groupRestartChargeResult{action: groupRestartActionExhausted}
+			return false, nil
+		}
+		// Note: When only restartBackoff is configured (without maxGroupRestarts),
+		// this counter increases with each recreation without an upper bound.
+		// This is expected; computeBackoffDelay caps exponentiation at maxBackoffExponent
+		// and returns capSeconds for higher counts.
+		counts[countKey], charged[countKey] = count+1, token
+		result = groupRestartChargeResult{action: groupRestartActionCharge}
 		return true, nil
 	})
+	return result, err
 }
 
 func (r *PodReconciler) markGroupRestartBudgetExhausted(ctx context.Context, leader *corev1.Pod) error {
@@ -965,7 +1014,7 @@ func (r *PodReconciler) terminateExhaustedGroup(ctx context.Context, lws *leader
 		return true, nil
 	}
 	r.Record.Eventf(lws, leader, corev1.EventTypeWarning, "ReplicaRestartBudgetExceeded", Delete,
-		fmt.Sprintf("Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey]))
+		"Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey])
 	if r.counted.first("exhausted", leader.UID) {
 		metrics.GroupRestartBudgetExhausted(lws.Namespace, lws.Name)
 	}
@@ -1015,6 +1064,13 @@ func (r *PodReconciler) addGroupRestartBudgetFinalizers(ctx context.Context, lea
 		}
 	}
 	return nil
+}
+
+func (r *PodReconciler) releaseGroupRestartBudgetFinalizers(ctx context.Context, pod, leader *corev1.Pod) error {
+	if podutils.LeaderPod(*pod) {
+		return r.removeGroupRestartBudgetFinalizersForGroup(ctx, leader)
+	}
+	return r.removePodGroupRestartBudgetFinalizer(ctx, pod)
 }
 
 // removeGroupRestartBudgetFinalizersForGroup releases the retained Pods of an
@@ -1180,9 +1236,22 @@ func (r *PodReconciler) hashGroupLifecycleTeardownRequested(ctx context.Context,
 // counters, including on recovery, scale-down, and revision cleanup. Fetching
 // the LWS on every retry prevents concurrent group updates from losing keys.
 func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
+	return mutateGroupRestartCountsWithReader(ctx, c, c, key, mutate)
+}
+
+// mutateGroupRestartCountsWithReader reads the LeaderWorkerSet through c on
+// the first attempt and through retryReader after an optimistic-lock conflict.
+// Callers that have no live client pass c as retryReader.
+func mutateGroupRestartCountsWithReader(ctx context.Context, retryReader client.Reader, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
+	attempt := 0
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		reader := client.Reader(c)
+		if attempt > 0 {
+			reader = retryReader
+		}
+		attempt++
 		latest := &leaderworkerset.LeaderWorkerSet{}
-		if err := c.Get(ctx, key, latest); err != nil {
+		if err := reader.Get(ctx, key, latest); err != nil {
 			return err
 		}
 
@@ -1378,7 +1447,7 @@ func (r *PodReconciler) reconcileGroupReplacementGate(ctx context.Context, pod *
 			}
 			if rank == -1 || rank >= len(gated)-blockingGroups {
 				log.V(2).Info("Deferring group replacement until terminating groups are removed", "terminatingLeaders", blockingGroups, "gatedLeaders", len(gated))
-				r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, fmt.Sprintf("Leader pod %s waits for %d terminating group(s) to be removed before scheduling", pod.Name, blockingGroups))
+				r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, "Leader pod %s waits for %d terminating group(s) to be removed before scheduling", pod.Name, blockingGroups)
 				return false, nil
 			}
 		}
@@ -1398,7 +1467,7 @@ func (r *PodReconciler) reconcileGroupReplacementGate(ctx context.Context, pod *
 				for _, p := range pods.Items {
 					if p.UID != pod.UID && p.Labels[leaderworkerset.GroupIndexLabelKey] == groupIndex {
 						log.V(2).Info("Deferring group replacement until previous ordinal pods are removed", "groupIndex", groupIndex, "blockingPod", p.Name)
-						r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, fmt.Sprintf("Leader pod %s waits for previous group %s pods to be removed before scheduling", pod.Name, groupIndex))
+						r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementDeferred, Update, "Leader pod %s waits for previous group %s pods to be removed before scheduling", pod.Name, groupIndex)
 						return false, nil
 					}
 				}
@@ -1419,7 +1488,7 @@ func (r *PodReconciler) reconcileGroupReplacementGate(ctx context.Context, pod *
 		return false, err
 	}
 	*pod = *newPod
-	r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementAdmitted, Update, fmt.Sprintf("Leader pod %s admitted for scheduling", pod.Name))
+	r.Record.Eventf(lws, pod, corev1.EventTypeNormal, GroupReplacementAdmitted, Update, "Leader pod %s admitted for scheduling", pod.Name)
 	return true, nil
 }
 
@@ -1876,6 +1945,9 @@ func constructWorkerStatefulSetApplyConfiguration(leaderPod corev1.Pod, lws lead
 }
 
 func (r *PodReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.apiReader == nil {
+		r.apiReader = mgr.GetAPIReader()
+	}
 	return builder.TypedControllerManagedBy[podReconcileRequest](mgr).
 		Named("pod").
 		Watches(&corev1.Pod{}, podEventHandler()).

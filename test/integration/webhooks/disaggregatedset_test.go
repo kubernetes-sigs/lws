@@ -273,6 +273,57 @@ var _ = ginkgo.Describe("disaggregatedset zero-replica rollout validation", func
 	})
 })
 
+var _ = ginkgo.Describe("disaggregatedset maxConcurrentSlices validation", func() {
+	ginkgo.It("validates integer and percentage maxConcurrentSlices on create and update", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-ns-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+		base := func(name string) *disaggregatedset.DisaggregatedSet {
+			disagg := wrappers.BuildDisaggregatedSet(name, ns.Name).
+				Slices(5).
+				WithRole("prefill", 1, "nginx:1.14.2").
+				WithRole("decode", 1, "nginx:1.14.2").Obj()
+			for i := range disagg.Spec.Roles {
+				disagg.Spec.Roles[i].Spec.RolloutStrategy.Type = leaderworkerset.RollingUpdateStrategyType
+				disagg.Spec.Roles[i].Spec.StartupPolicy = leaderworkerset.LeaderCreatedStartupPolicy
+			}
+			return disagg
+		}
+
+		for _, invalid := range []intstr.IntOrString{
+			intstr.FromInt32(0),
+			intstr.FromInt32(-1),
+			intstr.FromString("0%"),
+			intstr.FromString("101%"),
+			intstr.FromString("abc"),
+		} {
+			ds := base("invalid-mcs")
+			ds.Spec.RolloutStrategy = &disaggregatedset.DisaggregatedSetRolloutStrategy{
+				MaxConcurrentSlices: ptr.To(invalid),
+			}
+			err := k8sClient.Create(ctx, ds, client.DryRunAll)
+			gomega.Expect(err).To(gomega.HaveOccurred(), "expected %v to be rejected", invalid)
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("maxConcurrentSlices"))
+		}
+
+		// Valid small percentage (rounds down to 0 on 5 slices; controller raises to 1).
+		ds := base("valid-mcs")
+		ds.Spec.RolloutStrategy = &disaggregatedset.DisaggregatedSetRolloutStrategy{
+			MaxConcurrentSlices: ptr.To(intstr.FromString("10%")),
+		}
+		gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.Succeed())
+
+		// Update to valid integer succeeds; update to 0% fails.
+		ds.Spec.RolloutStrategy.MaxConcurrentSlices = ptr.To(intstr.FromInt32(2))
+		gomega.Expect(k8sClient.Update(ctx, ds)).To(gomega.Succeed())
+
+		ds.Spec.RolloutStrategy.MaxConcurrentSlices = ptr.To(intstr.FromString("0%"))
+		err := k8sClient.Update(ctx, ds)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("maxConcurrentSlices"))
+	})
+})
+
 var _ = ginkgo.Describe("disaggregatedset External role rollout budgets", func() {
 	ginkgo.DescribeTable("validates budgets of roles with defaulted replicas",
 		func(external bool, maxUnavailable intstr.IntOrString, wantError string) {

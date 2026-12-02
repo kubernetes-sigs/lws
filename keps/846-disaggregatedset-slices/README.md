@@ -20,6 +20,12 @@ This KEP proposes adding a `slices` parameter to DisaggregatedSet that replicate
   - [Naming and Labels](#naming-and-labels)
   - [Slices Are Excluded From the Revision Hash](#slices-are-excluded-from-the-revision-hash)
   - [Per-Slice Reconciliation](#per-slice-reconciliation)
+  - [Cross-Slice Rollout Pacing](#cross-slice-rollout-pacing)
+    - [Validation and Resolution](#validation-and-resolution)
+    - [Stateless Slice Admission and Slot Release](#stateless-slice-admission-and-slot-release)
+    - [Waiting Slices, Scaling Policy, Sub-Roles, and ComputeDomain](#waiting-slices-scaling-policy-sub-roles-and-computedomain)
+    - [Dynamic Mid-Rollout Changes](#dynamic-mid-rollout-changes)
+    - [Composition with Canary Rollouts](#composition-with-canary-rollouts)
   - [Services](#services)
   - [Scale-Down](#scale-down)
   - [Backward Compatibility](#backward-compatibility)
@@ -152,6 +158,80 @@ All listing, creation, and rolling-update calls are scoped to the slice via the 
 
 Crucially, the **rolling-update planner is unchanged**. The N-dimensional algorithm ([KEP-766](/keps/766-DisaggregatedSet)) operates on the per-role replica vectors of a single slice; running it once per slice yields independent per-slice rollouts with no new algorithm. The controller aggregates the per-slice reconcile results (e.g. requeue) into a single result.
 
+### Cross-Slice Rollout Pacing
+
+By default, a template update rolls every slice in parallel. In a multi-slice `DisaggregatedSet`, parallel updates multiply surge capacity, unavailability, and blast radius across all slices.
+
+To pace rollouts across slices, `DisaggregatedSetRolloutStrategy` adds an optional `maxConcurrentSlices` field alongside `canary` ([KEP-1264](/keps/1264-DisaggregatedSet-Percentage-Canary)):
+
+```yaml
+spec:
+  slices: 4
+  rolloutStrategy:
+    maxConcurrentSlices: 2 # integer >= 1, or percentage "1%".."100%" of spec.slices
+```
+
+```go
+type DisaggregatedSetRolloutStrategy struct {
+    // Canary configures the new revision's requested share during a rollout.
+    // +optional
+    Canary *DisaggregatedSetCanary `json:"canary,omitempty"`
+
+    // MaxConcurrentSlices limits how many slices can roll out in parallel.
+    // Accepts an integer >= 1 or a percentage ("1%".."100%") of spec.slices,
+    // rounded down with a minimum of 1. Omitted means unlimited, rolling all
+    // slices in parallel.
+    // +optional
+    // +kubebuilder:validation:XIntOrString
+    MaxConcurrentSlices *intstr.IntOrString `json:"maxConcurrentSlices,omitempty"`
+}
+```
+
+#### Validation and Resolution
+
+- When `maxConcurrentSlices` is omitted, the controller rolls all slices in parallel.
+- The validating webhook rejects integers `<= 0`, `"0%"`, malformed percentage strings, and percentages above `100%`.
+- The webhook accepts valid non-zero percentages that round down to `0` for the current slice count.
+- The controller resolves a percentage against `spec.slices` with round-down division and raises results below `1` to `1`. For example, `"70%"` of 5 slices resolves to 3, and `"10%"` of 5 resolves to 1.
+- The revision hash excludes `maxConcurrentSlices`. Changing `maxConcurrentSlices` or `spec.slices` never starts a rollout.
+
+#### Stateless Slice Admission and Slot Release
+
+The controller derives slice admission from live cluster state on each reconcile without persisted bookkeeping.
+
+- Slices that are already mid-rollout keep their concurrency slots.
+- The controller admits waiting slices in ascending slice index order while active rolling slices remain below the limit.
+- Inside each admitted slice, per-role `maxSurge`, `maxUnavailable`, and cross-role coordination operate unchanged.
+- In a normal rollout, a slice releases its slot after old revisions reach 0 replicas, the target revision is Ready, and `cleanupDrainedLWS` marks old LWS objects for deletion.
+- Admission ignores terminating LWS objects (`DeletionTimestamp != nil`), so finalizers on drained objects do not block later slices.
+- The in-memory `pendingWrites` ledger tracks unobserved rollout creations and scale mutations so a stale informer cache cannot over-admit slices during rapid updates such as `v0 -> v1 -> v2`.
+
+#### Waiting Slices, Scaling Policy, Sub-Roles, and ComputeDomain
+
+Waiting slices stay on their existing revision until admission.
+
+- The controller does not create target-revision LWS objects or target-revision `ComputeDomain` objects for waiting slices. `CleanupDisaggregatedSetComputeDomains` also deletes stray unreferenced target-revision `ComputeDomain` objects on non-admitted slices.
+- When `spec.scalingPolicy.scaleUpDuringRollout` is `Immediate`, the controller applies replica increases to waiting slices on their old revision. When `scaleDownDuringRollout` is `Immediate`, it applies replica decreases on their old revision.
+- When either direction is `Deferred` (the default), the controller holds replica changes in that direction on waiting slices until admission. This prevents a combined template and replica edit from over-allocating the old template.
+- When the new revision changes the `subRoles` layout of a role, the controller freezes that role on waiting slices until admission. It skips `syncSubRoles` and scaling on the old LWS so running old-revision Pods keep their labels.
+
+#### Dynamic Mid-Rollout Changes
+
+- **Stuck slice:** A stuck slice keeps its slot. The controller does not trigger an automatic rollback.
+- **Revert:** When templates revert to an older revision, only slices that already started roll back. Waiting slices stay on that revision untouched.
+- **Newer revision mid-rollout:** Slices that are already mid-rollout keep their slots and target the newest revision. Slices that already finished rejoin the waiting queue.
+- **Changing `maxConcurrentSlices`:** Raising the limit admits more waiting slices immediately. Lowering the limit lets already-rolling slices finish without a pause.
+- **Adding or removing `spec.slices`:** New slices start directly at the target revision and do not consume a concurrency slot. Slice removal deletes removed slices directly.
+
+#### Composition with Canary Rollouts
+
+`canary` and `maxConcurrentSlices` are orthogonal. `canary` defines the target state for the current step, and `maxConcurrentSlices` limits how many slices move toward that state at once.
+
+During a partial canary (`percent < 100`), `cleanupDrainedLWS` retains `canary-stable` baseline LWS objects on settled slices. Admission therefore checks whether each slice has settled for the current step rather than checking only whether old and new LWS objects coexist. Set-wide `CanaryHeld` (`status.canary.settled: true`) stays false until every slice reaches the hold.
+
+- **`dimension: Slices`:** Starting a canary (for example, `percent: 25` on 8 slices with `maxConcurrentSlices: 1`) rolls selected slices `0` and `1` one at a time while slices `2..7` stay on the baseline. Promoting `25 -> 50` leaves slices `0` and `1` at zero slots and rolls slices `2` and `3` one at a time. Finalizing `50 -> 100` (or omitting `percent`) cleans up zero-replica `canary-stable` LWS objects on slices `0..3` without holding slots, then rolls slices `4..7` one at a time. Replacing `B -> C` while held, or rolling back to `A`, also paces affected slices by `maxConcurrentSlices`.
+- **`dimension: Groups`:** Initial rollout (`0 -> 25%`), promotion (`25 -> 50%`), finalization (`50 -> 100%`), `B -> C`, and rollback each move at most `maxConcurrentSlices` unsettled slices at once in ascending slice index order. Because all slices already hold both baseline and canary LWS objects on promotion and finalization steps, admission checks whether each slice has settled or is actively in transition.
+
 ### Services
 
 The controller originally created one headless Service per `(slice, revision, role)`, named `<ds>-<slice>-<revision>-<role>-prv`, with the slice in both the labels and the selector. Those Services have since been removed (see [KEP-766](/keps/766-DisaggregatedSet#service-orchestration)); a consumer that needs the same scoping selects Pods directly on the `disaggregatedset.x-k8s.io/{name,slice,role,revision}` labels, which keeps role-to-role pairing within a slice for in-domain KV-cache handoff.
@@ -211,6 +291,7 @@ During a rollout, a slice that is mid-transition holds two revisions at once (ol
 - 2026-06-10: Initial KEP draft.
 - 2026-06-10: Implementation submitted in [PR #873](https://github.com/kubernetes-sigs/lws/pull/873).
 - 2026-09-23: Removed the v0.10/v0.11 legacy-object adoption path for v1.0.0.
+- 2026-11-29: Amended with `spec.rolloutStrategy.maxConcurrentSlices` for cross-slice rollout pacing and KEP-1264 canary composition ([#1371](https://github.com/kubernetes-sigs/lws/issues/1371)).
 
 ## Drawbacks
 

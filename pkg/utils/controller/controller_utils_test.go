@@ -228,6 +228,44 @@ func TestGetPVCApplyConfiguration(t *testing.T) {
 			},
 		},
 		{
+			// Empty maps are left out, like omitted ones, so writing one does
+			// not change what is applied to the StatefulSets.
+			name: "Empty resource maps",
+			lws: wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+				VolumeClaimTemplates([]corev1.PersistentVolumeClaim{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "pvc1"},
+						Spec: corev1.PersistentVolumeClaimSpec{
+							AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+							Resources: corev1.VolumeResourceRequirements{
+								Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+								Limits:   corev1.ResourceList{},
+							},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "pvc2"},
+						Spec: corev1.PersistentVolumeClaimSpec{
+							AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+							Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{}, Limits: corev1.ResourceList{}},
+						},
+					},
+				}).Obj(),
+			expected: []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{
+				coreapplyv1.PersistentVolumeClaim("pvc1", "default").
+					WithSpec(coreapplyv1.PersistentVolumeClaimSpec().
+						WithAccessModes(corev1.ReadWriteOnce).
+						WithResources(&coreapplyv1.VolumeResourceRequirementsApplyConfiguration{
+							Requests: &corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+						}),
+					),
+				coreapplyv1.PersistentVolumeClaim("pvc2", "default").
+					WithSpec(coreapplyv1.PersistentVolumeClaimSpec().
+						WithAccessModes(corev1.ReadWriteOnce),
+					),
+			},
+		},
+		{
 			name:     "Nil LeaderWorkerSet",
 			lws:      nil,
 			expected: []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{},

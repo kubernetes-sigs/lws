@@ -32,11 +32,33 @@ Each slice operates as an independent rolling update domain:
 - When a pod template or image is updated, the controller rolls out updates across slices independently.
 - Each slice maintains a version-synchronized serving topology (e.g., prefill and decode are updated in lockstep within the slice).
 - Transient version differences between separate slices during a rollout do not break intra-slice KV cache transfer.
+- To limit how many slices roll out at once, set `spec.rolloutStrategy.maxConcurrentSlices`.
 
 ### 4. Zero-Downtime Scaling
 Modifying `spec.slices` is treated strictly as a scale operation:
 - **Scale-Up:** Adding a slice (e.g., increasing `slices` from 2 to 3) creates the new slice at the current active revision without restarting or modifying existing slices.
 - **Scale-Down:** Reducing `slices` deletes the highest-indexed slice and gracefully terminates its child LeaderWorkerSets.
+
+---
+
+## Pacing Rollouts Across Slices
+
+By default, a template update rolls all slices in parallel. Set `spec.rolloutStrategy.maxConcurrentSlices` to cap how many slices roll out at the same time:
+
+```yaml
+spec:
+  slices: 4
+  rolloutStrategy:
+    maxConcurrentSlices: 2 # integer >= 1, or percentage "1%".."100%" of spec.slices
+```
+
+- **Values:** Accept an integer of at least `1`, or a percentage from `"1%"` to `"100%"`. Omit the field to roll all slices in parallel.
+- **Percentage rounding:** The controller resolves percentages against `spec.slices` by rounding down with a minimum of `1`. For example, `"70%"` of 5 slices allows 3 concurrent slices, and `"10%"` of 5 allows 1.
+- **Ordered admission:** The controller admits waiting slices in ascending slice index order while active rolling slices remain below the limit. Slices already in progress keep their slots.
+- **Within-slice budgets:** Per-role `maxSurge`, `maxUnavailable`, and cross-role coordination operate unchanged inside each active slice.
+- **Waiting slices:** Waiting slices stay on the old revision without target-revision LeaderWorkerSet or `ComputeDomain` objects until admission. Replica changes follow `spec.scalingPolicy`. `Immediate` scales the old revision in that direction, and `Deferred` holds the change until admission. When the new revision changes the `subRoles` layout of a role, the controller freezes that role on waiting slices until admission.
+- **Dynamic changes:** Changing `maxConcurrentSlices` never starts a new rollout. Raising it admits more waiting slices immediately, and lowering it lets already-rolling slices finish without a pause. Adding new slices starts them directly on the target revision without consuming a rollout slot.
+- **Composition with `canary`:** `spec.rolloutStrategy.canary` defines the target state for the current step, and `maxConcurrentSlices` caps how many slices move toward that state at once. In both `Groups` and `Slices` dimensions, a slice releases its slot once it settles at the canary hold, and set-wide `CanaryHeld` waits until all slices settle.
 
 ---
 
@@ -58,3 +80,32 @@ Every child resource is labeled with:
 - `disaggregatedset.x-k8s.io/name`: Name of the parent DisaggregatedSet
 - `disaggregatedset.x-k8s.io/slice`: Slice index (`"0"`, `"1"`, ...)
 - `disaggregatedset.x-k8s.io/role`: Role name (`"prefill"`, `"decode"`)
+- `disaggregatedset.x-k8s.io/revision`: Revision hash of the resource
+
+---
+
+## Observing Slice Rollout Progress
+
+`DisaggregatedSet.status` exposes three scalar fields for slice rollout progress:
+
+- `status.targetRevision`: Revision hash computed from the desired templates.
+- `status.updatedSlices`: Number of slices where every current role has a live target-revision `LeaderWorkerSet` and no active old revision remains.
+- `status.updatingSlices`: Number of slices in mid-rollout.
+
+Slices outside those two counts (`spec.slices - status.updatedSlices - status.updatingSlices`) wait on an earlier revision or await initial creation.
+Replica readiness stays separate in `status.roleStatuses` and the `Available` condition.
+During a settled `Slices` canary, selected slices retain `canary-stable` baseline workloads at zero replicas and count in `status.updatedSlices`.
+
+Run `kubectl get disaggregatedset` (or `kubectl get dset`) to view slice progress:
+
+```bash
+kubectl get dset
+# NAME           SLICES   UPDATED   UPDATING   AVAILABLE   AGE
+# my-inference   4        2         1          False       10m
+
+kubectl get dset -o wide
+# NAME           SLICES   UPDATED   UPDATING   AVAILABLE   REVISION   AGE
+# my-inference   4        2         1          False       7f9b8c21   10m
+```
+
+Combine `status.targetRevision` with the `disaggregatedset.x-k8s.io/slice` and `disaggregatedset.x-k8s.io/revision` labels on child `LeaderWorkerSet` objects to inspect one slice.

@@ -402,7 +402,7 @@ revisions so HPA observes the serving fleet during a rolling update.</p>
 - [DisaggregatedSetSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetSpec)
 
 
-<p>DisaggregatedSetRolloutStrategy configures a set-wide canary hold.</p>
+<p>DisaggregatedSetRolloutStrategy configures set-wide rollout pacing and canary holds.</p>
 
 
 <table class="table">
@@ -415,6 +415,16 @@ revisions so HPA observes the serving fleet during a rolling update.</p>
 </td>
 <td>
    <p>Canary configures the new revision's requested share during a rollout.</p>
+</td>
+</tr>
+<tr><td><code>maxConcurrentSlices</code><br/>
+<a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/util/intstr#IntOrString"><code>k8s.io/apimachinery/pkg/util/intstr.IntOrString</code></a>
+</td>
+<td>
+   <p>MaxConcurrentSlices limits how many slices can roll out in parallel.
+Accepts an integer &gt;= 1 or a percentage (&quot;1%&quot;..&quot;100%&quot;) of spec.slices,
+rounded down with a minimum of 1. Omitted means unlimited, rolling all
+slices in parallel.</p>
 </td>
 </tr>
 </tbody>
@@ -576,6 +586,28 @@ created, so changing it takes effect on the next rollout.</p>
 </td>
 <td>
    <p>observedGeneration is the most recent generation observed for this DisaggregatedSet.</p>
+</td>
+</tr>
+<tr><td><code>targetRevision</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>TargetRevision identifies the revision computed from the desired templates.</p>
+</td>
+</tr>
+<tr><td><code>updatedSlices</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatedSlices counts slices where every current role has a live target-revision
+workload and no active old revision remains.</p>
+</td>
+</tr>
+<tr><td><code>updatingSlices</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatingSlices counts slices currently mid-rollout.</p>
 </td>
 </tr>
 <tr><td><code>roleStatuses</code><br/>

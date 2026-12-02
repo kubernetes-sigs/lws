@@ -290,7 +290,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// reconciles add no API calls.
 	if needsWorkerTemplateProbe(lws) && (leaderSts == nil || lwsUpdated) {
 		if err := r.dryRunWorkerTemplate(ctx, lws, targetRevisionKey); err != nil {
-			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to validate worker statefulset template for %s: %v", lws.Name, err))
+			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to validate worker statefulset template for %s: %v", lws.Name, err)
 			if apierrors.IsInvalid(err) {
 				r.recordInvalidTemplate(ctx, lws, err)
 			}
@@ -300,9 +300,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if err := r.applyLeaderStatefulSet(ctx, lws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
-			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to create leader statefulset %s: %v", lws.Name, err))
+			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader statefulset %s: %v", lws.Name, err)
 		} else {
-			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedUpdate, Update, fmt.Sprintf("Failed to update leader statefulset %s: %v", lws.Name, err))
+			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedUpdate, Update, "Failed to update leader statefulset %s: %v", lws.Name, err)
 		}
 		if apierrors.IsInvalid(err) {
 			r.recordInvalidTemplate(ctx, lws, err)
@@ -313,7 +313,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	var requeueDelete bool
 	if leaderSts == nil {
 		// An event is logged to track sts creation.
-		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsProgressing, Create, fmt.Sprintf("Created leader statefulset %s", lws.Name))
+		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsProgressing, Create, "Created leader statefulset %s", lws.Name)
 	} else if !lwsUpdated && partition < *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition {
 		// An event is logged to track update progress.
 		oldPartition := *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition
@@ -323,7 +323,11 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		} else {
 			updateMsg = fmt.Sprintf("Updating replicas %d to %d (inclusive)", partition, oldPartition-1)
 		}
-		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsUpdating, Update, "%s", updateMsg)
+		// Pass leaderSts as the related object: client-go/tools/events keys
+		// EventSeries without Note, so an immutable ControllerRevision collapses
+		// consecutive partition drops whenever lws.ResourceVersion is unchanged.
+		// leaderSts.ResourceVersion advances on every partition drop.
+		r.Record.Eventf(lws, leaderSts, corev1.EventTypeNormal, GroupsUpdating, Update, "%s", updateMsg)
 	} else if !lwsUpdated && plan.baseline != nil {
 		var err error
 		requeueDelete, err = r.deleteStaleOrdinalLeaders(ctx, lws, leaderSts, targetRevisionKey, partition, replicas, plan.floor)
@@ -334,7 +338,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if err := r.reconcileHeadlessServices(ctx, lws); err != nil {
 		log.Error(err, "Creating headless service.")
-		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to create headless service for error: %v", err))
+		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create headless service for error: %v", err)
 		return ctrl.Result{}, err
 	}
 
@@ -491,7 +495,7 @@ func (r *LeaderWorkerSetReconciler) refreshAfterSchedulingConditionConflict(ctx 
 
 func (r *LeaderWorkerSetReconciler) failWorkloadScheduling(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, reason string, reconcileErr error) error {
 	if r.Record != nil {
-		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, reason, "Reconcile", reconcileErr.Error())
+		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", reconcileErr.Error())
 	}
 	statusErr := r.updateWorkloadSchedulingCondition(ctx, lws, metav1.ConditionFalse, reason, reconcileErr.Error())
 	return errors.Join(reconcileErr, statusErr)
@@ -904,9 +908,9 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 
 	recordSurgeDeletionEvent := func(finalReplicas int32) {
 		if finalReplicas == stsReplicas-1 {
-			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, fmt.Sprintf("deleting surge replica %s-%d", lws.Name, finalReplicas))
+			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, "deleting surge replica %s-%d", lws.Name, finalReplicas)
 		} else if finalReplicas < stsReplicas {
-			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, fmt.Sprintf("deleting surge replicas from %s-%d to %s-%d", lws.Name, finalReplicas, lws.Name, stsReplicas-1))
+			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, "deleting surge replicas from %s-%d to %s-%d", lws.Name, finalReplicas, lws.Name, stsReplicas-1)
 		}
 	}
 
@@ -1056,7 +1060,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		if err := readStates(); err != nil {
 			return rollingUpdatePlan{}, err
 		}
-		lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas)
+		lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, rolloutActive)
 		targetReplicas := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
 		// The floor is a rollout guarantee. A plain scale-down with no active
 		// rollout retires excess ordinals as requested, even while some of the
@@ -1107,7 +1111,12 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 			requeue:   true,
 		}, nil
 	}
-	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas)
+	// A recorded baseline alone does not mean surge is still needed: once the
+	// partition reached the user partition and the groups at or above it are
+	// updated, surging for Degraded groups would add an ordinal on this pass
+	// and retire it on the next, after the baseline is cleared.
+	surgeActive := rolloutActive && (stsReplicas > lwsReplicas || rolloutBaselineActive(states, partition, userPartition, lwsReplicas))
+	lwsUnreadyReplicas := calculateLWSUnreadyReplicas(states, lwsReplicas, surgeActive)
 
 	// Case 5: Advance partition as far as the availability floor allows.
 	rawTarget := calculateRollingUpdateReplicas(lwsReplicas, int32(maxSurge), int32(maxUnavailable), lwsUnreadyReplicas)
@@ -1576,6 +1585,9 @@ type replicaState struct {
 	ready bool
 	// updated indicates whether both the leader pod and its worker statefulset (if any) are updated to the latest revision.
 	updated bool
+	// degraded indicates that the group exhausted its restart budget. It is
+	// never ready, and stays that way until someone intervenes.
+	degraded bool
 }
 
 func podGroupSize(pod *corev1.Pod, defaultSize int32) int {
@@ -1702,7 +1714,21 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 
 	for idx := int32(0); idx < stsReplicas; idx++ {
 		leaderPod := leaders[idx]
-		if leaderPod == nil || leaderPod.DeletionTimestamp != nil {
+		if leaderPod == nil {
+			continue
+		}
+		// An exhausted group is unready until it is recovered, and keeps its
+		// terminated leader under the cleanup finalizer, so it is recorded as
+		// Degraded before the terminating and worker checks. A leader that is
+		// not terminating yet keeps its revision as on the other paths.
+		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
+			states[idx] = replicaState{
+				degraded: true,
+				updated:  leaderPod.DeletionTimestamp == nil && leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+			}
+			continue
+		}
+		if leaderPod.DeletionTimestamp != nil {
 			continue
 		}
 		if _, pending := pendingUIDs[leaderPod.UID]; pending {
@@ -1713,8 +1739,7 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		if !leaderUpdated {
 			groupSize = podGroupSize(leaderPod, revisionSize)
 		}
-		leaderReady := leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" &&
-			podutils.PodRunningAndReady(*leaderPod)
+		leaderReady := podutils.PodRunningAndReady(*leaderPod)
 
 		if groupSize == 1 {
 			states[idx] = replicaState{
@@ -2283,9 +2308,16 @@ func allUpdatedAndReadyFrom(states []replicaState, from, to int32) bool {
 	return true
 }
 
-func calculateLWSUnreadyReplicas(states []replicaState, lwsReplicas int32) int32 {
+// calculateLWSUnreadyReplicas returns the desired replicas that are not ready
+// and updated, which surge replicas are kept for. Without an active rollout,
+// Degraded groups are left out: surge kept for them would never be released,
+// and a plain scale-down would stop above spec.replicas.
+func calculateLWSUnreadyReplicas(states []replicaState, lwsReplicas int32, rolloutActive bool) int32 {
 	var unreadyCount int32
 	for idx := int32(0); idx < lwsReplicas; idx++ {
+		if idx < int32(len(states)) && states[idx].degraded && !rolloutActive {
+			continue
+		}
 		if idx >= int32(len(states)) || !states[idx].ready || !states[idx].updated {
 			unreadyCount++
 		}
@@ -2382,8 +2414,8 @@ func (r *LeaderWorkerSetReconciler) getOrCreateRevision(ctx context.Context, rev
 	}
 	newRevision, err := revisionutils.CreateRevision(ctx, r.Client, revision)
 	if err == nil {
-		message := fmt.Sprintf("Creating missing revision with key %s for existing LeaderWorkerSet", revisionutils.GetRevisionKey(revision))
-		r.Record.Eventf(lws, newRevision, corev1.EventTypeNormal, CreatingRevision, Create, message)
+		r.Record.Eventf(lws, newRevision, corev1.EventTypeNormal, CreatingRevision, Create,
+			"Creating missing revision with key %s for existing LeaderWorkerSet", revisionutils.GetRevisionKey(revision))
 	}
 	return newRevision, err
 }
@@ -2421,7 +2453,7 @@ func (r *LeaderWorkerSetReconciler) reuseOrCreateRevision(ctx context.Context, l
 	if err != nil {
 		return nil, err
 	}
-	r.Record.Eventf(lws, revision, corev1.EventTypeNormal, CreatingRevision, Create, eventMessage)
+	r.Record.Eventf(lws, revision, corev1.EventTypeNormal, CreatingRevision, Create, "%s", eventMessage)
 	if unmarkedRevision != nil {
 		// GetRevision returns the highest revision for a key, which is the new one.
 		// Removing the old one only avoids keeping two revisions for one key.
@@ -2726,7 +2758,7 @@ func conditionChanged(previous []metav1.Condition, condition metav1.Condition) b
 // with suffix appended to the condition's message.
 func (r *LeaderWorkerSetReconciler) recordConditionEvents(lws *leaderworkerset.LeaderWorkerSet, previous, conditions []metav1.Condition, degraded bool, suffix string) {
 	for _, e := range conditionEvents(previous, conditions, degraded) {
-		r.Record.Eventf(lws, nil, e.eventType, e.condition.Reason, Update, e.condition.Message+suffix)
+		r.Record.Eventf(lws, nil, e.eventType, e.condition.Reason, Update, "%s%s", e.condition.Message, suffix)
 	}
 }
 
