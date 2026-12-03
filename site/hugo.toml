@@ -89,7 +89,7 @@ ignoreFiles = []
   # The major.minor version tag for the version of the docs represented in this
   # branch of the repository. Used in the "version-banner" partial to display a
   # version number for this doc set.
-  version = "v1.0.0"
+  version = "v1.1.0"
 
   # Flag used in the "version-banner" partial to decide whether to display a
   # banner on every page indicating that this is an archived version of the docs.
@@ -101,12 +101,12 @@ ignoreFiles = []
 
   # A variable used in various docs to determine URLs for config files etc.
   # To find occurrences, search the repo for 'params "githubbranch"'.
-  githubbranch = "main"
+  githubbranch = "release-1.1"
 
   # These entries appear in the drop-down menu at the top of the website.
   # [[params.versions]]
   #   version = "main"
-  #   githubbranch = "main"
+  #   githubbranch = "release-1.1"
   #   url = "https://lws.sigs.k8s.io"
 
   # User interface configuration
