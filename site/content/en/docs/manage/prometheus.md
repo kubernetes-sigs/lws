@@ -66,7 +66,26 @@ serviceMonitor:
 
 The chart's RoleBinding references the `prometheus-k8s` and `prometheus-operator`
 ServiceAccounts in the `monitoring` namespace. If your installation uses other
-ServiceAccounts, check that they have the required access in the LWS namespace.
+ServiceAccounts, grant them the corresponding discovery permissions in the
+LWS namespace.
+
+The Prometheus ServiceAccount also needs `get` permission on the non-resource
+URL `/metrics`. A namespaced RoleBinding cannot grant this permission, and LWS
+returns `403 Forbidden` to an authenticated scraper that lacks it. The
+`prometheus-k8s` ServiceAccount in kube-prometheus already has this permission.
+
+If your Prometheus ServiceAccount lacks this permission, bind it to the chart's
+`<fullname>-metrics-reader` ClusterRole. For example, with an LWS release named
+`lws` and a ServiceAccount named `prometheus` in `platform-monitoring`, run:
+
+```shell
+kubectl create clusterrolebinding lws-prometheus-metrics-reader \
+  --clusterrole=lws-metrics-reader \
+  --serviceaccount=platform-monitoring:prometheus
+```
+
+Replace the ClusterRole and ServiceAccount names and the ServiceAccount
+namespace as needed.
 
 #### Helm Prometheus with certificates
 
