@@ -28,6 +28,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
@@ -90,6 +91,7 @@ func (w *DisaggregatedSetWebhook) validate(obj, oldObj *disaggv1.DisaggregatedSe
 	var warnings admission.Warnings
 	rolesPath := field.NewPath("spec", "roles")
 	allErrs = append(allErrs, validateCanaryUpdate(obj, oldObj)...)
+	allErrs = append(allErrs, validateMaxConcurrentSlices(obj)...)
 
 	// Roles are a map-style list; reordering must preserve legacy templates.
 	oldRoles := make(map[string]*disaggv1.DisaggregatedRoleSpec)
@@ -274,6 +276,32 @@ func validateCanaryUpdate(obj, old *disaggv1.DisaggregatedSet) field.ErrorList {
 		return field.ErrorList{field.Forbidden(path, "cannot change dimension during a partial canary; finish at 100 or remove canary.percent first")}
 	}
 	return nil
+}
+
+func validateMaxConcurrentSlices(obj *disaggv1.DisaggregatedSet) field.ErrorList {
+	if obj.Spec.RolloutStrategy == nil || obj.Spec.RolloutStrategy.MaxConcurrentSlices == nil {
+		return nil
+	}
+	value := *obj.Spec.RolloutStrategy.MaxConcurrentSlices
+	path := field.NewPath("spec", "rolloutStrategy", "maxConcurrentSlices")
+	var allErrs field.ErrorList
+	allErrs = append(allErrs, webhooks.ValidatePositiveIntOrPercent(value, path)...)
+	allErrs = append(allErrs, webhooks.IsNotMoreThan100Percent(value, path)...)
+	if len(allErrs) > 0 {
+		return allErrs
+	}
+	switch value.Type {
+	case intstr.Int:
+		if value.IntVal <= 0 {
+			allErrs = append(allErrs, field.Invalid(path, value, "must be greater than 0"))
+		}
+	case intstr.String:
+		percent, err := strconv.Atoi(value.StrVal[:len(value.StrVal)-1])
+		if err != nil || percent <= 0 {
+			allErrs = append(allErrs, field.Invalid(path, value, "must be greater than 0%"))
+		}
+	}
+	return allErrs
 }
 
 func isExternal(scaling *disaggv1.RoleScaling) bool {

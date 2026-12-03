@@ -943,7 +943,7 @@ func TestReconcileSliceRecoversFromMissingGrowth(t *testing.T) {
 				before := &corev1.PodList{}
 				require.NoError(t, c.List(t.Context(), before))
 				for range 4 { // Includes takeover and baseline receipt observations.
-					_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "target", map[string]int{testRolePrefill: int(tc.desired)})
+					_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "target", map[string]int{testRolePrefill: int(tc.desired)})
 					if err != nil {
 						require.ErrorIs(t, err, errReplicaGroupsPending)
 					}
@@ -991,7 +991,7 @@ func TestRolloutWaitsForMetadataReceipts(t *testing.T) {
 			r.LWSManager = manager
 			r.LWSManager.pending.initialized = map[types.UID]client.ObjectKey{old.UID: client.ObjectKeyFromObject(ds), target.UID: client.ObjectKeyFromObject(ds)}
 			for range 3 {
-				_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "target", map[string]int{testRolePrefill: 4})
+				_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "target", map[string]int{testRolePrefill: 4})
 				if err != nil {
 					require.ErrorIs(t, err, errReplicaGroupsPending)
 				}
@@ -1001,7 +1001,7 @@ func TestRolloutWaitsForMetadataReceipts(t *testing.T) {
 			for _, lws := range []*leaderworkersetv1.LeaderWorkerSet{old, target} {
 				deliverTestLWSUpdate(t, base, cached, lws)
 			}
-			_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "target", map[string]int{testRolePrefill: 4})
+			_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "target", map[string]int{testRolePrefill: 4})
 			require.NoError(t, err)
 			require.Less(t, getTestLWSReplicas(base, ds.Namespace, old.Name), int32(4), "observation unblocks rollout progress")
 		})
@@ -1035,19 +1035,19 @@ func TestReconcileSliceWaitsForPolicyObservationBeforeScaling(t *testing.T) {
 			ds.Spec.Roles[0].Spec.GroupReplacementPolicy = leaderworkersetv1.GroupReplacementImmediate
 			// Skip takeover so the first pass really reaches the policy write.
 			o.initialized = map[types.UID]client.ObjectKey{lws.UID: client.ObjectKeyFromObject(ds)}
-			_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", map[string]int{testRolePrefill: int(tc.desired)})
+			_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", map[string]int{testRolePrefill: int(tc.desired)})
 			require.ErrorIs(t, err, errReplicaGroupsPending)
 			require.Equal(t, leaderworkersetv1.GroupReplacementImmediate, readTestLWS(t, base, lws).Spec.GroupReplacementPolicy, "policy was actually written")
 			require.Equal(t, leaderworkersetv1.GroupReplacementPostTermination, readTestLWS(t, cached, lws).Spec.GroupReplacementPolicy, "informer remains behind")
 			require.EqualValues(t, 4, getTestLWSReplicas(base, lws.Namespace, lws.Name), "wait for our policy write before changing scale")
 			deliverTestLWSUpdate(t, base, cached, lws)
-			result, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", map[string]int{testRolePrefill: int(tc.desired)})
+			result, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", map[string]int{testRolePrefill: int(tc.desired)})
 			require.NoError(t, err)
 			if tc.initial != tc.desired {
 				require.Equal(t, time.Second, result.RequeueAfter, "baseline is another write to observe")
 				require.EqualValues(t, 4, getTestLWSReplicas(base, lws.Namespace, lws.Name))
 				deliverTestLWSUpdate(t, base, cached, lws)
-				_, err = r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", map[string]int{testRolePrefill: int(tc.desired)})
+				_, _, err = r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", map[string]int{testRolePrefill: int(tc.desired)})
 			}
 			require.NoError(t, err)
 			stored := readTestLWS(t, base, lws)
@@ -1124,7 +1124,7 @@ func TestSubRoleScaleWaitsForInformerObservations(t *testing.T) {
 	r := &DisaggregatedSetReconciler{LWSManager: f.manager}
 	f.ds.Annotations = map[string]string{disaggregatedsetv1.MaxUnavailableAnnotationKey: `{"model/removed":2}`}
 	for range 3 {
-		_, err = r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), f.ds, 0, "target", nil)
+		_, _, err = r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), f.ds, 0, "target", nil)
 		require.ErrorIs(t, err, errReplicaGroupsPending, "unseen assignment intent blocks the whole slice")
 		_, err = r.seedForRole(t.Context(), f.ds, "target")("model/a")
 		require.ErrorIs(t, err, errReplicaGroupsPending, "a scaler must not freeze the old child count")
@@ -1143,7 +1143,7 @@ func TestSubRoleScaleWaitsForInformerObservations(t *testing.T) {
 	hidePods = false
 	f.sync() // Observe the retained labels, clear the tail, and publish replicas=2.
 	require.EqualValues(t, 2, getLWSReplicas(f.observe().LWS))
-	_, err = f.manager.observeRolloutReadiness(t.Context(), nil, f.revision("old"))
+	_, err = f.manager.observeRolloutReadiness(t.Context(), nil, f.revision("old"), nil)
 	require.ErrorIs(t, err, errReplicaGroupsPending, "the native scale must also be observed")
 	f.native()
 	f.sync()
@@ -2080,7 +2080,7 @@ func TestTakeoverRejectsLateScaleDown(t *testing.T) {
 				}
 				for range 3 {
 					// The user rolled back to B: the planner would now drain A.
-					_, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "b", map[string]int{testRolePrefill: 4})
+					_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "b", map[string]int{testRolePrefill: 4})
 					if err != nil {
 						require.ErrorIs(t, err, errReplicaGroupsPending)
 					}

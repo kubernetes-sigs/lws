@@ -252,6 +252,92 @@
     ]
   },
   {
+    "id": "canary",
+    "title": "Canary Harness",
+    "scenarios": [
+      {
+        "id": "canary--Ordinal--Deferred",
+        "title": "Canary promotion, scaling and retained pairs · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary--Ordinal--Immediate",
+        "title": "Canary promotion, scaling and retained pairs · Ordinal · Immediate",
+        "source": "/trace-player/scenarios/canary/canary--Ordinal--Immediate.json.gz"
+      },
+      {
+        "id": "canary--Hash--Deferred",
+        "title": "Canary promotion, scaling and retained pairs · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary--Hash--Immediate",
+        "title": "Canary promotion, scaling and retained pairs · Hash · Immediate",
+        "source": "/trace-player/scenarios/canary/canary--Hash--Immediate.json.gz"
+      },
+      {
+        "id": "canary-subroles--Ordinal--Deferred",
+        "title": "Virtual roles: Canary promotion, scaling and retained pairs · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-subroles--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-subroles--Ordinal--Immediate",
+        "title": "Virtual roles: Canary promotion, scaling and retained pairs · Ordinal · Immediate",
+        "source": "/trace-player/scenarios/canary/canary-subroles--Ordinal--Immediate.json.gz"
+      },
+      {
+        "id": "canary-subroles--Hash--Deferred",
+        "title": "Virtual roles: Canary promotion, scaling and retained pairs · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-subroles--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary-subroles--Hash--Immediate",
+        "title": "Virtual roles: Canary promotion, scaling and retained pairs · Hash · Immediate",
+        "source": "/trace-player/scenarios/canary/canary-subroles--Hash--Immediate.json.gz"
+      },
+      {
+        "id": "canary-chain--Ordinal--Deferred",
+        "title": "A stays fixed while B rolls to C · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-chain--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-chain--Hash--Deferred",
+        "title": "A stays fixed while B rolls to C · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-chain--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary-chain-subroles--Ordinal--Deferred",
+        "title": "Virtual roles: A stays fixed while B rolls to C · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-chain-subroles--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-chain-subroles--Hash--Deferred",
+        "title": "Virtual roles: A stays fixed while B rolls to C · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-chain-subroles--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices--Ordinal--Deferred",
+        "title": "Whole-slice canary promotion and replacement · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices--Hash--Deferred",
+        "title": "Whole-slice canary promotion and replacement · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices-subroles--Ordinal--Deferred",
+        "title": "Virtual roles: Whole-slice canary promotion and replacement · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices-subroles--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "canary-slices-subroles--Hash--Deferred",
+        "title": "Virtual roles: Whole-slice canary promotion and replacement · Hash · Deferred",
+        "source": "/trace-player/scenarios/canary/canary-slices-subroles--Hash--Deferred.json.gz"
+      }
+    ]
+  },
+  {
     "id": "docs",
     "title": "Documentation",
     "scenarios": [
@@ -274,6 +360,31 @@
         "id": "gating",
         "title": "Revision gating with llm-d",
         "source": "/animations/gating.json"
+      },
+      {
+        "id": "canary-promotion",
+        "title": "Promote a canary from 0% to 100%",
+        "source": "/animations/canary-promotion.json"
+      },
+      {
+        "id": "canary-replacement",
+        "title": "Keep A while B rolls to C",
+        "source": "/animations/canary-replacement.json"
+      },
+      {
+        "id": "canary-deferred",
+        "title": "Deferred queues demand, not promotion",
+        "source": "/animations/canary-deferred.json"
+      },
+      {
+        "id": "canary-slices",
+        "title": "Canary complete slices",
+        "source": "/animations/canary-slices.json"
+      },
+      {
+        "id": "canary-scaling",
+        "title": "Scale both shares during a canary",
+        "source": "/animations/canary-scaling.json"
       }
     ]
   }

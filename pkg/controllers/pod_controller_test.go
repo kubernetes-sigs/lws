@@ -1307,18 +1307,19 @@ func TestPersistGroupRestartCountPreservesConcurrentGroupUpdates(t *testing.T) {
 	if err := leaderworkerset.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	stored := wrappers.BuildLeaderWorkerSet("default").Obj()
+	stored := wrappers.BuildLeaderWorkerSet("default").MaxGroupRestarts(3).Obj()
 	stored.Annotations = map[string]string{
 		leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/1":2}`,
 	}
 	stale := stored.DeepCopy()
 	stale.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey] = `{"revision-a/0":1}`
 	leader := wrappers.MakePodWithLabels(stored.Name, "0", "0", stored.Namespace, 1)
+	leader.UID = "leader-0"
 	leader.Labels[leaderworkerset.RevisionKey] = "revision-a"
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored, leader).Build()
 	r := &PodReconciler{Client: fakeClient}
-	if err := r.persistGroupRestartCount(context.Background(), stale, leader, 1); err != nil {
+	if _, err := r.chargeGroupRestart(context.Background(), stale, leader); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3393,7 +3394,10 @@ func TestHandleRestartPolicyMetrics(t *testing.T) {
 
 // TestHandleRestartPolicyMetricsStaleLeader checks that a reconcile reading
 // the leader from before the first reconcile's writes, as a lagging cache
-// does, acts on the leader again but does not count it again.
+// does, does not count the group a second time. Delete paths act on that
+// stale leader again. The backoff path conflicts: MergeFromWithOptimisticLock
+// rejects the second GroupRecreatePendingAnnotationKey patch with 409 before
+// it reaches r.counted.first("backoff", leader.UID).
 func TestHandleRestartPolicyMetricsStaleLeader(t *testing.T) {
 	tests := []struct {
 		name string
@@ -3403,7 +3407,9 @@ func TestHandleRestartPolicyMetricsStaleLeader(t *testing.T) {
 		// exhausted starts the leader as an earlier reconcile left it before
 		// deleting it: marked exhausted and held by the budget finalizer.
 		exhausted bool
-		want      podCtrlCounters
+		// wantSecondConflict is true when the second stale-snapshot patch hits an optimistic-lock conflict.
+		wantSecondConflict bool
+		want               podCtrlCounters
 	}{
 		{
 			name: "the terminating leader is deleted again",
@@ -3411,10 +3417,11 @@ func TestHandleRestartPolicyMetricsStaleLeader(t *testing.T) {
 			want: podCtrlCounters{recreations: 1},
 		},
 		{
-			name:      "the pending recreation is marked again",
-			lws:       wrappers.BuildLeaderWorkerSet("metrics-stale-backoff").Size(1).RestartBackoff(ptr.To[int32](10), ptr.To[int32](300)).Obj(),
-			leaderAge: 2 * time.Second,
-			want:      podCtrlCounters{backoffs: 1},
+			name:               "the pending recreation is marked again",
+			lws:                wrappers.BuildLeaderWorkerSet("metrics-stale-backoff").Size(1).RestartBackoff(ptr.To[int32](10), ptr.To[int32](300)).Obj(),
+			leaderAge:          2 * time.Second,
+			wantSecondConflict: true,
+			want:               podCtrlCounters{backoffs: 1},
 		},
 		{
 			name:      "the exhausted leader is deleted again",
@@ -3450,8 +3457,15 @@ func TestHandleRestartPolicyMetricsStaleLeader(t *testing.T) {
 			r := &PodReconciler{Client: cached, Scheme: scheme, Record: fakeEventRecorder{}}
 			before := podCtrlReadCounters(tc.lws)
 
-			for range 2 {
-				if _, _, err := r.handleRestartPolicy(ctx, *leader, *tc.lws.DeepCopy()); err != nil {
+			for attempt := range 2 {
+				_, _, err := r.handleRestartPolicy(ctx, *leader, *tc.lws.DeepCopy())
+				if attempt == 1 && tc.wantSecondConflict {
+					if !apierrors.IsConflict(err) {
+						t.Fatalf("second handleRestartPolicy() error = %v, want conflict", err)
+					}
+					continue
+				}
+				if err != nil {
 					t.Fatalf("handleRestartPolicy() error = %v", err)
 				}
 			}

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -68,6 +69,7 @@ type RollingUpdateExecutor struct {
 	rollingSlices, heldSlices int
 	canaryMessage             string
 	canaryMessageBlocking     bool
+	prefetchedReadiness       cachedReadiness
 }
 
 // A later slice may defer demand or retain a singleton pair, but that must not
@@ -136,7 +138,7 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 		return ctrl.Result{}, false, err
 	}
 
-	created, err := executor.ensureDesiredRevision(ctx, disaggregatedSet, slice, revision, roleNames, roleConfigs, newRevision, desiredReplicasByRole)
+	created, err := executor.ensureDesiredRevision(ctx, disaggregatedSet, slice, revision, roleNames, roleConfigs, oldRevisions, newRevision, desiredReplicasByRole)
 	if err != nil {
 		return ctrl.Result{}, false, err
 	}
@@ -145,10 +147,36 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 	if created || newRevision == nil {
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
-	// The slice was used above to discover the relevant LWS objects. Continuing
-	// the rollout updates those objects by their actual names, so the executor
-	// does not need the slice index below.
-	return executor.reconcileExistingRollout(ctx, disaggregatedSet, oldRevisions, *newRevision, desiredReplicasByRole)
+	return executor.reconcileExistingRollout(ctx, disaggregatedSet, slice, oldRevisions, *newRevision, desiredReplicasByRole)
+}
+
+// sliceEventRelated returns a deterministic LeaderWorkerSet from the slice so
+// client-go's EventBroadcaster assigns each slice its own EventSeries key
+// (Event.Note is excluded from that key). It returns an untyped nil runtime.Object
+// when no candidate workload exists.
+func sliceEventRelated(preferredRoles []string, revisions ...disaggregatedsetutils.RevisionRoles) runtime.Object {
+	for _, rev := range revisions {
+		if len(rev.Roles) == 0 {
+			continue
+		}
+		for _, role := range preferredRoles {
+			if lws := rev.Roles[role]; lws != nil {
+				return lws
+			}
+		}
+		var firstRole string
+		var firstLWS *leaderworkersetv1.LeaderWorkerSet
+		for role, lws := range rev.Roles {
+			if lws != nil && (firstLWS == nil || role < firstRole) {
+				firstRole = role
+				firstLWS = lws
+			}
+		}
+		if firstLWS != nil {
+			return firstLWS
+		}
+	}
+	return nil
 }
 
 // ensureDesiredRevision makes the target revision structurally complete before
@@ -163,14 +191,15 @@ func (executor *RollingUpdateExecutor) ensureDesiredRevision(
 	revision string,
 	roleNames []string,
 	roleConfigs map[string]*disaggregatedsetv1.DisaggregatedRoleSpec,
+	oldRevisions disaggregatedsetutils.RevisionRolesList,
 	newRevision *disaggregatedsetutils.RevisionRoles,
 	desiredReplicasByRole map[string]int,
 ) (bool, error) {
 	log := logf.FromContext(ctx)
 	if newRevision == nil {
-		log.Info("Initiating new rolling update", "revision", revision)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonRollingUpdateStarted,
-			"Update", "Started rolling update to revision %s", revision)
+		log.Info("Initiating new rolling update", "revision", revision, "slice", slice)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roleNames, oldRevisions...), corev1.EventTypeNormal, EventReasonRollingUpdateStarted,
+			"Update", "Started rolling update to revision %s for slice %d", revision, slice)
 	}
 
 	created := false
@@ -202,6 +231,7 @@ func (executor *RollingUpdateExecutor) ensureDesiredRevision(
 func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 	ctx context.Context,
 	disaggregatedSet *disaggregatedsetv1.DisaggregatedSet,
+	slice int,
 	oldRevisions disaggregatedsetutils.RevisionRolesList,
 	targetRevision disaggregatedsetutils.RevisionRoles,
 	desiredReplicasByRole map[string]int,
@@ -217,14 +247,14 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 		return ctrl.Result{}, false, err
 	}
 
-	if result, handled, err := executor.reconcileCanaryRestoration(ctx, disaggregatedSet, oldRevisions, targetRevision, desiredReplicasByRole, inputs); handled || err != nil {
+	if result, handled, err := executor.reconcileCanaryRestoration(ctx, disaggregatedSet, slice, oldRevisions, targetRevision, desiredReplicasByRole, inputs); handled || err != nil {
 		return result, false, err
 	}
 
 	specComplete, targetReady := rolloutCompletionStatus(oldRevisions, targetRevision, inputs.allRoleNames, inputs.targetReplicas, inputs.readiness, inputs.scaleDownDuringRollout)
 	if specComplete {
 		if !targetReady {
-			log.V(1).Info("Waiting for target revision to become ready")
+			log.V(1).Info("Waiting for target revision to become ready", "slice", slice)
 			return ctrl.Result{RequeueAfter: idleRolloutRetry}, false, nil
 		}
 		if inputs.proportionalCanary {
@@ -236,8 +266,8 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 				return ctrl.Result{}, false, err
 			}
 		}
-		log.Info("Rolling update complete")
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonRollingUpdateCompleted, "Update", "Completed rolling update to revision %s", targetRevision.Revision)
+		log.Info("Rolling update complete", "revision", targetRevision.Revision, "slice", slice)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(inputs.allRoleNames, targetRevision), corev1.EventTypeNormal, EventReasonRollingUpdateCompleted, "Update", "Completed rolling update to revision %s for slice %d", targetRevision.Revision, slice)
 		return ctrl.Result{}, true, nil
 	}
 	candidates := orderedRevisionCandidates(oldRevisions, inputs.readiness)
@@ -256,7 +286,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 			state.ScaleUpDuringRollout = inputs.scaleUpDuringRollout
 			state.ScaleDownDuringRollout = true
 			if step := ComputeNextStep(state); step != nil {
-				if err := executor.applyRolloutStep(ctx, disaggregatedSet, targetRevision, inputs, disaggregatedsetutils.RevisionRoles{}, state, step); err != nil {
+				if err := executor.applyRolloutStep(ctx, disaggregatedSet, slice, targetRevision, inputs, disaggregatedsetutils.RevisionRoles{}, state, step); err != nil {
 					return ctrl.Result{}, false, err
 				}
 			}
@@ -277,7 +307,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 		stable := canaryStableRevision(append(slices.Clone(oldRevisions), targetRevision), inputs.allRoleNames, inputs.readiness)
 		state := inputs.stateForRevision(oldRevisions, stable, targetRevision)
 		if heldAtCanary(state) {
-			log.V(1).Info("Rolling update is held at the canary percentage; waiting for promotion", "revision", targetRevision.Revision)
+			log.V(1).Info("Rolling update is held at the canary percentage; waiting for promotion", "revision", targetRevision.Revision, "slice", slice)
 			executor.heldSlices++
 			return ctrl.Result{}, false, nil // Spec and observer events resume a settled hold.
 		}
@@ -285,12 +315,12 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 	}
 	if selectedStep == nil {
 		reason := "no feasible replica change is currently available within the rollout constraints"
-		log.Info("Rolling update is temporarily blocked; waiting for state to change", "reason", reason)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonRevisionDrainBlocked, "Wait", "Waiting to retire an old revision: %s", reason)
+		log.Info("Rolling update is temporarily blocked; waiting for state to change", "slice", slice, "reason", reason)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(inputs.allRoleNames, targetRevision), corev1.EventTypeNormal, EventReasonRevisionDrainBlocked, "Wait", "Waiting to retire an old revision for slice %d: %s", slice, reason)
 		return ctrl.Result{RequeueAfter: idleRolloutRetry}, false, nil
 	}
 
-	if err := executor.applyRolloutStep(ctx, disaggregatedSet, targetRevision, inputs, selectedRevision, selectedState, selectedStep); err != nil {
+	if err := executor.applyRolloutStep(ctx, disaggregatedSet, slice, targetRevision, inputs, selectedRevision, selectedState, selectedStep); err != nil {
 		return ctrl.Result{}, false, err
 	}
 
@@ -300,7 +330,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 }
 
 func (e *RollingUpdateExecutor) prepareRolloutInputs(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, old disaggregatedsetutils.RevisionRolesList, target disaggregatedsetutils.RevisionRoles, desired map[string]int) (rolloutInputs, error) {
-	observed, err := e.LWSManager.collectRolloutObservations(ctx, ds, old, target, desired)
+	observed, err := e.LWSManager.collectRolloutObservationsWithCache(ctx, ds, old, target, desired, e.prefetchedReadiness)
 	if err != nil {
 		return rolloutInputs{}, err
 	}
@@ -480,6 +510,7 @@ func targetRevisionScalesDown(state RolloutState, step *UpdateStep) bool {
 func (executor *RollingUpdateExecutor) applyRolloutStep(
 	ctx context.Context,
 	disaggregatedSet *disaggregatedsetv1.DisaggregatedSet,
+	slice int,
 	targetRevision disaggregatedsetutils.RevisionRoles,
 	inputs rolloutInputs,
 	selectedRevision disaggregatedsetutils.RevisionRoles,
@@ -490,7 +521,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		return fmt.Errorf("planner returned an invalid rollout step: %w", err)
 	}
 	log := logf.FromContext(ctx)
-	logArgs := append([]interface{}{"revision", selectedRevision.Revision}, buildStepLogArgs(inputs.allRoleNames, selectedStep)...)
+	logArgs := append([]interface{}{"revision", selectedRevision.Revision, "slice", slice}, buildStepLogArgs(inputs.allRoleNames, selectedStep)...)
 	log.Info("Next rollout step computed", logArgs...)
 	if selectedStep.Kind == TargetRebalanceStep {
 		return executor.scaleRevision(ctx, disaggregatedSet, targetRevision, inputs.allRoleNames, selectedStep.New, scaleDown)
@@ -516,8 +547,8 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 	}
 	if selectedStep.Kind == BootstrapSurgeStep {
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Used bootstrap surge to unblock rolling update", "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v without a free maxSurge slot to preserve revision completeness", roles)
+		log.Info("Used bootstrap surge to unblock rolling update", "slice", slice, "roles", roles)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, targetRevision), corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v without a free maxSurge slot to preserve revision completeness for slice %d", roles, slice)
 	}
 	if growFirst {
 		if err := drain(); err != nil {
@@ -526,8 +557,8 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 	}
 	if selectedStep.Kind == UnavailableFallbackStep {
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, roles)
+		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
 	}
 	return nil
 }
@@ -995,7 +1026,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 				if maps.Equal(before, current) {
 					continue
 				}
-				state, err := executor.LWSManager.syncSubRoles(ctx, ds, lws, subRoleUpdate{target: current, rolloutStrategy: strategy})
+				state, err := executor.LWSManager.syncSubRoles(ctx, ds, lws, subRoleUpdate{target: current, rolloutStrategy: strategy, rollout: true})
 				if err != nil {
 					// Accepted targets can proceed independently. Missing observations,
 					// label repairs and unrelated metadata writes still require a retry.
@@ -1026,7 +1057,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 		}
 
 		log.Info(action, "lws", lws.Name, "from_spec", currentSpec, "to", desiredSpec)
-		if err := executor.LWSManager.scale(ctx, ds, lws, desiredSpec, strategy); err != nil {
+		if err := executor.LWSManager.scaleForRollout(ctx, ds, lws, desiredSpec, strategy); err != nil {
 			return fmt.Errorf("failed to scale %s: %w", lws.Name, err)
 		}
 		executor.Record.Eventf(ds, nil, corev1.EventTypeNormal, eventReason,

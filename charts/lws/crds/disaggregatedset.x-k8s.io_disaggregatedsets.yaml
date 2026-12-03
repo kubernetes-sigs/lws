@@ -19,7 +19,32 @@ spec:
     singular: disaggregatedset
   scope: Namespaced
   versions:
-    - name: v1
+    - additionalPrinterColumns:
+        - description: Number of desired slices
+          jsonPath: .spec.slices
+          name: Slices
+          type: integer
+        - description: Number of slices on the target revision
+          jsonPath: .status.updatedSlices
+          name: Updated
+          type: integer
+        - description: Number of slices currently mid-rollout
+          jsonPath: .status.updatingSlices
+          name: Updating
+          type: integer
+        - description: Status of the Available condition
+          jsonPath: .status.conditions[?(@.type=="Available")].status
+          name: Available
+          type: string
+        - description: Target revision hash computed from desired templates
+          jsonPath: .status.targetRevision
+          name: Revision
+          priority: 1
+          type: string
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1
       schema:
         openAPIV3Schema:
           description: DisaggregatedSet is the Schema for the disaggregatedsets API
@@ -18267,6 +18292,16 @@ spec:
                           minimum: 0
                           type: integer
                       type: object
+                    maxConcurrentSlices:
+                      anyOf:
+                        - type: integer
+                        - type: string
+                      description: |-
+                        MaxConcurrentSlices limits how many slices can roll out in parallel.
+                        Accepts an integer >= 1 or a percentage ("1%".."100%") of spec.slices,
+                        rounded down with a minimum of 1. Omitted means unlimited, rolling all
+                        slices in parallel.
+                      x-kubernetes-int-or-string: true
                   type: object
                 scalingPolicy:
                   description: |-
@@ -18575,6 +18610,19 @@ spec:
                   x-kubernetes-list-map-keys:
                     - name
                   x-kubernetes-list-type: map
+                targetRevision:
+                  description: TargetRevision identifies the revision computed from the desired templates.
+                  type: string
+                updatedSlices:
+                  description: |-
+                    UpdatedSlices counts slices where every current role has a live target-revision
+                    workload and no active old revision remains.
+                  format: int32
+                  type: integer
+                updatingSlices:
+                  description: UpdatingSlices counts slices currently mid-rollout.
+                  format: int32
+                  type: integer
               type: object
           required:
             - spec

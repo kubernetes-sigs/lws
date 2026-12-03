@@ -873,14 +873,14 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	if err := c.Create(ctx, drainingSlicePod); err != nil {
 		t.Fatalf("create drainingSlicePod: %v", err)
 	}
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, []*leaderworkersetv1.LeaderWorkerSet{drainingChild}, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, []*leaderworkersetv1.LeaderWorkerSet{drainingChild}, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains with draining child: %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: oldSliceName}, &ComputeDomain{}); err != nil {
 		t.Fatalf("expected draining revision ComputeDomain to be retained: %v", err)
 	}
 	// Even after child LWSs are gone, oldSliceName must NOT be marked for deletion while drainingSlicePod still exists.
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains while pod still terminating: %v", err)
 	}
 	stillReferenced := &ComputeDomain{}
@@ -894,7 +894,7 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	if err := c.Delete(ctx, drainingSlicePod); err != nil {
 		t.Fatalf("delete drainingSlicePod: %v", err)
 	}
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains after pod deletion: %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: oldSliceName}, &ComputeDomain{}); !apierrors.IsNotFound(err) {
@@ -904,6 +904,20 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	current := &ComputeDomain{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: newSliceName}, current); err != nil || !current.DeletionTimestamp.IsZero() {
 		t.Fatalf("expected current revision ComputeDomain to be kept, err=%v", err)
+	}
+	// A stray unreferenced current-revision ComputeDomain on a waiting (non-admitted) slice is cleaned up.
+	if err := EnsureSliceComputeDomain(ctx, c, ds, 1, "newrev", false); err != nil {
+		t.Fatalf("EnsureSliceComputeDomain slice 1 newrev: %v", err)
+	}
+	waitingSliceName := SliceComputeDomainName(ds, 1, "newrev")
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true, false}, "newrev"); err != nil {
+		t.Fatalf("CleanupDisaggregatedSetComputeDomains waiting slice: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: waitingSliceName}, &ComputeDomain{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected unreferenced ComputeDomain on non-admitted slice to be deleted, got err=%v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: newSliceName}, &ComputeDomain{}); err != nil {
+		t.Fatalf("expected admitted slice ComputeDomain to remain, got err=%v", err)
 	}
 
 	// DisaggregatedSetUsesAutoComputeDomain detects both slice-scoped and role-scoped opt-in.

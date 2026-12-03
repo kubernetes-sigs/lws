@@ -330,6 +330,9 @@ func (l *Lab) Reset() {
 	l.K("-n", Namespace, "delete", DSResource, "--all", "--wait=true", "--timeout=90s")
 	l.K("-n", Namespace, "delete", "lws", "--all", "--wait=true", "--timeout=90s")
 	l.Wait("previous groups and scalers disappear", func(s Snapshot) bool { return len(s.Pods) == 0 && len(s.LWS) == 0 && len(s.Scalers) == 0 }, 120*time.Second, 0, nil)
+	// Completed-case Events are already in the raw capture. Keeping them in the
+	// owned namespace makes every later snapshot grow until API reads time out.
+	l.K("-n", Namespace, "delete", "events", "--all", "--wait=false", "--timeout=30s")
 	l.SetSlots(64)
 }
 
@@ -504,6 +507,8 @@ func budget(v any, role string) any {
 type Update struct {
 	Version            string
 	Counts             Targets
+	CanaryPercent      *int
+	CanaryDimension    string
 	Ready              *bool
 	Names              []string
 	Surge, Unavailable any
@@ -514,14 +519,16 @@ func boolPtr(v bool) *bool { return &v }
 
 func (l *Lab) Update(u Update) {
 	defer l.action("update", nil, Object{
-		"version":        u.Version,
-		"counts":         u.Counts,
-		"policy":         "",
-		"ready":          u.Ready,
-		"names":          u.Names,
-		"surge":          u.Surge,
-		"unavailable":    u.Unavailable,
-		"external_roles": u.ExternalRoles,
+		"version":          u.Version,
+		"counts":           u.Counts,
+		"canary_percent":   u.CanaryPercent,
+		"canary_dimension": u.CanaryDimension,
+		"policy":           "",
+		"ready":            u.Ready,
+		"names":            u.Names,
+		"surge":            u.Surge,
+		"unavailable":      u.Unavailable,
+		"external_roles":   u.ExternalRoles,
 	}, nil)()
 	ds := l.JSON("-n", Namespace, "get", DSResource, SetName, "-o", "json")
 	roles := objects(at(clone(ds), "spec", "roles"))
@@ -533,6 +540,16 @@ func (l *Lab) Update(u Update) {
 		spec := obj(r["spec"])
 		if n, ok := u.Counts[role]; ok {
 			spec["replicas"] = n
+		}
+		for _, child := range objects(r["subRoles"]) {
+			key := role + "/" + str(child["name"])
+			if n, ok := u.Counts[key]; ok {
+				child["replicas"] = n
+			}
+			if slices.Contains(u.ExternalRoles, key) {
+				child["scaling"] = Object{"mode": "External"}
+				delete(child, "replicas")
+			}
 		}
 		if slices.Contains(u.ExternalRoles, role) {
 			r["scaling"] = Object{"mode": "External"}
@@ -578,9 +595,18 @@ func (l *Lab) Update(u Update) {
 			}
 		}
 	}
-	l.Patch(Object{
-		"spec": Object{"roles": roles},
-	})
+	spec := Object{"roles": roles}
+	if u.CanaryPercent != nil || u.CanaryDimension != "" {
+		canary := Object{}
+		if u.CanaryPercent != nil {
+			canary["percent"] = *u.CanaryPercent
+		}
+		if u.CanaryDimension != "" {
+			canary["dimension"] = u.CanaryDimension
+		}
+		spec["rolloutStrategy"] = Object{"canary": canary}
+	}
+	l.Patch(Object{"spec": spec})
 }
 
 func (l *Lab) Release(version, role string, count int, s *Snapshot) {

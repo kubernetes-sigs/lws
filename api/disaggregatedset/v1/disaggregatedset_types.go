@@ -312,11 +312,19 @@ const (
 	CanaryDimensionSlices CanaryDimension = "Slices"
 )
 
-// DisaggregatedSetRolloutStrategy configures a set-wide canary hold.
+// DisaggregatedSetRolloutStrategy configures set-wide rollout pacing and canary holds.
 type DisaggregatedSetRolloutStrategy struct {
 	// Canary configures the new revision's requested share during a rollout.
 	// +optional
 	Canary *DisaggregatedSetCanary `json:"canary,omitempty"`
+
+	// MaxConcurrentSlices limits how many slices can roll out in parallel.
+	// Accepts an integer >= 1 or a percentage ("1%".."100%") of spec.slices,
+	// rounded down with a minimum of 1. Omitted means unlimited, rolling all
+	// slices in parallel.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	MaxConcurrentSlices *intstr.IntOrString `json:"maxConcurrentSlices,omitempty"`
 }
 
 // DisaggregatedSetCanary configures a percentage-based canary rollout.
@@ -542,6 +550,19 @@ type DisaggregatedSetStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// TargetRevision identifies the revision computed from the desired templates.
+	// +optional
+	TargetRevision string `json:"targetRevision,omitempty"`
+
+	// UpdatedSlices counts slices where every current role has a live target-revision
+	// workload and no active old revision remains.
+	// +optional
+	UpdatedSlices int32 `json:"updatedSlices"`
+
+	// UpdatingSlices counts slices currently mid-rollout.
+	// +optional
+	UpdatingSlices int32 `json:"updatingSlices"`
+
 	// RoleStatuses lists current parent roles in spec order, with nested sub-role statuses.
 	// Parent counts include historical layouts and may exceed the visible child sum.
 	// Removed roles are omitted even while their groups drain.
@@ -604,6 +625,12 @@ const (
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName={dset,disaggset}
+// +kubebuilder:printcolumn:name="Slices",type=integer,JSONPath=`.spec.slices`,description="Number of desired slices"
+// +kubebuilder:printcolumn:name="Updated",type=integer,JSONPath=`.status.updatedSlices`,description="Number of slices on the target revision"
+// +kubebuilder:printcolumn:name="Updating",type=integer,JSONPath=`.status.updatingSlices`,description="Number of slices currently mid-rollout"
+// +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`,description="Status of the Available condition"
+// +kubebuilder:printcolumn:name="Revision",type=string,priority=1,JSONPath=`.status.targetRevision`,description="Target revision hash computed from desired templates"
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // DisaggregatedSet is the Schema for the disaggregatedsets API

@@ -107,6 +107,14 @@ func (w *DisaggregatedSetWrapper) WithPlacementPolicy(policyType disaggregatedse
 	return w
 }
 
+func (w *DisaggregatedSetWrapper) WithMaxConcurrentSlices(limit intstr.IntOrString) *DisaggregatedSetWrapper {
+	if w.Spec.RolloutStrategy == nil {
+		w.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{}
+	}
+	w.Spec.RolloutStrategy.MaxConcurrentSlices = &limit
+	return w
+}
+
 // WithRoleAnnotation sets an annotation on the role's LWS metadata.
 func (w *DisaggregatedSetWrapper) WithRoleAnnotation(role, key, value string) *DisaggregatedSetWrapper {
 	for i := range w.Spec.Roles {

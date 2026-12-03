@@ -1313,7 +1313,7 @@ func TestScalingDuringRolloutExecutorPolicies(t *testing.T) {
 		objects = append(objects, revisionLWSObjects(revision, [2]int32{5, 3}, [2]int32{5, 3}, [2]int32{5, 3}, time.Now())...)
 		c := newTestClient(objects...)
 		r := newTestReconciler(c)
-		_, err := r.reconcileSlice(context.Background(), r.createRollingUpdateExecutor(), ds, 0, revision, resolveDesiredReplicasByRole(ds, nil))
+		_, _, err := r.reconcileSlice(context.Background(), r.createRollingUpdateExecutor(), ds, 0, revision, resolveDesiredReplicasByRole(ds, nil))
 		require.NoError(t, err)
 		want := [2]int32{5, 3}
 		if scaleDownDuringRolloutEnabled(ds) {
@@ -1512,7 +1512,7 @@ func TestScalingDuringRolloutAppliesTargetDrainBeforeGrowth(t *testing.T) {
 				[]int{4, 8}, []int{4, 8}, []int{8, 4}, configs([]int{1, 1}, []int{0, 0}))
 			state.ScaleDownDuringRollout = true
 			inputs := rolloutInputs{allRoleNames: testRoleNames(), scaleDownDuringRollout: true}
-			err = executor.applyRolloutStep(context.Background(), ds, *target, inputs, disaggregatedsetutils.RevisionRoles{}, state, ComputeNextStep(state))
+			err = executor.applyRolloutStep(context.Background(), ds, 0, *target, inputs, disaggregatedsetutils.RevisionRoles{}, state, ComputeNextStep(state))
 			if failDrain {
 				require.ErrorContains(t, err, "injected drain failure")
 				assert.Equal(t, []string{"decode=4"}, writes, "do not issue growth after a failed reduction")

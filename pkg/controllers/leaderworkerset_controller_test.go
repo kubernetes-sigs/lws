@@ -2503,10 +2503,11 @@ func TestPruneScaledDownGroupRestartCountsPreservesActiveSurgeReplica(t *testing
 
 func TestCalculateLWSUnreadyReplicas(t *testing.T) {
 	tests := []struct {
-		name        string
-		states      []replicaState
-		lwsReplicas int32
-		want        int32
+		name          string
+		states        []replicaState
+		lwsReplicas   int32
+		rolloutActive bool
+		want          int32
 	}{
 		{
 			name:        "all desired replicas ready and updated",
@@ -2532,11 +2533,36 @@ func TestCalculateLWSUnreadyReplicas(t *testing.T) {
 			lwsReplicas: 1,
 			want:        0,
 		},
+		{
+			name:        "Degraded groups are left out without an active rollout",
+			states:      []replicaState{{degraded: true}, {ready: false}, {ready: true, updated: true}},
+			lwsReplicas: 3,
+			want:        1,
+		},
+		{
+			name:          "Degraded groups count during an active rollout",
+			states:        []replicaState{{degraded: true}, {ready: false}, {ready: true, updated: true}},
+			lwsReplicas:   3,
+			rolloutActive: true,
+			want:          2,
+		},
+		{
+			name:        "a Degraded state that is ready and updated never goes negative",
+			states:      []replicaState{{ready: true, updated: true, degraded: true}},
+			lwsReplicas: 1,
+			want:        0,
+		},
+		{
+			name:        "Degraded surge replicas beyond the desired count are ignored",
+			states:      []replicaState{{ready: false}, {degraded: true}},
+			lwsReplicas: 1,
+			want:        1,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := calculateLWSUnreadyReplicas(tc.states, tc.lwsReplicas)
+			got := calculateLWSUnreadyReplicas(tc.states, tc.lwsReplicas, tc.rolloutActive)
 			if got != tc.want {
 				t.Fatalf("calculateLWSUnreadyReplicas()=%d, want %d", got, tc.want)
 			}

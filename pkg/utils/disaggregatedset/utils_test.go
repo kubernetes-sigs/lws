@@ -597,3 +597,28 @@ func TestComputeRevisionPlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestMaxConcurrentSlicesExcludedFromRevisionHash(t *testing.T) {
+	ds := &disaggregatedsetv1.DisaggregatedSet{
+		Spec: disaggregatedsetv1.DisaggregatedSetSpec{
+			Slices: ptr.To[int32](4),
+			Roles: []disaggregatedsetv1.DisaggregatedRoleSpec{
+				roleSpec(testUtilsRolePrefill, "nginx:1.0"),
+				roleSpec(testUtilsRoleDecode, "nginx:1.0"),
+			},
+		},
+	}
+	baseRevision := ComputeDisaggregatedSetRevision(ds)
+
+	withLimit := ds.DeepCopy()
+	withLimit.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{
+		MaxConcurrentSlices: ptr.To(intstr.FromInt32(1)),
+	}
+	assert.Equal(t, baseRevision, ComputeDisaggregatedSetRevision(withLimit), "setting maxConcurrentSlices must not change the revision hash")
+
+	withPercent := ds.DeepCopy()
+	withPercent.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{
+		MaxConcurrentSlices: ptr.To(intstr.FromString("50%")),
+	}
+	assert.Equal(t, baseRevision, ComputeDisaggregatedSetRevision(withPercent), "changing maxConcurrentSlices to a percentage must not change the revision hash")
+}
