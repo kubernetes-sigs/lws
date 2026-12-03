@@ -1,7 +1,7 @@
 ---
 name: New Release
 about: Propose a new release
-title: Release v0.x.0
+title: Release v1.x.0
 labels: ''
 assignees: ''
 
