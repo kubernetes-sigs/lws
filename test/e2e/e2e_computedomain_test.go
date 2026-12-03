@@ -481,8 +481,9 @@ func expectComputeDomainDraining(ctx context.Context, g gomega.Gomega, bindings 
 			gomega.HaveField("Name", "app"),
 			gomega.HaveField("State.Running", gomega.Not(gomega.BeNil())),
 		)), pod.Name)
-		if pod.DeletionTimestamp != nil {
-			g.Expect(execComputeDomainPod(ctx, *pod, "test", "-f", "/tmp/draining")).To(gomega.Succeed())
+		// The deletion timestamp is set before the kubelet starts preStop, so a Pod
+		// whose deletion was just requested may not be draining yet.
+		if pod.DeletionTimestamp != nil && execComputeDomainPod(ctx, *pod, "test", "-f", "/tmp/draining") == nil {
 			draining = true
 		}
 		for _, original := range []client.Object{&b.Domain, &b.Template, &b.Claim} {
