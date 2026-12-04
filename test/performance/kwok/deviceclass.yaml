@@ -1,0 +1,11 @@
+# The DeviceClass of the simulated devices that hack/e2e-test.sh publishes on
+# each KWOK node. No DRA driver runs: the scheduler allocates the devices and
+# KWOK reports the pods Running, so claims need no kubelet plugin.
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: gpu.performance.lws.x-k8s.io
+spec:
+  selectors:
+  - cel:
+      expression: device.driver == "gpu.performance.lws.x-k8s.io"

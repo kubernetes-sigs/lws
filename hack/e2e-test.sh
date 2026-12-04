@@ -44,6 +44,8 @@ PERFORMANCE_GENERATOR_CONFIG=${PERFORMANCE_GENERATOR_CONFIG:-"$CWD/test/performa
 PERFORMANCE_RANGESPEC=${PERFORMANCE_RANGESPEC-"$CWD/test/performance/configs/baseline/rangespec.yaml"}
 KWOK_VERSION=${KWOK_VERSION:-"v0.8.0"}
 KWOK_NODES=${KWOK_NODES:-20}
+# Simulated DRA devices each KWOK node publishes in a ResourceSlice, at most 128.
+KWOK_DEVICES_PER_NODE=${KWOK_DEVICES_PER_NODE:-128}
 GO_CMD=${GO_CMD:-"go"}
 
 KUBECONFIG_PATH=""
@@ -405,6 +407,35 @@ function deploy_kwok {
         echo "---"
     done | $KUBECTL apply -f -
     $KUBECTL wait --for=condition=Ready node -l type=kwok --timeout=2m
+    deploy_kwok_devices
+}
+
+# Publishes KWOK_DEVICES_PER_NODE simulated devices of the DeviceClass in
+# kwok/deviceclass.yaml on each KWOK node, for the configs whose pods have
+# ResourceClaims.
+function deploy_kwok_devices {
+    local driver=gpu.performance.lws.x-k8s.io
+    $KUBECTL apply -f "$CWD/test/performance/kwok/deviceclass.yaml"
+    for i in $(seq 0 $((KWOK_NODES - 1))); do
+        cat <<EOT
+apiVersion: resource.k8s.io/v1
+kind: ResourceSlice
+metadata:
+  name: kwok-node-$i-$driver
+spec:
+  driver: $driver
+  nodeName: kwok-node-$i
+  pool:
+    name: kwok-node-$i
+    generation: 1
+    resourceSliceCount: 1
+  devices:
+EOT
+        for d in $(seq 0 $((KWOK_DEVICES_PER_NODE - 1))); do
+            echo "  - name: gpu-$d"
+        done
+        echo "---"
+    done | $KUBECTL apply -f -
 }
 
 function run_performance_test {
