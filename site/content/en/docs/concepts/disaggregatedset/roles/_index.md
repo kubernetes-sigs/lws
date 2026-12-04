@@ -83,6 +83,10 @@ subRoles:
 
 Omitted settings still inherit the parent; explicit zero is not omission. Percentages
 use the child's own replica target (surge rounds up, unavailability rounds down).
+A role or sub-role whose target is 0 can release one group beyond `maxUnavailable` when the
+rollout cannot otherwise progress, for example when all of its groups move to a peer that has
+no surge. The retiring groups then drain before their replacement is Ready, and the controller
+records a `ZeroTargetRelease` Warning event.
 Changing these settings adjusts rollout pacing without creating a new revision.
 
 `status.roleStatuses` lists parent aggregates, with current children nested in

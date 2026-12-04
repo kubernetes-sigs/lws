@@ -316,7 +316,7 @@ func harnessStep(step *UpdateStep) any {
 	if step == nil {
 		return nil
 	}
-	return map[string]any{"past": step.Past, "new": step.New, "kind": []string{"ordinary", "bootstrap", "unavailable-fallback", "target-rebalance"}[step.Kind]}
+	return map[string]any{"past": step.Past, "new": step.New, "kind": []string{"ordinary", "bootstrap", "unavailable-fallback", "target-rebalance", "zero-target-release"}[step.Kind]}
 }
 
 func harnessUnschedulable(target disaggutils.RevisionRoles, inputs rolloutInputs, snapshots map[string]*replicagroups.Snapshot) []bool {
