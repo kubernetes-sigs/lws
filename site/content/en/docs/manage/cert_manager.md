@@ -6,8 +6,7 @@ description: >
   Cert Manager Support
 ---
 
-This page shows how you can a third party certificate authority solution like
-Cert Manager.
+Configure cert-manager to issue and rotate LWS certificates.
 
 ## Before you begin
 
@@ -19,22 +18,39 @@ Make sure the following conditions are set:
 
 LWS supports either Kustomize or installation via a Helm chart.
 
-### Internal Certificate management
-
-In all cases, LWS's internal certificate management must be turned off
-if one wants to use CertManager.
-
 ### Kustomize Installation
 
-1. Set `internalCertManagement.enable` to `false` in the LWS configuration.
-2. Comment out the `../internalcert` folder in `config/default/kustomization.yaml`.
-3. Uncomment `../certmanager` folder in `config/default/kustomization.yaml`.
-4. Enable `cert-manager` in `config/default/kustomization.yaml` and uncomment all sections with 'CERTMANAGER'.
-5. Apply these configurations to your cluster with ``kubectl apply --server-side -k config/default``.
+1. Set `internalCertManagement.enable` to `false` in
+   `config/manager/controller_manager_config.yaml`.
+2. In `config/default/kustomization.yaml`, comment out the `../internalcert`
+   resource and uncomment `../certmanager`. Enable `webhookcainjection_patch.yaml`
+   and uncomment the `replacements` block marked `[CERTMANAGER]`.
+3. In `config/crd/kustomization.yaml`, uncomment the `[CERTMANAGER]` patch for
+   the conversion webhook's CA injection.
+4. Apply the manifests from the repository root.
+
+   ```shell
+   kubectl apply --server-side -k config/default
+   ```
 
 ### Helm Installation
 
-LWS can also support optional helm values for Cert Manager enablement.
+Configure the chart to use cert-manager.
 
-1. Disable `internalCertManager` in the LWS configuration.
-2. set `enableCertManager` in your values.yaml file to true.
+```yaml
+enableCertManager: true
+```
+
+Pass the file with `--values` when you [install LWS](../../installation/#install-by-helm)
+or [upgrade it](../../installation/#upgrade-by-helm). The chart disables
+internal certificate management, creates the cert-manager Issuer and
+Certificates, and configures webhook CA injection.
+
+Wait for the webhook certificate in the default `lws-system` namespace.
+
+```shell
+kubectl -n lws-system wait --for=condition=Ready certificate/lws-serving-cert --timeout=5m
+```
+
+To scrape metrics using the cert-manager certificate, follow the
+[Prometheus Helm instructions](../prometheus/#helm-prometheus-with-certificates).
