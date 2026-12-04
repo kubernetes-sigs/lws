@@ -460,6 +460,8 @@ prepare-release-branch: yq kustomize ## Prepare the release branch with the rele
 	$(SED) -r 's/--version="v?[0-9]+\.[0-9]+\.[0-9]+/--version="$(CHART_VERSION)/g' -i charts/lws/README.md
 	$(YQ) e '.appVersion = "$(RELEASE_VERSION)"' -i charts/lws/Chart.yaml
 	@$(call clean-manifests)
+	# Refresh snapshots after updating the chart appVersion.
+	$(MAKE) helm-update-snapshots
 
 .PHONY: prometheus
 prometheus:
@@ -485,14 +487,21 @@ helm: ## Download helm locally if necessary.
 HELM_PLUGINS_DIR = $(PROJECT_DIR)/bin/helm-plugins
 HELM_CACHE_DIR = $(PROJECT_DIR)/bin/helm-cache
 HELM_ENV = HELM_PLUGINS=$(HELM_PLUGINS_DIR) HELM_CACHE_HOME=$(HELM_CACHE_DIR)
-.PHONY: helm-unittest
-helm-unittest: update-helm helm ## Run Helm chart unit tests (helm-unittest plugin).
+.PHONY: helm-unittest-plugin
+helm-unittest-plugin: helm
 	@if [ "$$($(HELM_ENV) $(HELM) plugin list 2>/dev/null | awk '$$1=="unittest"{print "v"$$2}')" != "$(HELM_UNITTEST_VERSION)" ]; then \
 		$(HELM_ENV) $(HELM) plugin uninstall unittest >/dev/null 2>&1 || true; \
 		$(HELM_ENV) $(HELM) plugin install https://github.com/helm-unittest/helm-unittest.git --version $(HELM_UNITTEST_VERSION) || \
 			{ $(HELM_ENV) $(HELM) plugin uninstall unittest >/dev/null 2>&1; exit 1; }; \
 	fi
+
+.PHONY: helm-unittest
+helm-unittest: update-helm helm-unittest-plugin ## Run Helm chart unit tests (helm-unittest plugin).
 	$(HELM_ENV) $(HELM) unittest charts/lws --strict
+
+.PHONY: helm-update-snapshots
+helm-update-snapshots: update-helm helm-unittest-plugin ## Update Helm chart unit test snapshots.
+	$(HELM_ENV) $(HELM) unittest charts/lws --strict --update-snapshot
 
 .PHONY: helm-verify
 helm-verify: update-helm helm helm-unittest ## Verify the Helm chart and generated RBAC templates.

@@ -1,7 +1,7 @@
 ---
-name: 📦 New Release
+name: New Release
 about: Propose a new release
-title: 📦 Release v0.x.0
+title: Release v1.x.0
 labels: ''
 assignees: ''
 
@@ -20,7 +20,7 @@ Please do not remove items from the checklist
         `git push --set-upstream upstream release-$MAJ.$MIN`
 - [ ] Update the release branch:
   - [ ] Update `RELEASE_BRANCH` and `RELEASE_VERSION` in `Makefile` and run `make prepare-release-branch`
-  - [ ] Submit a pull request with the changes: <!-- example kubernetes-sigs/kueue#4698 -->
+  - [ ] Submit a pull request with the changes: <!-- example kubernetes-sigs/lws#1196 -->
 - [ ] An OWNER [prepares a draft release](https://github.com/kubernetes-sigs/lws/releases)
   - [ ] Write the change log into the draft release.
   - [ ] Run
@@ -43,7 +43,7 @@ Please do not remove items from the checklist
 - [ ] Add a link to the tagged release in this issue: <!-- example https://github.com/kubernetes-sigs/lws/releases/tag/v0.1.0 -->
 - [ ] Update the `main` branch :
   - [ ] Update `RELEASE_VERSION` in `Makefile` and run `make prepare-release-branch`
-  - [ ] Submit a pull request with the changes: <!-- example kubernetes-sigs/kueue#4891 -->
+  - [ ] Submit a pull request with the changes: <!-- example kubernetes-sigs/lws#1212 -->
 - [ ] Send an announcement email to `sig-apps@kubernetes.io`, `sig-scheduling@kubernetes.io`, `wg-serving@kubernetes.io`, and `wg-batch@kubernetes.io` with the subject `[ANNOUNCE] LeaderWorkerSet $VERSION is released`
 - [ ] Add a link to the release announcement in this issue: <!-- example https://groups.google.com/a/kubernetes.io/g/wg-batch/c/-gZOrSnwDV4 -->
 - [ ] Close this issue
