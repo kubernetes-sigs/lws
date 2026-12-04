@@ -433,6 +433,11 @@ func SetPodGroupToReady(ctx context.Context, k8sClient client.Client, statefulse
 			return fmt.Errorf("worker statefulset %s is being deleted", statefulsetName)
 		}
 		if expectedRevision != "" && revisionutils.GetRevisionKey(&sts) != expectedRevision {
+			// The pod controller can recreate the worker statefulset from a
+			// cached leader pod that does not have the new revision label yet,
+			// and never updates the revision of an existing one. Delete it again
+			// so it is recreated from the relabeled leader pod.
+			_ = k8sClient.Delete(ctx, &sts)
 			return fmt.Errorf("worker statefulset %s has revision %s, waiting for revision %s", statefulsetName, revisionutils.GetRevisionKey(&sts), expectedRevision)
 		}
 
