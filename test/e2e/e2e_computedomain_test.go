@@ -17,6 +17,7 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -89,7 +90,7 @@ var _ = ginkgo.Describe("AutoComputeDomain", ginkgo.Label("FakeGPU", "AutoComput
 				// Include Pods created after a failed assertion; never strip finalizers.
 				for _, pod := range listComputeDomainPods(cleanupCtx, g, ns.Name, "source") {
 					if pod.Status.Phase == corev1.PodRunning {
-						if err := execComputeDomainPod(cleanupCtx, pod, "touch", "/tmp/release"); err != nil {
+						if _, err := execComputeDomainPod(cleanupCtx, pod, "touch", "/tmp/release"); err != nil {
 							ginkgo.GinkgoWriter.Printf("Releasing %s: %v\n", pod.Name, err)
 						}
 					}
@@ -447,7 +448,7 @@ func expectComputeDomainGroups(g gomega.Gomega, bindings []computeDomainBinding,
 	}
 }
 
-func execComputeDomainPod(ctx context.Context, pod corev1.Pod, command ...string) error {
+func execComputeDomainPod(ctx context.Context, pod corev1.Pod, command ...string) (string, error) {
 	execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	kubectl := os.Getenv("KUBECTL")
@@ -455,11 +456,14 @@ func execComputeDomainPod(ctx context.Context, pod corev1.Pod, command ...string
 		kubectl = "kubectl"
 	}
 	args := []string{"--kubeconfig", os.Getenv("KUBECONFIG"), "--request-timeout=15s", "-n", pod.Namespace, "exec", pod.Name, "-c", "app", "--"}
-	out, err := exec.CommandContext(execCtx, kubectl, append(args, command...)...).CombinedOutput()
+	cmd := exec.CommandContext(execCtx, kubectl, append(args, command...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("exec %s: %w: %s", pod.Name, err, out)
+		return "", fmt.Errorf("exec %s: %w: %s%s", pod.Name, err, out, stderr.String())
 	}
-	return nil
+	return string(out), nil
 }
 
 func releaseComputeDomainPods(ctx context.Context, bindings []computeDomainBinding) {
@@ -467,7 +471,8 @@ func releaseComputeDomainPods(ctx context.Context, bindings []computeDomainBindi
 		pod := b.Pod.DeepCopy()
 		expectObjectExists(ctx, gomega.Default, pod)
 		gomega.Expect(pod.UID).To(gomega.Equal(b.Pod.UID), "never release a replacement Pod")
-		gomega.Expect(execComputeDomainPod(ctx, *pod, "touch", "/tmp/release")).To(gomega.Succeed())
+		_, err := execComputeDomainPod(ctx, *pod, "touch", "/tmp/release")
+		gomega.Expect(err).To(gomega.Succeed())
 	}
 }
 
@@ -482,8 +487,11 @@ func expectComputeDomainDraining(ctx context.Context, g gomega.Gomega, bindings 
 			gomega.HaveField("State.Running", gomega.Not(gomega.BeNil())),
 		)), pod.Name)
 		if pod.DeletionTimestamp != nil {
-			g.Expect(execComputeDomainPod(ctx, *pod, "test", "-f", "/tmp/draining")).To(gomega.Succeed())
-			draining = true
+			// Deletion can become visible before the kubelet starts preStop,
+			// including for another Pod after Eventually has succeeded.
+			out, err := execComputeDomainPod(ctx, *pod, "sh", "-c", "if [ -f /tmp/draining ]; then printf draining; fi")
+			g.Expect(err).To(gomega.Succeed())
+			draining = draining || out == "draining"
 		}
 		for _, original := range []client.Object{&b.Domain, &b.Template, &b.Claim} {
 			current := original.DeepCopyObject().(client.Object)
