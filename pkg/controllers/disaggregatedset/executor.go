@@ -457,7 +457,7 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		// Remember the first emergency step, but prefer ordinary progress from
 		// any candidate before exceeding a configured surge ceiling.
 		if emergencyStep(step) {
-			if selectedStep == nil {
+			if prefersEmergencyStep(selectedStep, step) {
 				selectedRevision, selectedState, selectedStep = candidate, state, step
 			}
 			continue
@@ -501,6 +501,12 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 // candidate revision is preferred over them.
 func emergencyStep(step *UpdateStep) bool {
 	return step.Kind == BootstrapSurgeStep || step.Kind == ZeroTargetReleaseStep
+}
+
+// Across candidates, keep the planner's order for emergency steps: a bootstrap
+// surge costs no availability, so it beats an earlier candidate's release.
+func prefersEmergencyStep(selected, step *UpdateStep) bool {
+	return selected == nil || selected.Kind == ZeroTargetReleaseStep && step.Kind == BootstrapSurgeStep
 }
 
 func targetRevisionScalesDown(state RolloutState, step *UpdateStep) bool {
