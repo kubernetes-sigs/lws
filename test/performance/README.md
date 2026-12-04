@@ -43,9 +43,10 @@ worker templates reference it, so kube-controller-manager creates a
 ResourceClaim for every pod, and the scheduler allocates the claims before
 binding the pods. That load is part of the phase latency.
 
-No DRA driver runs on the KWOK nodes. `hack/e2e-test.sh` applies the DeviceClass
-in `kwok/deviceclass.yaml` and publishes a ResourceSlice with
-`KWOK_DEVICES_PER_NODE` devices of its driver for each KWOK node. The scheduler
+No DRA driver runs on the KWOK nodes. When the config sets `devicesPerPod`,
+`hack/e2e-test.sh` applies the DeviceClass in `kwok/deviceclass.yaml` and
+replaces the ResourceSlices of its driver with one per KWOK node, each with
+`KWOK_DEVICES_PER_NODE` devices. The scheduler
 allocates from these slices, and since KWOK reports the pods Running, no
 kubelet plugin has to prepare the devices.
 

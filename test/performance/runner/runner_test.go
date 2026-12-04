@@ -176,6 +176,8 @@ func TestClaimMismatch(t *testing.T) {
 	}
 	leader, worker := pod("a-0", "a", "a-0-devices"), pod("a-0-1", "a", "a-0-1-devices")
 	plain := pod("b-0", "b", "")
+	shared := claim("a-0-devices", "a-0", true)
+	shared.Status.ReservedFor = append(shared.Status.ReservedFor, resourcev1.ResourceClaimConsumerReference{Resource: "pods", Name: "a-0-1", UID: "a-0-1"})
 	claims := []resourcev1.ResourceClaim{claim("a-0-devices", "a-0", true), claim("a-0-1-devices", "a-0-1", true)}
 	tests := map[string]struct {
 		pods   []corev1.Pod
@@ -184,12 +186,14 @@ func TestClaimMismatch(t *testing.T) {
 	}{
 		"match":                 {pods: []corev1.Pod{leader, worker, plain}, claims: claims},
 		"claim not created yet": {pods: []corev1.Pod{leader, pod("a-0-1", "a", "")}, claims: claims[:1], want: "pod a-0-1 has no ResourceClaim"},
-		"claim missing":         {pods: []corev1.Pod{leader, worker}, claims: claims[:1], want: "pod a-0-1 has no ResourceClaim"},
+		"claim missing":         {pods: []corev1.Pod{leader, worker}, claims: claims[:1], want: "ResourceClaim a-0-1-devices of pod a-0-1 is missing or used by another pod"},
 		"claim not allocated": {pods: []corev1.Pod{leader, worker}, claims: []resourcev1.ResourceClaim{claims[0], claim("a-0-1-devices", "a-0-1", false)},
 			want: "ResourceClaim a-0-1-devices of pod a-0-1 is not allocated and reserved for it"},
 		"claim reserved for another pod": {pods: []corev1.Pod{leader, worker}, claims: []resourcev1.ResourceClaim{claims[0], claim("a-0-1-devices", "a-0", true)},
 			want: "ResourceClaim a-0-1-devices of pod a-0-1 is not allocated and reserved for it"},
-		"claim of a removed pod": {pods: []corev1.Pod{leader}, claims: claims, want: "2 ResourceClaims, want 1"},
+		"claim of a removed pod": {pods: []corev1.Pod{leader}, claims: claims, want: "ResourceClaims without a pod: a-0-1-devices"},
+		"claim shared by two pods": {pods: []corev1.Pod{leader, pod("a-0-1", "a", "a-0-devices")}, claims: []resourcev1.ResourceClaim{shared, claims[1]},
+			want: "ResourceClaim a-0-devices of pod a-0-1 is missing or used by another pod"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

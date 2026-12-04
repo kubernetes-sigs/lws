@@ -420,7 +420,6 @@ func claimMismatch(pods []corev1.Pod, claims []resourcev1.ResourceClaim, withDev
 	for i := range claims {
 		byName[claims[i].Name] = &claims[i]
 	}
-	used := 0
 	for _, pod := range pods {
 		if !withDevices[pod.Labels[leaderworkerset.SetNameLabelKey]] {
 			continue
@@ -431,19 +430,22 @@ func claimMismatch(pods []corev1.Pod, claims []resourcev1.ResourceClaim, withDev
 				name = *status.ResourceClaimName
 			}
 		}
-		claim := byName[name]
-		if claim == nil {
+		if name == "" {
 			return fmt.Sprintf("pod %s has no ResourceClaim", pod.Name)
 		}
+		claim := byName[name]
+		if claim == nil {
+			return fmt.Sprintf("ResourceClaim %s of pod %s is missing or used by another pod", name, pod.Name)
+		}
+		delete(byName, name)
 		if claim.Status.Allocation == nil || !slices.ContainsFunc(claim.Status.ReservedFor, func(ref resourcev1.ResourceClaimConsumerReference) bool {
 			return ref.UID == pod.UID
 		}) {
 			return fmt.Sprintf("ResourceClaim %s of pod %s is not allocated and reserved for it", name, pod.Name)
 		}
-		used++
 	}
-	if used != len(claims) {
-		return fmt.Sprintf("%d ResourceClaims, want %d", len(claims), used)
+	if len(byName) > 0 {
+		return fmt.Sprintf("ResourceClaims without a pod: %s", strings.Join(slices.Sorted(maps.Keys(byName)), ", "))
 	}
 	return ""
 }

@@ -407,15 +407,21 @@ function deploy_kwok {
         echo "---"
     done | $KUBECTL apply -f -
     $KUBECTL wait --for=condition=Ready node -l type=kwok --timeout=2m
-    deploy_kwok_devices
+    # Only configs whose pods have ResourceClaims need devices, so the others
+    # still run on a cluster without the DRA API.
+    if grep -Eq '^[^#]*devicesPerPod: *[1-9]' "$PERFORMANCE_GENERATOR_CONFIG"; then
+        deploy_kwok_devices
+    fi
 }
 
 # Publishes KWOK_DEVICES_PER_NODE simulated devices of the DeviceClass in
-# kwok/deviceclass.yaml on each KWOK node, for the configs whose pods have
-# ResourceClaims.
+# kwok/deviceclass.yaml on each KWOK node.
 function deploy_kwok_devices {
     local driver=gpu.performance.lws.x-k8s.io
     $KUBECTL apply -f "$CWD/test/performance/kwok/deviceclass.yaml"
+    # Slices left on an existing cluster by an earlier run may cover more nodes
+    # or devices than this one asks for.
+    $KUBECTL delete resourceslices --field-selector "spec.driver=$driver" --ignore-not-found
     for i in $(seq 0 $((KWOK_NODES - 1))); do
         cat <<EOT
 apiVersion: resource.k8s.io/v1
