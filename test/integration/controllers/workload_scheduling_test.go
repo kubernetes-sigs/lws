@@ -1167,4 +1167,140 @@ var _ = ginkgo.Describe("Workload-aware scheduling controller", func() {
 			}
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 	})
+
+	ginkgo.Context("with topology constraints", func() {
+		rackTopology := []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}}
+		blockTopology := []schedulingv1alpha3.TopologyConstraint{{Key: "example.com/block"}}
+
+		expectTopology := func(g gomega.Gomega, constraints *schedulingv1beta1.PodGroupSchedulingConstraints, want []schedulingv1alpha3.TopologyConstraint) {
+			g.Expect(constraints).NotTo(gomega.BeNil())
+			g.Expect(constraints.Topology).To(gomega.HaveLen(len(want)))
+			for i := range want {
+				g.Expect(constraints.Topology[i].Key).To(gomega.Equal(want[i].Key))
+			}
+		}
+
+		ginkgo.It("copies whole-LWS constraints to the Workload template and the LWS PodGroup", func() {
+			lws := wrappers.BuildLeaderWorkerSet(ns.Name).
+				Name("was-topology-lws").
+				Replica(2).
+				Size(2).
+				Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+				SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+					Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+				},
+				SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{Topology: rackTopology},
+			}
+			gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				workload := &schedulingv1beta1.Workload{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: schedulerprovider.KubernetesWorkloadName(lws)}, workload)).To(gomega.Succeed())
+				g.Expect(workload.Spec.PodGroupTemplates).To(gomega.HaveLen(1))
+				expectTopology(g, workload.Spec.PodGroupTemplates[0].SchedulingConstraints, rackTopology)
+
+				group := &schedulingv1beta1.PodGroup{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: schedulerprovider.KubernetesLWSGroupName(lws)}, group)).To(gomega.Succeed())
+				expectTopology(g, group.Spec.SchedulingConstraints, rackTopology)
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("copies replica constraints to the Workload template and every replica PodGroup", func() {
+			lws := wrappers.BuildLeaderWorkerSet(ns.Name).
+				Name("was-topology-replica").
+				Replica(2).
+				Size(3).
+				Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+				Replica: &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{Topology: rackTopology},
+				},
+			}
+			gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+			leaderStatefulSet := &appsv1.StatefulSet{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				workload := &schedulingv1beta1.Workload{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: schedulerprovider.KubernetesWorkloadName(lws)}, workload)).To(gomega.Succeed())
+				g.Expect(workload.Spec.PodGroupTemplates).To(gomega.HaveLen(1))
+				g.Expect(workload.Spec.PodGroupTemplates[0].Name).To(gomega.Equal("replica"))
+				expectTopology(g, workload.Spec.PodGroupTemplates[0].SchedulingConstraints, rackTopology)
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: lws.Name}, leaderStatefulSet)).To(gomega.Succeed())
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+			admitWASLeaderPods(leaderStatefulSet, lws, 0, 2)
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				groups := &schedulingv1beta1.PodGroupList{}
+				g.Expect(k8sClient.List(ctx, groups, client.InNamespace(ns.Name), client.MatchingLabels{
+					leaderworkerset.SetNameLabelKey: lws.Name,
+				})).To(gomega.Succeed())
+				g.Expect(groups.Items).To(gomega.HaveLen(2))
+				for i := range groups.Items {
+					expectTopology(g, groups.Items[i].Spec.SchedulingConstraints, rackTopology)
+				}
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("keeps leader and worker constraints on their own role PodGroups", func() {
+			lws := wrappers.BuildLeaderWorkerSet(ns.Name).
+				Name("was-topology-role").
+				Replica(1).
+				Size(3).
+				Obj()
+			lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+				Replica: &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+					Leader: &leaderworkerset.LeaderWorkerSetLeaderScheduling{
+						SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{Topology: rackTopology},
+					},
+					Worker: &leaderworkerset.LeaderWorkerSetWorkerScheduling{
+						SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{
+							Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{},
+						},
+						SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{Topology: blockTopology},
+					},
+				},
+			}
+			gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+			leaderStatefulSet := &appsv1.StatefulSet{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				workload := &schedulingv1beta1.Workload{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: schedulerprovider.KubernetesWorkloadName(lws)}, workload)).To(gomega.Succeed())
+				g.Expect(workload.Spec.PodGroupTemplates).To(gomega.HaveLen(2))
+				for _, tmpl := range workload.Spec.PodGroupTemplates {
+					switch tmpl.Name {
+					case "leader":
+						expectTopology(g, tmpl.SchedulingConstraints, rackTopology)
+					case "worker":
+						expectTopology(g, tmpl.SchedulingConstraints, blockTopology)
+					default:
+						g.Expect(tmpl.Name).To(gomega.BeElementOf("leader", "worker"))
+					}
+				}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: lws.Name}, leaderStatefulSet)).To(gomega.Succeed())
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+			admitWASLeaderPods(leaderStatefulSet, lws, 0, 1)
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				groups := &schedulingv1beta1.PodGroupList{}
+				g.Expect(k8sClient.List(ctx, groups, client.InNamespace(ns.Name), client.MatchingLabels{
+					leaderworkerset.SetNameLabelKey: lws.Name,
+				})).To(gomega.Succeed())
+				g.Expect(groups.Items).To(gomega.HaveLen(2))
+				byRole := make(map[string]schedulingv1beta1.PodGroup, 2)
+				for _, group := range groups.Items {
+					byRole[group.Labels[schedulerprovider.PodGroupRoleLabelKey]] = group
+				}
+				g.Expect(byRole).To(gomega.HaveKey("leader"))
+				g.Expect(byRole).To(gomega.HaveKey("worker"))
+				leaderGroup := byRole["leader"]
+				workerGroup := byRole["worker"]
+				expectTopology(g, leaderGroup.Spec.SchedulingConstraints, rackTopology)
+				expectTopology(g, workerGroup.Spec.SchedulingConstraints, blockTopology)
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		})
+	})
 })
