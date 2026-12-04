@@ -77,6 +77,16 @@ func TestZeroTargetReleaseStep(t *testing.T) {
 	}
 }
 
+func TestPrefersEmergencyStep(t *testing.T) {
+	bootstrap := &UpdateStep{Kind: BootstrapSurgeStep}
+	release := &UpdateStep{Kind: ZeroTargetReleaseStep}
+	assert.True(t, prefersEmergencyStep(nil, release), "the first emergency step is kept")
+	assert.True(t, prefersEmergencyStep(release, bootstrap), "a later bootstrap beats an earlier release")
+	assert.False(t, prefersEmergencyStep(bootstrap, release), "a later release never replaces a bootstrap")
+	assert.False(t, prefersEmergencyStep(bootstrap, bootstrap), "the first bootstrap is kept")
+	assert.False(t, prefersEmergencyStep(release, release), "the first release is kept")
+}
+
 func TestZeroTargetReleaseStepIsRejectedWhenOrdinaryProgressExists(t *testing.T) {
 	state := newSimulationState(RoleReplicaState{1, 0}, RoleReplicaState{0, 2}, []RollingUpdateConfig{{MaxSurge: 1}, {MaxSurge: 1}})
 	step := &UpdateStep{Past: RoleReplicaState{0, 0}, New: RoleReplicaState{0, 0}, Kind: ZeroTargetReleaseStep}
