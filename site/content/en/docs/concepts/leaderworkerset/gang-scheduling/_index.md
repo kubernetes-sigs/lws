@@ -91,6 +91,46 @@ that is being deleted:
 
 In all cases, LWS sets `spec.schedulingGroup.podGroupName` on each pod so kube-scheduler can match member pods to the correct gang.
 
+## Topology constraints
+
+`schedulingConstraints.topology` asks kube-scheduler to place all pods of a
+`PodGroup` in one topology domain. A domain is the set of nodes that share
+the same value of a node label, such as `topology.kubernetes.io/rack`. LWS
+copies the constraint unchanged into the `Workload` template and each runtime
+`PodGroup` at the selected level:
+
+| Level | Field | Pods kept in one domain |
+|---|---|---|
+| Whole-LWS | `spec.scheduling.schedulingConstraints` | Every pod of the LeaderWorkerSet |
+| Replica | `spec.scheduling.replica.schedulingConstraints` | The leader and workers of each replica. Different replicas can use different domains. |
+| Role | `spec.scheduling.replica.leader.schedulingConstraints` or `spec.scheduling.replica.worker.schedulingConstraints` | Only the pods of that role in each replica. The leader and workers of one replica can land in different domains. |
+
+For example, to keep each replica on one rack:
+
+```yaml
+spec:
+  scheduling:
+    replica:
+      schedulingConstraints:
+        topology:
+        - key: topology.kubernetes.io/rack
+```
+
+Kubernetes currently accepts one topology constraint per level. Nodes without
+the label are not part of any domain. If no single domain can hold a gang,
+its pods stay `Pending` until one can.
+
+Topology constraints also need the `TopologyAwareWorkloadScheduling`
+Kubernetes feature gate, in addition to the prerequisites for gang scheduling;
+see [Configure Kubernetes](../../../installation/#configure-kubernetes). If
+the gate is off on kube-apiserver, the API server drops the field from the
+`Workload` that LWS creates, so the constraint never reaches a `PodGroup` and
+has no effect. LWS also cannot reconcile that `Workload`: it records an
+`InvalidSchedulingConfiguration` warning event saying the `Workload` "has
+immutable scheduling configuration drift", a message that does not mention the
+gate. The constraint is immutable, so after enabling the gate, delete and
+recreate the LeaderWorkerSet.
+
 ## Compatibility and update restrictions
 
 Native scheduling is an alpha feature. See the [installation
@@ -107,9 +147,11 @@ The initial implementation has these important restrictions:
   leader is ready, so the complete gang could never form.
 - Do not set `spec.schedulingGroup` in the leader or worker pod template. LWS
   derives and sets revision-aware PodGroup names.
-- Gang scheduling cannot be combined with the
-  `leaderworkerset.sigs.k8s.io/exclusive-topology` annotation in this alpha
-  release.
+- Gang scheduling and topology constraints at the selected level cannot be
+  combined with group-level exclusive placement in this alpha release. This
+  covers both the `leaderworkerset.sigs.k8s.io/exclusive-topology` annotation
+  and `spec.placementPolicy` with `type: ExclusiveTopology`. Subgroup-level
+  exclusive placement is still allowed.
 - Leader and worker templates must use the same `priorityClassName`. That
   effective priority class cannot change after creation.
 - Phase 1 accepts exactly one active scheduling level among whole-LWS
