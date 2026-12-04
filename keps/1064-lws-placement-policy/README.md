@@ -141,8 +141,8 @@ Add an optional `spec.placementPolicy` to `LeaderWorkerSetSpec` with:
 - `topology`: the node-label key that defines a replica's domain. Required when
   `type` is not `None`.
 - `scope`: `All` (default) or `Own` — which pods the exclusive anti-affinity
-  repels: every LeaderWorkerSet and DisaggregatedSet pod, or only this
-  LeaderWorkerSet's own replicas.
+  repels: every LeaderWorkerSet and DisaggregatedSet pod in the same namespace,
+  or only this LeaderWorkerSet's own replicas.
 - `enforcement`: `Required` (default) or `Preferred`.
 - `subGroup`: an optional `type`, `topology`, `scope` and `enforcement` set for
   each subgroup.
@@ -297,7 +297,8 @@ const (
 	PlacementExclusiveTopology PlacementType = "ExclusiveTopology"
 
 	// PlacementScopeAll repels every LeaderWorkerSet and DisaggregatedSet pod
-	// from the domain. This is the behavior the annotations always had.
+	// in the same namespace from the domain. This is the behavior the
+	// annotations always had.
 	PlacementScopeAll PlacementScope = "All"
 
 	// PlacementScopeOwn repels only this LeaderWorkerSet's own replicas, so
@@ -419,13 +420,19 @@ LeaderWorkerSet's own replicas: the selector repels pods whose group-key label
 exists and is not this group's, and additionally carries this set's name label,
 so replicas of other LeaderWorkerSets are not repelled.
 
-The repulsion is symmetric, because kube-scheduler also applies the
-anti-affinity of pods already in a domain to a pod it places there. Every
-LeaderWorkerSet pod carries the group-key label, so a `scope: All` group still
-repels a `scope: Own` group, in both directions. A `scope: Own` group shares a
-domain only with LeaderWorkerSet pods that have no exclusive placement, with
-groups of other LeaderWorkerSets that also use `scope: Own`, and with pods that
-carry no LeaderWorkerSet labels.
+The required repulsion is symmetric, because kube-scheduler also applies the
+required anti-affinity of pods already in a domain to a pod it places there.
+Every LeaderWorkerSet pod carries the group-key label, so a `scope: All`,
+`Required` group still repels a `scope: Own` group, in both directions. A
+`Preferred` term only lowers a domain's score, so a `scope: Own`, `Required`
+group and a `scope: All`, `Preferred` group of another LeaderWorkerSet can
+share a domain. A `scope: Own` group also shares a domain with LeaderWorkerSet
+pods that have no exclusive placement, with groups of other LeaderWorkerSets
+that also use `scope: Own`, and with pods that carry no LeaderWorkerSet labels.
+
+The terms carry no namespace selector, so every scope applies within the
+LeaderWorkerSet's namespace. Even `scope: All` with `Required` does not keep
+groups in other namespaces out of a domain.
 
 `enforcement` chooses the list the anti-affinity term lands in, not its
 contents, at both levels:
@@ -737,8 +744,8 @@ kind nodes with a topology key and checks that each replica lands in its own
 domain, once with the field and once with the annotation. Extend it to the new
 matrix: two unrelated `scope: Own` workloads share a domain, a `Required`
 sibling stays Pending on a single domain, a `Preferred` sibling co-locates, and
-an `ExclusiveTopology, scope: All` replica refuses to share with any other
-workload.
+an `ExclusiveTopology, scope: All` replica refuses to share with other
+matching groups in the same namespace.
 
 ### Graduation Criteria
 
@@ -789,6 +796,8 @@ workload.
   the `Preferred` weight scores domains, aligned the webhook guard with
   kubernetes-sigs/lws#1328, moved `topologySpreadConstraints` to the
   alternatives, and added scope and enforcement to the graduation criteria.
+- 2026-12-04: Stated that the scopes apply within the namespace and that a
+  `scope: All`, `Preferred` group can share a domain with a `scope: Own` group.
 
 ## Drawbacks
 
