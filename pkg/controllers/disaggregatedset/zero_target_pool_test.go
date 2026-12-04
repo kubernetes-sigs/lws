@@ -17,6 +17,8 @@ limitations under the License.
 package disaggregatedset
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -176,12 +180,6 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 func TestDeferredExternalSubRoleIsNotReleased(t *testing.T) {
 	old := newSubRoleFixture(t, 0, "x")
 	target := old.withRevision("target", "x")
-	for _, group := range target.observe().Groups {
-		for _, pod := range group.Pods {
-			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning}
-			require.NoError(t, target.manager.client.Status().Update(t.Context(), pod))
-		}
-	}
 	old.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{{Name: "model", SubRoles: []disaggregatedsetv1.DisaggregatedSubRoleSpec{
 		{Name: "x", Replicas: ptr.To[int32](0), MaxSurge: ptr.To(intstr.FromInt(1)), MaxUnavailable: ptr.To(intstr.FromInt(0)),
 			Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
@@ -202,7 +200,7 @@ func TestDeferredExternalSubRoleIsNotReleased(t *testing.T) {
 		require.False(t, complete)
 		old.native()
 		target.native()
-		require.Len(t, old.observe().Groups, 1, "the target x group is not Ready")
+		require.Len(t, old.observe().Groups, 1, "x keeps its old Ready group while its rollout target is 1")
 	}
 }
 
@@ -218,4 +216,48 @@ func markZeroTargetGroupsReady(t *testing.T, f *subRoleFixture) {
 			require.NoError(t, f.manager.client.Status().Update(t.Context(), pod))
 		}
 	}
+}
+
+// The release Warning is recorded before any drain write. If draining the
+// second zero-target role fails, the retry no longer sees the first one as
+// released, so an event recorded afterwards would never name it.
+func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
+	createdAt := time.Now()
+	roles := []string{"x", "w", "y"}
+	objects := []client.Object{
+		revisionLWS("old", "x", 1, 1, createdAt, 1),
+		revisionLWS("old", "w", 1, 1, createdAt, 1),
+		revisionLWS("old", "y", 0, 0, createdAt, 0),
+	}
+	for _, role := range roles {
+		objects = append(objects, revisionLWS("new", role, 0, 0, createdAt.Add(time.Hour), 0))
+	}
+	writes := 0
+	fakeClient := interceptor.NewClient(newTestClient(objects...), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if writes++; writes == 2 {
+				return fmt.Errorf("injected write failure for %s", obj.GetName())
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTestDisaggregatedSet(
+		makeRoleSpec("x", 0, corev1.PodSpec{}, intstr.FromInt(1), intstr.FromInt(0)),
+		makeRoleSpec("w", 0, corev1.PodSpec{}, intstr.FromInt(1), intstr.FromInt(0)),
+		makeRoleSpec("y", 2, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1)),
+	)
+	old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "new")
+	require.NoError(t, err)
+	_, _, err = executor.reconcileExistingRollout(t.Context(), ds, 0, old, *target, resolveDesiredReplicasByRole(ds, nil))
+	require.ErrorContains(t, err, "injected write failure")
+	require.Equal(t, 2, writes, "the first zero-target role is drained before the second write fails")
+
+	emitted := ""
+	for len(recorder.Events) > 0 {
+		emitted += <-recorder.Events
+	}
+	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
+	assert.Contains(t, emitted, "[x w]")
 }
