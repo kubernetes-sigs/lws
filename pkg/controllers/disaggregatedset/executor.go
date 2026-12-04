@@ -539,6 +539,13 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		return executor.scaleRevision(ctx, disaggregatedSet, selectedRevision, inputs.allRoleNames, selectedStep.Past, scaleDown)
 	}
 	growFirst := slices.ContainsFunc(inputs.allRoleNames, func(name string) bool { return strings.Contains(name, "/") })
+	// Record the release before any drain write. A drain that fails after
+	// releasing an earlier role is retried without that role in the step.
+	if selectedStep.Kind == ZeroTargetReleaseStep {
+		roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep)
+		log.Info("Releasing a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Releasing one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and the rollout cannot otherwise progress", roles, selectedRevision.Revision, slice)
+	}
 	if !growFirst {
 		if err := drain(); err != nil {
 			return err
@@ -561,11 +568,6 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		if err := drain(); err != nil {
 			return err
 		}
-	}
-	if selectedStep.Kind == ZeroTargetReleaseStep {
-		roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Released a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Released one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and the rollout could not otherwise progress", roles, selectedRevision.Revision, slice)
 	}
 	if selectedStep.Kind == UnavailableFallbackStep {
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)

@@ -1393,19 +1393,7 @@ func hasFeasibleMutation(state RolloutState) bool {
 			}
 		}
 	}
-	hasNewMutation := func(newLimits RoleReplicaState) bool {
-		for new0 := state.Target.SpecReplicas[0]; new0 <= min(phaseTargets[0], newLimits[0]); new0++ {
-			for new1 := state.Target.SpecReplicas[1]; new1 <= min(phaseTargets[1], newLimits[1]); new1++ {
-				newTarget := RoleReplicaState{new0, new1}
-				if slices.Equal(boundGrowingRoleTargetsToWindow(state.Target.SpecReplicas, phaseTargets, newTarget), newTarget) &&
-					!slices.Equal(newTarget, state.Target.SpecReplicas) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if hasNewMutation(hardNewReplicaLimits(snapshot)) {
+	if hasFeasibleTargetGrowth(state.Target.SpecReplicas, phaseTargets, hardNewReplicaLimits(snapshot)) {
 		return true
 	}
 	// Independently enumerate whether even one surplus target replica can be
@@ -1426,7 +1414,71 @@ func hasFeasibleMutation(state RolloutState) bool {
 		}
 	}
 	bootstrap, ok := snapshotWithBootstrapSurge(snapshot, phaseTargets, hardNewReplicaLimits(snapshot))
-	return ok && hasNewMutation(hardNewReplicaLimits(bootstrap))
+	return ok && hasFeasibleTargetGrowth(state.Target.SpecReplicas, phaseTargets, hardNewReplicaLimits(bootstrap)) ||
+		hasFeasibleZeroTargetRelease(state)
+}
+
+func hasFeasibleTargetGrowth(current, phaseTargets, newLimits RoleReplicaState) bool {
+	for new0 := current[0]; new0 <= min(phaseTargets[0], newLimits[0]); new0++ {
+		for new1 := current[1]; new1 <= min(phaseTargets[1], newLimits[1]); new1++ {
+			newTarget := RoleReplicaState{new0, new1}
+			if slices.Equal(boundGrowingRoleTargetsToWindow(current, phaseTargets, newTarget), newTarget) &&
+				!slices.Equal(newTarget, current) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Independently enumerate whether a zero-target role can release a group with
+// maxUnavailable raised to 1: only while every target group is Ready, draining
+// only zero-target roles, and only if the drained state lets a target role grow.
+func hasFeasibleZeroTargetRelease(state RolloutState) bool {
+	for i, spec := range state.Target.SpecReplicas {
+		if state.Target.ReadyReplicas[i] < spec {
+			return false
+		}
+	}
+	relaxed := state
+	relaxed.Config = slices.Clone(state.Config)
+	for i, desired := range state.Target.DesiredReplicas {
+		if desired == 0 {
+			relaxed.Config[i].MaxUnavailable = max(relaxed.Config[i].MaxUnavailable, 1)
+		}
+	}
+	budget := snapshotForRolloutState(relaxed).oldDrain()
+	spec := state.ActiveOld.SpecReplicas
+	for old0 := 0; old0 <= spec[0]; old0++ {
+		for old1 := 0; old1 <= spec[1]; old1++ {
+			old := RoleReplicaState{old0, old1}
+			if slices.Equal(old, spec) || !budget.preserves(old) {
+				continue
+			}
+			valid := state.allowsRevisionOutage(state.ActiveOld.RevisionState) ||
+				slices.Equal(boundOldTargetsByRevisionCompleteness(spec, old, state.ActiveOld.RequiredRoles), old)
+			window := boundDrainingRoleTargetsToWindow(spec, state.ActiveOld.InitialReplicas, old)
+			for i := range old {
+				valid = valid && old[i] >= window[i] && (old[i] == spec[i] || state.Target.DesiredReplicas[i] == 0)
+			}
+			if !valid {
+				continue
+			}
+			drained := state
+			drained.ActiveOld.SpecReplicas = old
+			drained.ActiveOld.ReadyReplicas = slices.Clone(state.ActiveOld.ReadyReplicas)
+			drained.ActiveOld.RawReadyReplicas = slices.Clone(state.ActiveOld.RawReadyReplicas)
+			for i := range old {
+				drained.ActiveOld.ReadyReplicas[i] = min(drained.ActiveOld.ReadyReplicas[i], old[i])
+				drained.ActiveOld.RawReadyReplicas[i] = min(drained.ActiveOld.RawReadyReplicas[i], old[i])
+			}
+			snapshot := snapshotForRolloutState(drained)
+			if hasFeasibleTargetGrowth(state.Target.SpecReplicas, targetReplicasForActiveRevision(snapshot), hardNewReplicaLimits(snapshot)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestComputeNextStepDisjointGrowthUsesSharedReadyFraction(t *testing.T) {
