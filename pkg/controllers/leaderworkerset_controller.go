@@ -298,7 +298,20 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	if err := r.applyLeaderStatefulSet(ctx, lws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
+	// Render the leader workload from the revision it is stamped with, not from
+	// the live spec. Since SetMatchesRevision compares normalized data, a
+	// reordered unordered list keeps the existing revision while the live
+	// templates still carry the new order. Rendering from the live spec would
+	// then change the StatefulSet pod template under an unchanged revision key,
+	// and the StatefulSet controller would replace every leader pod on its own,
+	// outside the rollout this PR exists to avoid.
+	leaderLws, err := revisionutils.ApplyRevision(lws, revision)
+	if err != nil {
+		log.Error(err, "Applying revision to the leader workload spec")
+		return ctrl.Result{}, err
+	}
+
+	if err := r.applyLeaderStatefulSet(ctx, leaderLws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader statefulset %s: %v", lws.Name, err)
 		} else {

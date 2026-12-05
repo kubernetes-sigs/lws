@@ -91,4 +91,66 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 			}
 		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
 	})
+
+	// Without a dedicated leader template the leader workload is rendered from
+	// the worker template, so a reorder that keeps the revision would still
+	// reach the leader StatefulSet if it were rendered from the live spec. The
+	// StatefulSet controller would then replace the leader pods by itself,
+	// outside the LWS rollout.
+	ginkgo.It("does not rewrite the leader workload when the leader template is the worker template", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "reorder-leader-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+		lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(2).Size(2).Obj()
+		lws.Spec.LeaderWorkerTemplate.LeaderTemplate = nil
+		lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes = []corev1.Volume{
+			{Name: "a-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "b-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		}
+		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+		var leaderSts appsv1.StatefulSet
+		testing.GetLeaderStatefulset(ctx, lws, k8sClient, &leaderSts)
+		gomega.Expect(testing.CreateLeaderPods(ctx, leaderSts, k8sClient, lws, 0, 2)).To(gomega.Succeed())
+
+		testing.SetSuperPodToReady(ctx, k8sClient, lws, 2)
+		testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+		testing.ExpectStatefulsetPartitionEqualTo(ctx, k8sClient, lws, 0)
+
+		var before appsv1.StatefulSet
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &before)).To(gomega.Succeed())
+		revisionBefore := before.Labels[leaderworkerset.RevisionKey]
+		gomega.Expect(revisionBefore).NotTo(gomega.BeEmpty())
+		generationBefore := before.Generation
+		volumesBefore := make([]string, 0, len(before.Spec.Template.Spec.Volumes))
+		for _, v := range before.Spec.Template.Spec.Volumes {
+			volumesBefore = append(volumesBefore, v.Name)
+		}
+
+		gomega.Eventually(func() error {
+			var current leaderworkerset.LeaderWorkerSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
+				return err
+			}
+			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
+			v[0], v[1] = v[1], v[0]
+			return k8sClient.Update(ctx, &current)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		// The leader StatefulSet must not be rewritten at all: an unchanged
+		// generation means its pod template never moved, so the StatefulSet
+		// controller has no reason to replace the leader pods.
+		gomega.Consistently(func(g gomega.Gomega) {
+			var after appsv1.StatefulSet
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &after)).To(gomega.Succeed())
+			g.Expect(after.Labels[leaderworkerset.RevisionKey]).To(gomega.Equal(revisionBefore), "reordering volumes started a new revision")
+
+			volumesAfter := make([]string, 0, len(after.Spec.Template.Spec.Volumes))
+			for _, v := range after.Spec.Template.Spec.Volumes {
+				volumesAfter = append(volumesAfter, v.Name)
+			}
+			g.Expect(volumesAfter).To(gomega.Equal(volumesBefore), "the leader statefulset template was re-rendered from the live spec")
+			g.Expect(after.Generation).To(gomega.Equal(generationBefore), "the leader statefulset was updated under an unchanged revision")
+		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
+	})
 })
