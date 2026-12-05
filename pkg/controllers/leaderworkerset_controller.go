@@ -275,7 +275,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// replicas is the target of the rollout, which includes the surge
 			// replicas, so a scheduling error during a rollout keeps them.
 			scaleDown = func() error { return r.scaleDownLeaderStatefulSet(ctx, leaderSts, replicas, partition) }
-			updateStatus = func() (bool, error) { return r.updateStatus(ctx, lws, targetRevisionKey) }
+			updateStatus = func() (bool, error) { return r.updateStatus(ctx, lws, targetRevisionKey, plan.wedged) }
 		}
 		return r.handleWorkloadSchedulingError(ctx, err, scaleDown, updateStatus)
 	}
@@ -342,7 +342,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	updateDone, err := r.updateStatus(ctx, lws, revisionutils.GetRevisionKey(revision))
+	updateDone, err := r.updateStatus(ctx, lws, revisionutils.GetRevisionKey(revision), plan.wedged)
 	if err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
@@ -719,6 +719,16 @@ type rollingUpdatePlan struct {
 	baseline *int32
 	floor    int32
 	requeue  bool
+	// wedged is true while an active Ordinal rolling update is held at its
+	// current partition because the only unavailable desired groups are ones
+	// that exhausted their restart budget. Such a group never becomes Ready
+	// again, so it permanently consumes part of the disruption budget: only
+	// maxSurge beyond it (a new ordinal) or maxUnavailable beyond its count
+	// (one more existing ordinal going unready) can move the partition, and
+	// with neither the groups below it keep their old revision until someone
+	// intervenes. Reported by updateConditions instead of re-deriving the
+	// budget there.
+	wedged bool
 }
 
 func parseNonNegativeInt32(raw string) (int32, error) {
@@ -1142,6 +1152,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		replicas:  targetReplicas,
 		baseline:  nextBaseline,
 		floor:     floor,
+		wedged:    rolloutWedgedByDegradedGroups(states, lwsReplicas, partition, nextPartition, userPartition, maxSurge, maxUnavailable),
 	}, nil
 }
 
@@ -1353,7 +1364,7 @@ func (r *LeaderWorkerSetReconciler) dryRunWorkerTemplate(ctx context.Context, lw
 // updates the condition of the leaderworkerset to either Progressing or Available.
 // leaderReplicas is the replica count of the leader StatefulSet, which exceeds
 // spec.replicas while a rolling update surges.
-func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, leaderReplicas int) (bool, bool, error) {
+func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, leaderReplicas int, rolloutWedged bool) (bool, bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	podSelector := client.MatchingLabels(map[string]string{
 		leaderworkerset.SetNameLabelKey:     lws.Name,
@@ -1473,14 +1484,12 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 	// A missing or unready non-degraded group can still make progress, even
 	// though Degraded remains true for the exhausted group.
 	otherGroupsPending := readyNonDegradedCount+desiredDegradedGroupCount < int(*lws.Spec.Replicas)
-	// A rollout that the disruption budget can no longer advance reports the
-	// exhausted budget instead of progress it will never make. See
-	// rolloutWedgedByDegradedGroups for when that is the case.
-	wedged, err := rolloutWedgedByDegradedGroups(lws, desiredDegradedGroupCount, otherGroupsPending)
-	if err != nil {
-		return false, false, err
-	}
-	if rolloutInProgress && !wedged {
+	// rolloutWedged is the planner's verdict on whether the disruption budget
+	// can no longer advance this rollout (see rollingUpdatePlan.wedged), so the
+	// status layer does not re-derive the budget itself. When it is true the
+	// rollout reports the exhausted budget instead of progress it will never
+	// make, and falls into the degraded branch below.
+	if rolloutInProgress && !rolloutWedged {
 		// upgradeInProgress is true when the upgrade replicas is smaller than the expected
 		// number of total replicas not including the burst replicas
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws))
@@ -1524,8 +1533,9 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 	return updateStatus || updateCondition, updateDone, nil
 }
 
-// rolloutWedgedByDegradedGroups reports whether an unfinished rollout can no
-// longer advance because desired groups have exhausted their restart budget.
+// rolloutWedgedByDegradedGroups reports whether an active Ordinal rolling
+// update cannot move its partition further because the only desired groups
+// that are not ready have exhausted their restart budget.
 //
 // Such a group never becomes Ready again, so it permanently consumes part of
 // the disruption budget. Once every other desired group is Ready, the rollout
@@ -1535,22 +1545,40 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 // existing ordinal to go unready. With neither, the partition is pinned and
 // the groups below it keep their old revision until someone intervenes.
 //
-// otherGroupsPending is the guard against reporting a rollout that is merely
-// mid-step as wedged: while a non-degraded desired group is missing or
-// unready, the rollout is still working through it.
-func rolloutWedgedByDegradedGroups(lws *leaderworkerset.LeaderWorkerSet, desiredDegradedGroupCount int, otherGroupsPending bool) (bool, error) {
-	if desiredDegradedGroupCount == 0 || otherGroupsPending {
-		return false, nil
+// This is the planner's own reading of the states and budget it just used to
+// compute nextPartition, so updateConditions never re-derives them. A step that
+// still moves the partition down is progress regardless of which groups are
+// degraded, and a partition at the user partition means the rollout is done
+// rather than wedged, which also covers a plan with no active rollout.
+func rolloutWedgedByDegradedGroups(states []replicaState, lwsReplicas, currentPartition, nextPartition, userPartition int32, maxSurge, maxUnavailable int) bool {
+	if nextPartition < currentPartition || nextPartition <= userPartition || maxSurge > 0 {
+		return false
 	}
-	maxSurge, maxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, int(*lws.Spec.Replicas))
-	if err != nil {
-		return false, err
+	var degraded, unready int32
+	for idx := int32(0); idx < lwsReplicas; idx++ {
+		if int(idx) >= len(states) || !states[idx].ready {
+			unready++
+			if int(idx) < len(states) && states[idx].degraded {
+				degraded++
+			}
+			continue
+		}
+		if states[idx].degraded {
+			degraded++
+		}
 	}
-	return maxSurge == 0 && maxUnavailable <= desiredDegradedGroupCount, nil
+	// Only readiness matters: the groups still below the partition run the old
+	// revision by design, so they are not evidence of a group that cannot
+	// recover. A missing or unready non-degraded group can still make progress,
+	// so a rollout that is merely mid-step is not wedged.
+	return degraded > 0 && unready == degraded && maxUnavailable <= int(degraded)
 }
 
 // Updates status and condition of LeaderWorkerSet and returns whether or not an update actually occurred.
-func (r *LeaderWorkerSetReconciler) updateStatus(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (bool, error) {
+// rolloutWedged is the planner's verdict for this pass, so the conditions report
+// a stalled rollout without recomputing the disruption budget. Callers that do
+// not have a plan pass false, which reports progress as before.
+func (r *LeaderWorkerSetReconciler) updateStatus(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, rolloutWedged bool) (bool, error) {
 	updateStatus := false
 	log := ctrl.LoggerFrom(ctx)
 
@@ -1581,7 +1609,7 @@ func (r *LeaderWorkerSetReconciler) updateStatus(ctx context.Context, lws *leade
 	updateStatus = updateStatus || selectorUpdated
 
 	// check if an update is needed
-	updateConditions, updateDone, err := r.updateConditions(ctx, lws, revisionKey, int(ptr.Deref(sts.Spec.Replicas, 1)))
+	updateConditions, updateDone, err := r.updateConditions(ctx, lws, revisionKey, int(ptr.Deref(sts.Spec.Replicas, 1)), rolloutWedged)
 	if err != nil {
 		return false, err
 	}

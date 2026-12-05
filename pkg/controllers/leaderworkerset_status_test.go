@@ -346,6 +346,9 @@ func TestUpdateConditions(t *testing.T) {
 		wantUpdatedReplicas int32
 		wantConditions      []string
 		wantErr             bool
+		// rolloutWedged is the planner's verdict passed in; the status layer
+		// must not re-derive it.
+		rolloutWedged bool
 	}{
 		{
 			name: "all groups ready and on the current revision, the set is Available",
@@ -546,6 +549,57 @@ func TestUpdateConditions(t *testing.T) {
 			wantConditions:      []string{string(leaderworkerset.LeaderWorkerSetAvailable)},
 		},
 		{
+			name: "a rollout the planner reports as wedged withdraws Progressing but stays UpdateInProgress",
+			lws:  wrappers.BuildLeaderWorkerSet("default").Replica(2).Size(2).Obj(),
+			objs: func() []client.Object {
+				lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+				// Group 1 exhausted its restart budget and never becomes Ready
+				// again; group 0 still runs the old revision behind it.
+				degraded := lwsStatusLeaderPod(lws, 1, currentRevision, false)
+				degraded.Status = corev1.PodStatus{}
+				degraded.Annotations = map[string]string{leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey: "true"}
+				return []client.Object{
+					lwsStatusLeaderPod(lws, 0, oldRevision, true), lwsStatusWorkerSts(lws, 0, oldRevision, true),
+					degraded, lwsStatusWorkerSts(lws, 1, currentRevision, true),
+				}
+			}(),
+			rolloutWedged: true,
+			wantUpdate:    true,
+			// The same fixture reports progress when the planner does not call
+			// the rollout wedged, so this case pins the withdrawn claim only.
+			wantUpdateDone:      false,
+			wantReadyReplicas:   1,
+			wantUpdatedReplicas: 1,
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetDegraded),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+		{
+			name: "the same degraded fixture still reports Progressing when the planner says the rollout can advance",
+			lws:  wrappers.BuildLeaderWorkerSet("default").Replica(2).Size(2).Obj(),
+			objs: func() []client.Object {
+				lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+				degraded := lwsStatusLeaderPod(lws, 1, currentRevision, false)
+				degraded.Status = corev1.PodStatus{}
+				degraded.Annotations = map[string]string{leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey: "true"}
+				return []client.Object{
+					lwsStatusLeaderPod(lws, 0, oldRevision, true), lwsStatusWorkerSts(lws, 0, oldRevision, true),
+					degraded, lwsStatusWorkerSts(lws, 1, currentRevision, true),
+				}
+			}(),
+			rolloutWedged:       false,
+			wantUpdate:          true,
+			wantUpdateDone:      false,
+			wantReadyReplicas:   1,
+			wantUpdatedReplicas: 1,
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetDegraded),
+				string(leaderworkerset.LeaderWorkerSetProgressing),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+		{
 			name: "leader pod with an unparsable group index surfaces an error",
 			lws:  wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(2).Obj(),
 			objs: func() []client.Object {
@@ -562,7 +616,7 @@ func TestUpdateConditions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reconciler, _ := lwsStatusNewReconciler(t, tc.objs...)
 
-			gotUpdate, gotUpdateDone, err := reconciler.updateConditions(context.Background(), tc.lws, currentRevision, int(*tc.lws.Spec.Replicas))
+			gotUpdate, gotUpdateDone, err := reconciler.updateConditions(context.Background(), tc.lws, currentRevision, int(*tc.lws.Spec.Replicas), tc.rolloutWedged)
 			if tc.wantErr != (err != nil) {
 				t.Fatalf("updateConditions() error = %v, wantErr %t", err, tc.wantErr)
 			}
@@ -596,7 +650,7 @@ func TestUpdateConditionsListError(t *testing.T) {
 		},
 	})
 
-	if _, _, err := reconciler.updateConditions(context.Background(), lws, "rev", int(*lws.Spec.Replicas)); err == nil {
+	if _, _, err := reconciler.updateConditions(context.Background(), lws, "rev", int(*lws.Spec.Replicas), false); err == nil {
 		t.Fatal("updateConditions() error = nil, want an error")
 	}
 }
@@ -650,7 +704,7 @@ func TestUpdateStatus(t *testing.T) {
 			lwsStatusLeaderPod(lws, 1, revisionKey, true), lwsStatusWorkerSts(lws, 1, revisionKey, true),
 		)
 
-		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey)
+		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey, false)
 		if err != nil {
 			t.Fatalf("updateStatus() unexpected error: %v", err)
 		}
@@ -721,7 +775,7 @@ func TestUpdateStatus(t *testing.T) {
 			},
 		}, lws, leaderSts, lwsStatusLeaderPod(lws, 0, revisionKey, true))
 
-		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey)
+		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey, false)
 		if err != nil {
 			t.Fatalf("updateStatus() unexpected error: %v", err)
 		}
@@ -737,7 +791,7 @@ func TestUpdateStatus(t *testing.T) {
 		lws := wrappers.BuildLeaderWorkerSet("default").Obj()
 		reconciler, _ := lwsStatusNewReconciler(t, lws)
 
-		if _, err := reconciler.updateStatus(context.Background(), lws, revisionKey); !apierrors.IsNotFound(err) {
+		if _, err := reconciler.updateStatus(context.Background(), lws, revisionKey, false); !apierrors.IsNotFound(err) {
 			t.Fatalf("updateStatus() error = %v, want NotFound", err)
 		}
 	})
@@ -755,7 +809,7 @@ func TestUpdateStatus(t *testing.T) {
 			},
 		}, lws, leaderSts, lwsStatusLeaderPod(lws, 0, revisionKey, true))
 
-		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey)
+		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey, false)
 		if !apierrors.IsConflict(err) {
 			t.Fatalf("updateStatus() error = %v, want Conflict", err)
 		}
@@ -1147,5 +1201,109 @@ func TestServerSideApplyPropagatesApplyErrors(t *testing.T) {
 
 	if err := reconciler.SSAWithStatefulset(context.Background(), lws, 0, 2, "rev-1"); err == nil {
 		t.Fatal("SSAWithStatefulset() error = nil, want the apply error")
+	}
+}
+
+// TestRolloutWedgedByDegradedGroups pins the planner's verdict on a rollout that
+// the disruption budget can no longer advance, so updateConditions never has to
+// re-derive the budget itself.
+func TestRolloutWedgedByDegradedGroups(t *testing.T) {
+	ready := replicaState{ready: true, updated: true}
+	degradedState := replicaState{degraded: true, updated: true}
+	unready := replicaState{updated: true}
+
+	tests := []struct {
+		name             string
+		states           []replicaState
+		lwsReplicas      int32
+		currentPartition int32
+		nextPartition    int32
+		userPartition    int32
+		maxSurge         int
+		maxUnavailable   int
+		want             bool
+	}{
+		{
+			name:             "degraded group is the only unavailable one and the budget has no room",
+			states:           []replicaState{ready, ready, degradedState},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    2,
+			maxUnavailable:   1,
+			want:             true,
+		},
+		{
+			name:             "maxUnavailable beyond the degraded count still has room",
+			states:           []replicaState{ready, ready, degradedState},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    2,
+			maxUnavailable:   2,
+			want:             false,
+		},
+		{
+			name:             "maxSurge gives the rollout a new ordinal to work with",
+			states:           []replicaState{ready, ready, degradedState},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    2,
+			maxSurge:         1,
+			maxUnavailable:   1,
+			want:             false,
+		},
+		{
+			name:             "a non-degraded group still unready means the rollout is merely mid-step",
+			states:           []replicaState{ready, unready, degradedState},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    2,
+			maxUnavailable:   1,
+			want:             false,
+		},
+		{
+			name:             "a partition step is progress even with a degraded group",
+			states:           []replicaState{ready, ready, degradedState},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    1,
+			maxUnavailable:   1,
+			want:             false,
+		},
+		{
+			name:             "no degraded group at all",
+			states:           []replicaState{ready, ready, ready},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    2,
+			maxUnavailable:   1,
+			want:             false,
+		},
+		{
+			name:             "the user partition was reached, so the rollout is finished rather than wedged",
+			states:           []replicaState{ready, ready, degradedState},
+			lwsReplicas:      3,
+			currentPartition: 0,
+			nextPartition:    0,
+			maxUnavailable:   1,
+			want:             false,
+		},
+		{
+			name:             "a missing state counts as unready, not as a degraded group",
+			states:           []replicaState{ready, ready},
+			lwsReplicas:      3,
+			currentPartition: 2,
+			nextPartition:    2,
+			maxUnavailable:   1,
+			want:             false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rolloutWedgedByDegradedGroups(tc.states, tc.lwsReplicas, tc.currentPartition, tc.nextPartition, tc.userPartition, tc.maxSurge, tc.maxUnavailable)
+			if got != tc.want {
+				t.Errorf("rolloutWedgedByDegradedGroups() = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
