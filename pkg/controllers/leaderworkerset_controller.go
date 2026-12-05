@@ -1472,8 +1472,15 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 	// A degraded group is terminal only when all other desired groups are ready.
 	// A missing or unready non-degraded group can still make progress, even
 	// though Degraded remains true for the exhausted group.
-	progressing := rolloutInProgress || readyNonDegradedCount+desiredDegradedGroupCount < int(*lws.Spec.Replicas)
-	if rolloutInProgress {
+	otherGroupsPending := readyNonDegradedCount+desiredDegradedGroupCount < int(*lws.Spec.Replicas)
+	// A rollout that the disruption budget can no longer advance reports the
+	// exhausted budget instead of progress it will never make. See
+	// rolloutWedgedByDegradedGroups for when that is the case.
+	wedged, err := rolloutWedgedByDegradedGroups(lws, desiredDegradedGroupCount, otherGroupsPending)
+	if err != nil {
+		return false, false, err
+	}
+	if rolloutInProgress && !wedged {
 		// upgradeInProgress is true when the upgrade replicas is smaller than the expected
 		// number of total replicas not including the burst replicas
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws))
@@ -1486,8 +1493,13 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 			makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, "ReplicaRestartBudgetExceeded", "Automatic recovery is stopped for one or more replicas"),
 			makeFalseCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws, "ReplicaRestartBudgetExceeded", "No rolling update is in progress"),
 		)
-		if progressing {
+		if otherGroupsPending {
 			conditions[len(conditions)-2] = makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
+		}
+		// A wedged rollout is still an unfinished rollout, so keep reporting it
+		// as in progress; only the claim of progress is withdrawn.
+		if rolloutInProgress {
+			conditions[len(conditions)-1] = makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws)
 		}
 	} else {
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws))
@@ -1510,6 +1522,31 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 		r.recordConditionEvents(lws, previousConditions, conditions, degraded, fmt.Sprintf(", with %d groups ready of total %d groups", readyCount, int(*lws.Spec.Replicas)))
 	}
 	return updateStatus || updateCondition, updateDone, nil
+}
+
+// rolloutWedgedByDegradedGroups reports whether an unfinished rollout can no
+// longer advance because desired groups have exhausted their restart budget.
+//
+// Such a group never becomes Ready again, so it permanently consumes part of
+// the disruption budget. Once every other desired group is Ready, the rollout
+// can only continue by taking one of them down, which the budget allows only
+// when it still has room beyond the degraded groups: maxSurge adds a new
+// ordinal, and maxUnavailable beyond the degraded count allows one more
+// existing ordinal to go unready. With neither, the partition is pinned and
+// the groups below it keep their old revision until someone intervenes.
+//
+// otherGroupsPending is the guard against reporting a rollout that is merely
+// mid-step as wedged: while a non-degraded desired group is missing or
+// unready, the rollout is still working through it.
+func rolloutWedgedByDegradedGroups(lws *leaderworkerset.LeaderWorkerSet, desiredDegradedGroupCount int, otherGroupsPending bool) (bool, error) {
+	if desiredDegradedGroupCount == 0 || otherGroupsPending {
+		return false, nil
+	}
+	maxSurge, maxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, int(*lws.Spec.Replicas))
+	if err != nil {
+		return false, err
+	}
+	return maxSurge == 0 && maxUnavailable <= desiredDegradedGroupCount, nil
 }
 
 // Updates status and condition of LeaderWorkerSet and returns whether or not an update actually occurred.
