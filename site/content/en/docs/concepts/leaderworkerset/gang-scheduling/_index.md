@@ -67,6 +67,16 @@ PodGroups keep the minimum they were created with, and new ones take the
 template's current minimum, including the PodGroups of a replica of the
 previous size that is recreated before the rollout replaces it.
 
+With the LWS `WorkloadAwareSchedulingCompositePodGroup` feature gate, which
+needs the Kubernetes `CompositePodGroup` feature gate, the parent can also
+place the LWS below one of its CompositePodGroups with the
+`scheduling.k8s.io/parent-compositepodgroup` annotation. The PodGroups of the
+LWS are then attached to that CompositePodGroup.
+
+LWS creates no pods until the parent CompositePodGroup exists. Meanwhile the
+`WorkloadSchedulingCreated` condition is False with reason
+`ParentCompositePodGroupNotReady`.
+
 LWS creates the `Workload` before creating member pods. Runtime `PodGroup`
 creation depends on the scheduling level:
 

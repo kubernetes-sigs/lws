@@ -314,7 +314,7 @@ func (r *LeaderWorkerSetWebhook) validateScheduling(ctx context.Context, oldLws,
 		// Users or a parent controller may set these KEP-6089 annotations; LWS does not.
 		// group-template-name names a template in a parent-owned Workload and requires
 		// a controller owner. parent-compositepodgroup is optional and requires the
-		// template annotation; Phase 1 stores it and does not Get a CompositePodGroup.
+		// template annotation; the controller reads the CompositePodGroup, admission does not.
 		// Delegated scheduling is limited to whole-LWS or replica mode.
 		templateName, delegated := lws.Annotations[schedulerprovider.GroupTemplateNameAnnotation]
 		parentName, hasParent := lws.Annotations[schedulerprovider.ParentCompositePodGroupAnnotation]
