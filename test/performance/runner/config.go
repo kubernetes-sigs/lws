@@ -20,15 +20,22 @@ import (
 	"os"
 
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/test/wrappers"
 )
 
-// classLabel is set on every generated LeaderWorkerSet, to the name of its class.
-const classLabel = "performance.lws.x-k8s.io/class"
+const (
+	// classLabel is set on every generated LeaderWorkerSet, to the name of its class.
+	classLabel = "performance.lws.x-k8s.io/class"
+	// claimName is the name of the ResourceClaim in the pods of a class that
+	// sets devicesPerPod, and of the device request in its template.
+	claimName = "devices"
+)
 
 // Config describes the workload a run generates and the phases it times.
 type Config struct {
@@ -41,6 +48,10 @@ type Config struct {
 	// on the simulated nodes.
 	NodeSelector map[string]string   `json:"nodeSelector,omitempty"`
 	Tolerations  []corev1.Toleration `json:"tolerations,omitempty"`
+	// DeviceClassName is the DeviceClass the ResourceClaimTemplates of the
+	// classes that set devicesPerPod request devices from. Required when a
+	// class sets devicesPerPod.
+	DeviceClassName string `json:"deviceClassName,omitempty"`
 	// Classes are the workload shapes, for example many small LeaderWorkerSets
 	// and a few large ones.
 	Classes []Class `json:"classes"`
@@ -59,6 +70,10 @@ type Class struct {
 	Size     int32 `json:"size"`
 	// GroupIdentity is Ordinal when unset.
 	GroupIdentity leaderworkerset.GroupIdentityType `json:"groupIdentity,omitempty"`
+	// DevicesPerPod, when set, gives every pod of the class its own
+	// ResourceClaim for that many devices, from a ResourceClaimTemplate the
+	// runner creates for the class.
+	DevicesPerPod int64 `json:"devicesPerPod,omitempty"`
 }
 
 // ScalePhase sets the replicas of every LeaderWorkerSet of the listed classes.
@@ -95,6 +110,9 @@ func (c *Config) validate() error {
 		// The API server validates the rest of the LeaderWorkerSet.
 		if class.Count < 1 {
 			return fmt.Errorf("class %s: count must be at least 1", class.Name)
+		}
+		if class.DevicesPerPod < 0 || (class.DevicesPerPod > 0 && c.DeviceClassName == "") {
+			return fmt.Errorf("class %s: devicesPerPod must not be negative and needs deviceClassName", class.Name)
 		}
 	}
 	phases := map[string]bool{phaseCreate: true}
@@ -136,6 +154,48 @@ func (c *Config) buildLeaderWorkerSet(class Class, index int) *leaderworkerset.L
 	for _, spec := range []*corev1.PodSpec{&template.LeaderTemplate.Spec, &template.WorkerTemplate.Spec} {
 		spec.NodeSelector = c.NodeSelector
 		spec.Tolerations = c.Tolerations
+		if class.DevicesPerPod > 0 {
+			spec.ResourceClaims = []corev1.PodResourceClaim{{Name: claimName, ResourceClaimTemplateName: ptr.To(resourceClaimTemplateName(class))}}
+			for i := range spec.Containers {
+				spec.Containers[i].Resources.Claims = []corev1.ResourceClaim{{Name: claimName}}
+			}
+		}
 	}
 	return lws
+}
+
+// usesDevices reports whether a class of the config sets devicesPerPod.
+func (c *Config) usesDevices() bool {
+	for _, class := range c.Classes {
+		if class.DevicesPerPod > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceClaimTemplateName(class Class) string {
+	return class.Name
+}
+
+// buildResourceClaimTemplate generates the template the pods of a class that
+// sets devicesPerPod get their ResourceClaims from.
+func (c *Config) buildResourceClaimTemplate(class Class) *resourcev1.ResourceClaimTemplate {
+	return &resourcev1.ResourceClaimTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: resourceClaimTemplateName(class), Namespace: c.Namespace},
+		Spec: resourcev1.ResourceClaimTemplateSpec{
+			Spec: resourcev1.ResourceClaimSpec{
+				Devices: resourcev1.DeviceClaim{
+					Requests: []resourcev1.DeviceRequest{{
+						Name: claimName,
+						Exactly: &resourcev1.ExactDeviceRequest{
+							DeviceClassName: c.DeviceClassName,
+							AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
+							Count:           class.DevicesPerPod,
+						},
+					}},
+				},
+			},
+		},
+	}
 }

@@ -1,0 +1,20 @@
+# The baseline shapes with a ResourceClaim in every pod, from a
+# ResourceClaimTemplate per class. 640 pods and 1600 devices after creation,
+# 960 pods and 1920 devices after scale-up, and 320 pods and 800 devices after
+# scale-down. The default 20 KWOK nodes publish 2560 devices.
+namespace: lws-performance
+timeout: 15m
+nodeSelector: {type: kwok}
+tolerations:
+- {key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}
+deviceClassName: gpu.performance.lws.x-k8s.io
+classes:
+- {name: small-ordinal, count: 40, replicas: 2, size: 2, devicesPerPod: 1}
+- {name: small-hash, count: 40, replicas: 2, size: 2, groupIdentity: Hash, devicesPerPod: 1}
+- {name: large-ordinal, count: 2, replicas: 10, size: 8, devicesPerPod: 4}
+- {name: large-hash, count: 2, replicas: 10, size: 8, groupIdentity: Hash, devicesPerPod: 4}
+scale:
+- name: scale-up
+  replicas: {small-ordinal: 4, small-hash: 4}
+- name: scale-down
+  replicas: {small-ordinal: 1, small-hash: 1, large-ordinal: 5, large-hash: 5}
