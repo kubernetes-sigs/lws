@@ -447,7 +447,7 @@ func TestCanaryRestrictionsAndRetiredHistory(t *testing.T) {
 					executor.setCanaryMessage("another slice retains its singleton pair", false)
 					require.Contains(t, executor.canaryMessage, tc.message, "later informational messages cannot hide a baseline problem")
 					r := newTestReconciler(c)
-					require.NoError(t, r.updateStatus(t.Context(), ds, []string{"prefill"}, "new", desired, nil, ptr.To(false), executor.canaryMessage))
+					require.NoError(t, r.updateStatus(t.Context(), ds, []string{"prefill"}, "new", desired, nil, ptr.To(false), executor.canaryMessage, nil))
 					require.Equal(t, "RolloutInProgress", meta.FindStatusCondition(ds.Status.Conditions, "Progressing").Reason)
 				}
 				stored := &leaderv1.LeaderWorkerSet{}
@@ -509,7 +509,7 @@ func TestCanaryExistingRolesCanResize(t *testing.T) {
 			if tc.desired[0] == 1 {
 				require.NoError(t, c.Create(t.Context(), ds))
 				r := newTestReconciler(c)
-				require.NoError(t, r.updateStatus(t.Context(), ds, testRoleNames(), "new", resolveDesiredReplicasByRole(ds, nil), nil, ptr.To(true), executor.canaryMessage))
+				require.NoError(t, r.updateStatus(t.Context(), ds, testRoleNames(), "new", resolveDesiredReplicasByRole(ds, nil), nil, ptr.To(true), executor.canaryMessage, nil))
 				require.Equal(t, "RolloutInProgress", progressingReason(ds), "retained excess must not be reported as an exact hold")
 			}
 		})

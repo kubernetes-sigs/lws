@@ -1361,6 +1361,7 @@ func TestReconcileExistingRolloutBootstrapsThenWaitsForReadiness(t *testing.T) {
 		event := <-recorder.Events
 		assert.Contains(t, event, EventReasonRevisionDrainBlocked)
 		assert.Contains(t, event, "Waiting to retire an old revision for slice 0:")
+		assert.Empty(t, executor.stalledMessages, "a starting group is a wait, not a stall")
 	}
 }
 
