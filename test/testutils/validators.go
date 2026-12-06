@@ -460,7 +460,7 @@ func ExpectLeaderWorkerSetUnavailable(ctx context.Context, k8sClient client.Clie
 	gomega.Eventually(CheckLeaderWorkerSetHasCondition, Timeout, Interval).WithArguments(ctx, k8sClient, lws, condition).Should(gomega.Equal(true))
 }
 
-// ValidateLatestEvent will return true if the latest event is as you want.
+// ValidateEvent waits until an event with the given reason, type and note exists in the namespace.
 func ValidateEvent(ctx context.Context, k8sClient client.Client, eventReason string, eventType string, eventNote string, namespace string) {
 	gomega.Eventually(func() error {
 		events := &eventsv1.EventList{}
@@ -468,24 +468,26 @@ func ValidateEvent(ctx context.Context, k8sClient client.Client, eventReason str
 			return err
 		}
 
-		length := len(events.Items)
-		if length == 0 {
-			return fmt.Errorf("no events currently exist")
-		}
-
+		// On a mismatch, report the events with the expected reason. The first
+		// event in the list is usually unrelated and hides what was emitted.
+		// client-go keys an EventSeries without the note, so a later note can be
+		// folded into an earlier event. The series count shows that it happened.
+		var sameReason []string
 		for _, item := range events.Items {
 			if item.Reason == eventReason && item.Type == eventType && item.Note == eventNote {
 				return nil
 			}
+			if item.Reason == eventReason {
+				desc := fmt.Sprintf("t:%v n:%q", item.Type, item.Note)
+				if item.Series != nil {
+					desc += fmt.Sprintf(" series:%d", item.Series.Count)
+				}
+				sameReason = append(sameReason, desc)
+			}
 		}
 
-		fmt.Printf("Events found in namespace %s:\n", namespace)
-		for _, item := range events.Items {
-			fmt.Printf("  Reason: %s, Type: %s, Note: %s\n", item.Reason, item.Type, item.Note)
-		}
-
-		return fmt.Errorf("mismatch with the expected event: expected r:%v t:%v n:%v; got r:%v t:%v n:%v", eventReason, eventType, eventNote, events.Items[0].Reason, events.Items[0].Type, events.Items[0].Note)
-
+		return fmt.Errorf("no event r:%v t:%v n:%q among %d events in namespace %s; events with reason %v: %v",
+			eventReason, eventType, eventNote, len(events.Items), namespace, eventReason, sameReason)
 	}, Timeout, Interval).Should(gomega.BeNil())
 }
 
