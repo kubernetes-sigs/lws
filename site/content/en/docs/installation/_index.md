@@ -255,7 +255,7 @@ kubectl api-resources --api-group=scheduling.k8s.io | grep -E 'workloads|podgrou
 ```
 
 The output must include `workloads` and `podgroups` at version `v1beta1`.
-Then follow the [native gang scheduling quickstart](../examples/leaderworkerset/gang-scheduling/).
+Then follow the [native gang scheduling quickstart](../examples/leaderworkerset/gang-scheduling/#gang-scheduling-was).
 
 > **Operational notes:**
 > - When `gangSchedulingManagement.schedulerProvider` is set to `kubernetes`, `lws-controller-manager` indexes and watches `scheduling.k8s.io/v1beta1` `Workload` and `PodGroup` at startup and exits if those APIs are not served (for example, if `GenericWorkload` or the `scheduling.k8s.io/v1beta1` runtime config is disabled), even for `LeaderWorkerSet` objects that do not set `spec.scheduling`. Remove the `gangSchedulingManagement` block before disabling the upstream Kubernetes APIs.

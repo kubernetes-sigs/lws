@@ -18,6 +18,4 @@ worker pods. Each guide isolates one feature and ships both a `vllm.yaml` and a
 - [Topology-aware scheduling](topology-aware-scheduling/): pin each group to one
   topology domain with `exclusive-topology`.
 - [Gang scheduling](gang-scheduling/): schedule each leader-worker replica as
-  an all-or-nothing gang with native Kubernetes scheduling.
-- [Volcano gang scheduling](volcano-gang-scheduling/): schedule each
-  leader-worker replica as a gang with the Volcano scheduler.
+  an all-or-nothing gang with native Kubernetes scheduling or Volcano.

@@ -128,7 +128,7 @@ changes remain supported.
 `WorkloadSchedulingCreated=True` on the LeaderWorkerSet means LWS created the
 requested scheduling objects. It does not mean the gang was placed or that
 the replica is healthy. Use PodGroup conditions and pod placement to inspect
-scheduler progress, as shown in the [quickstart](../../../examples/leaderworkerset/gang-scheduling/#inspect-the-scheduling-objects).
+scheduler progress, as shown in the [quickstart](../../../examples/leaderworkerset/gang-scheduling/#verify-scheduling-was).
 
 ## Upgrading LWS
 
