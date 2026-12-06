@@ -50,6 +50,16 @@ func PodDeleted(pod corev1.Pod) bool {
 	return pod.DeletionTimestamp != nil
 }
 
+// PodFailed reports whether the pod is in the terminal Failed phase.
+func PodFailed(pod corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed
+}
+
+// PodTerminal reports whether the pod has reached a terminal phase (Failed or Succeeded).
+func PodTerminal(pod corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
+}
+
 // LeaderPod check is the pod is a leader pod
 // HasSchedulingGate reports whether the pod still carries the named scheduling gate.
 func HasSchedulingGate(pod *corev1.Pod, name string) bool {

@@ -494,4 +494,119 @@ var _ = ginkgo.Describe("Group replacement policy", func() {
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 		testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
 	})
+
+	ginkgo.It("deletes a failed Hash leader and admits its gated replacement", func() {
+		ctx := context.Background()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "lws-ns-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+		lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(1).Size(2).
+			RestartPolicy(leaderworkerset.NoneRestartPolicy).Obj()
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+		var deploy appsv1.Deployment
+		gomega.Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &deploy)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		revisionKey := deploy.Labels[leaderworkerset.RevisionKey]
+
+		old := makeHashLeader(lws, "failed-leader", revisionKey, false)
+		gomega.Expect(k8sClient.Create(ctx, old)).To(gomega.Succeed())
+		gomega.Eventually(func() error {
+			var sts appsv1.StatefulSet
+			return k8sClient.Get(ctx, types.NamespacedName{Namespace: old.Namespace, Name: old.Spec.Hostname}, &sts)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		replacement := makeHashLeader(lws, "replacement-leader", revisionKey, true)
+		gomega.Expect(k8sClient.Create(ctx, replacement)).To(gomega.Succeed())
+
+		ginkgo.By("transitioning the old Hash leader to Failed (simulating kubelet eviction)")
+		gomega.Eventually(func() error {
+			var pod corev1.Pod
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &pod); err != nil {
+				return err
+			}
+			pod.Status.Phase = corev1.PodFailed
+			pod.Status.Reason = "Evicted"
+			return k8sClient.Status().Update(ctx, &pod)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying the controller deletes the failed leader with foreground propagation")
+		gomega.Eventually(func(g gomega.Gomega) {
+			var pod corev1.Pod
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &pod)).To(gomega.Succeed())
+			g.Expect(pod.DeletionTimestamp).NotTo(gomega.BeNil())
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("completing foreground deletion in envtest (no kube-controller-manager GC) and admitting the replacement")
+		gomega.Eventually(func() error {
+			var pod corev1.Pod
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &pod); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			pod.Finalizers = nil
+			return k8sClient.Update(ctx, &pod)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		gomega.Eventually(func() bool {
+			var pod corev1.Pod
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), &pod); err != nil {
+				return false
+			}
+			if podutils.HasSchedulingGate(&pod, leaderworkerset.GroupReplacementSchedulingGate) {
+				return false
+			}
+			var sts appsv1.StatefulSet
+			return k8sClient.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Spec.Hostname}, &sts) == nil
+		}, testing.Timeout, testing.Interval).Should(gomega.BeTrue())
+	})
+
+	ginkgo.It("retains a failed Hash leader and holds back its gated replacement when maxGroupRestarts is exhausted", func() {
+		ctx := context.Background()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "lws-ns-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+		lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(1).Size(2).
+			RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).MaxGroupRestarts(0).Obj()
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+		var deploy appsv1.Deployment
+		gomega.Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &deploy)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		revisionKey := deploy.Labels[leaderworkerset.RevisionKey]
+
+		old := makeHashLeader(lws, "exhausted-failed-leader", revisionKey, false)
+		gomega.Expect(k8sClient.Create(ctx, old)).To(gomega.Succeed())
+		replacement := makeHashLeader(lws, "held-replacement-leader", revisionKey, true)
+		gomega.Expect(k8sClient.Create(ctx, replacement)).To(gomega.Succeed())
+
+		gomega.Eventually(func() error {
+			var pod corev1.Pod
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &pod); err != nil {
+				return err
+			}
+			pod.Status.Phase = corev1.PodFailed
+			pod.Status.Reason = "Evicted"
+			return k8sClient.Status().Update(ctx, &pod)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			var pod corev1.Pod
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &pod)).To(gomega.Succeed())
+			g.Expect(pod.DeletionTimestamp).NotTo(gomega.BeNil())
+			g.Expect(pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey]).To(gomega.Equal("true"))
+			g.Expect(pod.Finalizers).To(gomega.ContainElement(leaderworkerset.GroupRestartBudgetCleanupFinalizer))
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		gomega.Consistently(func() bool {
+			var pod corev1.Pod
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), &pod); err != nil {
+				return false
+			}
+			return podutils.HasSchedulingGate(&pod, leaderworkerset.GroupReplacementSchedulingGate)
+		}, 2*time.Second, testing.Interval).Should(gomega.BeTrue())
+	})
 })
