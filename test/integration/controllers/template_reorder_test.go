@@ -153,4 +153,55 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 			g.Expect(after.Generation).To(gomega.Equal(generationBefore), "the leader statefulset was updated under an unchanged revision")
 		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
 	})
+
+	// Hash mode renders the leader Deployment through a separate call, so it
+	// needs its own entry: the Ordinal one above does not reach it.
+	ginkgo.It("does not rewrite the leader deployment in hash mode when the leader template is the worker template", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "reorder-leader-hash-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+		lws := wrappers.BuildLeaderWorkerSet(ns.Name).Replica(2).Size(2).Obj()
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		lws.Spec.LeaderWorkerTemplate.LeaderTemplate = nil
+		lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes = []corev1.Volume{
+			{Name: "a-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "b-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		}
+		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+		var before appsv1.Deployment
+		gomega.Eventually(func() error {
+			return k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &before)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		revisionBefore := before.Labels[leaderworkerset.RevisionKey]
+		gomega.Expect(revisionBefore).NotTo(gomega.BeEmpty())
+		generationBefore := before.Generation
+		volumesBefore := make([]string, 0, len(before.Spec.Template.Spec.Volumes))
+		for _, v := range before.Spec.Template.Spec.Volumes {
+			volumesBefore = append(volumesBefore, v.Name)
+		}
+
+		gomega.Eventually(func() error {
+			var current leaderworkerset.LeaderWorkerSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
+				return err
+			}
+			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
+			v[0], v[1] = v[1], v[0]
+			return k8sClient.Update(ctx, &current)
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			var after appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &after)).To(gomega.Succeed())
+			g.Expect(after.Labels[leaderworkerset.RevisionKey]).To(gomega.Equal(revisionBefore), "reordering volumes started a new revision")
+
+			volumesAfter := make([]string, 0, len(after.Spec.Template.Spec.Volumes))
+			for _, v := range after.Spec.Template.Spec.Volumes {
+				volumesAfter = append(volumesAfter, v.Name)
+			}
+			g.Expect(volumesAfter).To(gomega.Equal(volumesBefore), "the leader deployment template was re-rendered from the live spec")
+			g.Expect(after.Generation).To(gomega.Equal(generationBefore), "the leader deployment was updated under an unchanged revision")
+		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
+	})
 })

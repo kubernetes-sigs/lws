@@ -304,7 +304,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// templates still carry the new order. Rendering from the live spec would
 	// then change the StatefulSet pod template under an unchanged revision key,
 	// and the StatefulSet controller would replace every leader pod on its own,
-	// outside the rollout this PR exists to avoid.
+	// outside the LWS rollout.
 	leaderLws, err := revisionutils.ApplyRevision(lws, revision)
 	if err != nil {
 		log.Error(err, "Applying revision to the leader workload spec")
