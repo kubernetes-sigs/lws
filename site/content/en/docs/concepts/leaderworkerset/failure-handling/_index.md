@@ -91,6 +91,12 @@ When a group exhausts its budget, LWS:
 3. Sets `Degraded=True` with reason `ReplicaRestartBudgetExceeded`. Other
    replica groups continue running.
 
+An exhausted group never becomes Ready, so it can leave a rolling update with no
+step that fits `maxSurge` and `maxUnavailable`. LWS then sets `Progressing=False`
+with reason `RolloutStalled` and records one `RolloutStalled` warning event.
+Recovering the group, or raising `maxSurge` or `maxUnavailable`, lets the
+rollout continue.
+
 {{% alert title="Kubernetes version requirement" color="warning" %}}
 Budget exhaustion handling requires Kubernetes 1.27 or later. It relies on the
 [Kubernetes 1.27+ Pod deletion flow](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#termination-of-pods)
