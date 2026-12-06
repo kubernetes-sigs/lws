@@ -885,7 +885,12 @@ must not create a second Workload.
 When an LWS has a registered controller owner and the root delegates runtime
 group management:
 
-1. LWS follows the controller-owner chain and discovers the root Workload.
+1. LWS reads the Workload named by `scheduling.k8s.io/workload-name`, which
+   [KEP-6089][kep6089] requires whenever `group-template-name` is set. A named
+   Workload that does not exist yet keeps the LWS pending. LWS does not look
+   for another one. Only when the annotation is absent, as on objects created
+   by a parent that predates it, LWS follows the controller-owner chain and
+   discovers the root Workload.
 2. The parent supplies
    `scheduling.k8s.io/group-template-name` on the child LWS to select the
    Workload template.
@@ -900,7 +905,8 @@ group management:
 
 The annotations are controller-to-controller linkage and are immutable once
 `spec.scheduling` is set. A delegated LWS's controller owner cannot be swapped
-for a different one. Reject a missing template, invalid owner chain, or
+for a different one. Reject a `workload-name` without `group-template-name`,
+a missing template, invalid owner chain, or
 missing parent CPG. Block pods until the delegated Workload and required parent
 instance exist.
 
@@ -1403,6 +1409,8 @@ to existing tests to make this code solid before implementation.
   delegation, and same-revision leader-recreation isolation.
 - 2026-09-15: Restricted `resourceClaims` to leader/worker leaves, matching
   [JobSet KEP-969][jobset-kep969].
+- 2026-12-07: Delegated LWS resolves its Workload from
+  `scheduling.k8s.io/workload-name`, with the owner walk as the fallback.
 
 [lws-pr-844]: https://github.com/kubernetes-sigs/lws/pull/844
 

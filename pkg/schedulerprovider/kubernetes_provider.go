@@ -695,12 +695,28 @@ func sameControllerOwner(a, b *metav1.OwnerReference) bool {
 		a.Kind == b.Kind && a.Name == b.Name && a.UID == b.UID
 }
 
-// findDelegatedWorkload walks the LWS controller-owner chain until it finds the
+// findDelegatedWorkload returns the parent-owned Workload that contains the
+// annotated group template. With ParentWorkloadNameAnnotation it is that
+// Workload and nothing else: a missing one is an error, so the owner chain
+// cannot select a different Workload in its place.
+//
+// Without the annotation it walks the LWS controller-owner chain until it finds the
 // parent-owned Workload that contains the annotated group template. Only cached
 // in-tree intermediate owners (DisaggregatedSet) are followed when no Workload
 // matches the current hop: unstructured GETs bypass the controller-runtime
 // cache on every reconcile, and manager-role has no RBAC for third-party kinds.
 func (p *KubernetesProvider) findDelegatedWorkload(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet) (*schedulingv1beta1.Workload, error) {
+	if name := lws.Annotations[ParentWorkloadNameAnnotation]; name != "" {
+		workload := &schedulingv1beta1.Workload{}
+		key := types.NamespacedName{Namespace: lws.Namespace, Name: name}
+		if err := p.client.Get(ctx, key, workload); err != nil {
+			return nil, fmt.Errorf("get Workload %s named by %s: %w", key, ParentWorkloadNameAnnotation, err)
+		}
+		if workloadControlledByLWS(workload, lws) {
+			return nil, fmt.Errorf("Workload %s named by %s is owned by this LeaderWorkerSet, not by a parent", key, ParentWorkloadNameAnnotation)
+		}
+		return workload, nil
+	}
 	owner := metav1.GetControllerOf(lws)
 	if owner == nil {
 		return nil, fmt.Errorf("%s requires a controller owner", GroupTemplateNameAnnotation)
