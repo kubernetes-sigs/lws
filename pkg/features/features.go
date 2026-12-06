@@ -34,6 +34,13 @@ const (
 	// when it is disabled.
 	WorkloadAwareScheduling featuregate.Feature = "WorkloadAwareScheduling"
 
+	// owner: @aliceco01
+	// kep: https://github.com/kubernetes-sigs/lws/blob/main/keps/666-gang-scheduling-in-lws/README.md
+	//
+	// Enables the KEP-666 Phase 2 use of CompositePodGroups. It requires
+	// WorkloadAwareScheduling and the Kubernetes CompositePodGroup feature gate.
+	WorkloadAwareSchedulingCompositePodGroup featuregate.Feature = "WorkloadAwareSchedulingCompositePodGroup"
+
 	// owner: @ahg-g
 	// kep: https://github.com/kubernetes-sigs/lws/blob/main/keps/1259-auto-compute-domain/README.md
 	//
@@ -53,6 +60,8 @@ func init() {
 // changes when adding or removing one entry.
 var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	WorkloadAwareScheduling: {Default: false, PreRelease: featuregate.Alpha},
+
+	WorkloadAwareSchedulingCompositePodGroup: {Default: false, PreRelease: featuregate.Alpha},
 
 	AutoComputeDomain: {Default: false, PreRelease: featuregate.Alpha},
 }
