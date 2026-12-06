@@ -470,17 +470,23 @@ func ValidateEvent(ctx context.Context, k8sClient client.Client, eventReason str
 
 		// On a mismatch, report the events with the expected reason. The first
 		// event in the list is usually unrelated and hides what was emitted.
+		// client-go keys an EventSeries without the note, so a later note can be
+		// folded into an earlier event. The series count shows that it happened.
 		var sameReason []string
 		for _, item := range events.Items {
 			if item.Reason == eventReason && item.Type == eventType && item.Note == eventNote {
 				return nil
 			}
 			if item.Reason == eventReason {
-				sameReason = append(sameReason, fmt.Sprintf("t:%v n:%v", item.Type, item.Note))
+				desc := fmt.Sprintf("t:%v n:%q", item.Type, item.Note)
+				if item.Series != nil {
+					desc += fmt.Sprintf(" series:%d", item.Series.Count)
+				}
+				sameReason = append(sameReason, desc)
 			}
 		}
 
-		return fmt.Errorf("no event r:%v t:%v n:%v among %d events in namespace %s; events with reason %v: %v",
+		return fmt.Errorf("no event r:%v t:%v n:%q among %d events in namespace %s; events with reason %v: %v",
 			eventReason, eventType, eventNote, len(events.Items), namespace, eventReason, sameReason)
 	}, Timeout, Interval).Should(gomega.BeNil())
 }
