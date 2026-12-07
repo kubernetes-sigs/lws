@@ -353,7 +353,8 @@ func TestInjectPodClaimsCPULeaderGPUWorker(t *testing.T) {
 	if err := InjectPodClaims(worker); err != nil {
 		t.Fatalf("InjectPodClaims on GPU worker failed: %v", err)
 	}
-	if !PodHasComputeDomainClaim(worker) || *worker.Spec.ResourceClaims[0].ResourceClaimTemplateName != cdName {
+	claims := worker.Spec.ResourceClaims
+	if len(claims) == 0 || claims[0].Name != ChannelClaimName || claims[0].ResourceClaimTemplateName == nil || *claims[0].ResourceClaimTemplateName != cdName {
 		t.Fatalf("worker did not receive matching ComputeDomain claim: %+v", worker.Spec.ResourceClaims)
 	}
 }
