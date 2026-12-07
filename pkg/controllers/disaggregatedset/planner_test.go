@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 )
 
 func configs(surge, unavailable []int) []RollingUpdateConfig {
@@ -1284,6 +1285,27 @@ func assertProgressWithinFractionalWindow(
 
 func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 	t.Parallel() // The seeded corpus and planner state are local to this test.
+	// The seeded corpus below draws no zero-target release, so pin the
+	// kubernetes-sigs/lws#1292 shape: x is released only while y has no group,
+	// y grows ordinarily once its group is Ready, and nothing moves before that.
+	for name, tc := range map[string]struct {
+		newSpec, newReady RoleReplicaState
+		want              *StepKind
+	}{
+		"no target group":           {RoleReplicaState{0, 0}, RoleReplicaState{0, 0}, ptr.To(ZeroTargetReleaseStep)},
+		"ready target group":        {RoleReplicaState{0, 1}, RoleReplicaState{0, 1}, ptr.To(OrdinaryStep)},
+		"target group is not Ready": {RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, nil},
+	} {
+		state := rolloutState(RoleReplicaState{1, 0}, RoleReplicaState{1, 0}, RoleReplicaState{1, 0}, RoleReplicaState{0, 0}, RoleReplicaState{0, 0},
+			tc.newSpec, tc.newReady, RoleReplicaState{0, 2}, configs([]int{1, 0}, []int{0, 1}))
+		step := ComputeNextStep(state)
+		require.Equal(t, hasFeasibleMutation(state), step != nil, "%s: step=%v", name, step)
+		var kind *StepKind
+		if step != nil {
+			kind = &step.Kind
+		}
+		require.Equal(t, tc.want, kind, "%s: step=%v", name, step)
+	}
 	rng := rand.New(rand.NewSource(907))
 	rawReadyRNG := rand.New(rand.NewSource(908))
 	for scenario := range 20000 {
