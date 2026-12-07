@@ -885,7 +885,10 @@ must not create a second Workload.
 When an LWS has a registered controller owner and the root delegates runtime
 group management:
 
-1. LWS follows the controller-owner chain and discovers the root Workload.
+1. LWS finds the root Workload from `scheduling.k8s.io/workload-name` on the
+   child LWS. KEP-6089 requires that annotation whenever
+   `group-template-name` is set. LWS follows the controller-owner chain only
+   when it is missing, so a parent that predates the annotation keeps working.
 2. The parent supplies
    `scheduling.k8s.io/group-template-name` on the child LWS to select the
    Workload template.
@@ -897,12 +900,17 @@ group management:
    annotation cannot identify both role templates.
 5. The resulting root LWS group sets `parentCompositePodGroupName` when the
    parent annotation is present; LWS then owns all internal descendant links.
+   Phase 1 validates the parent annotation but does not read or attach that
+   CPG, so its groups are admitted without a parent. Attaching starts in
+   Phase 2. LWS reads the named CPG through the API reader or narrowly scoped
+   RBAC, not the cached client, because a cached Get without list and watch
+   stalls the reconciler.
 
 The annotations are controller-to-controller linkage and are immutable once
 `spec.scheduling` is set. A delegated LWS's controller owner cannot be swapped
-for a different one. Reject a missing template, invalid owner chain, or
-missing parent CPG. Block pods until the delegated Workload and required parent
-instance exist.
+for a different one. Reject a missing template or named Workload, an invalid
+owner chain, or a missing parent CPG. Block pods until the delegated Workload
+and required parent instance exist.
 
 In Phase 2, `group-template-name` selects the LWS root composite template; LWS
 then materializes that CPG and its replica and role descendants, so delegated
@@ -1403,8 +1411,12 @@ to existing tests to make this code solid before implementation.
   delegation, and same-revision leader-recreation isolation.
 - 2026-09-15: Restricted `resourceClaims` to leader/worker leaves, matching
   [JobSet KEP-969][jobset-kep969].
+- 2026-12-07: Delegation reads `scheduling.k8s.io/workload-name` before
+  walking owners, and the parent CPG link is stated as a Phase 2 behavior
+  ([lws#1426][lws-issue-1426]).
 
 [lws-pr-844]: https://github.com/kubernetes-sigs/lws/pull/844
+[lws-issue-1426]: https://github.com/kubernetes-sigs/lws/issues/1426
 
 ## Drawbacks
 
