@@ -1214,6 +1214,100 @@ func TestUpdateMutablePodGroupFieldsMinCountPolicy(t *testing.T) {
 	}
 }
 
+func TestUpdateMutableWorkloadFields(t *testing.T) {
+	ctx := context.Background()
+	lws := testScheduledLWS()
+	lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+		Replica: &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+			SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+				Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+			},
+			SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+				Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+			},
+		},
+	}
+	desired, err := buildFlatWorkload(lws)
+	require.NoError(t, err)
+	require.Len(t, desired.Spec.PodGroupTemplates, 1)
+	require.NotNil(t, desired.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang)
+	require.Equal(t, int32(3), desired.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount)
+
+	const drift = "immutable scheduling configuration drift"
+	for _, tc := range []struct {
+		name string
+		// edit makes the stored Workload differ from the desired one.
+		edit       func(*schedulingv1beta1.Workload)
+		wantErr    string
+		wantWrites int
+	}{
+		{name: "matching Workload is not written", edit: func(*schedulingv1beta1.Workload) {}},
+		{name: "gang minCount is updated", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = 2
+		}, wantWrites: 1},
+		{name: "missing set name label is restored", edit: func(w *schedulingv1beta1.Workload) { w.Labels = nil }, wantWrites: 1},
+		{name: "other controller owner", edit: func(w *schedulingv1beta1.Workload) {
+			w.OwnerReferences[0].UID = "other-uid"
+		}, wantErr: "not controlled by the expected LeaderWorkerSet UID"},
+		{name: "controllerRef names another LeaderWorkerSet", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.ControllerRef.Name = "other-lws"
+		}, wantErr: "not controlled by the expected LeaderWorkerSet UID"},
+		{name: "extra PodGroup template", edit: func(w *schedulingv1beta1.Workload) {
+			extra := *w.Spec.PodGroupTemplates[0].DeepCopy()
+			extra.Name = "extra"
+			w.Spec.PodGroupTemplates = append(w.Spec.PodGroupTemplates, extra)
+		}, wantErr: "immutable PodGroup template set drift"},
+		{name: "renamed PodGroup template", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].Name = "renamed"
+		}, wantErr: "immutable PodGroup template set drift"},
+		{name: "gang policy switched to basic", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingPolicy = schedulingv1beta1.PodGroupSchedulingPolicy{Basic: &schedulingv1beta1.BasicSchedulingPolicy{}}
+		}, wantErr: drift},
+		{name: "scheduling constraints changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingConstraints.Topology[0].Key = "kubernetes.io/hostname"
+		}, wantErr: drift},
+		{name: "resource claims changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].ResourceClaims = []schedulingv1beta1.PodGroupResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("gpu")}}
+		}, wantErr: drift},
+		{name: "disruption mode changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].DisruptionMode = &schedulingv1beta1.DisruptionMode{All: &schedulingv1beta1.AllDisruptionMode{}}
+		}, wantErr: drift},
+		{name: "priorityClassName changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].PriorityClassName = "other-priority"
+		}, wantErr: drift},
+		{name: "minCount change does not hide drift", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = 2
+			w.Spec.PodGroupTemplates[0].PriorityClassName = "other-priority"
+		}, wantErr: drift},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := desired.DeepCopy()
+			tc.edit(stored)
+			writes := 0
+			fakeClient := newKubernetesFakeClientBuilder().WithObjects(stored).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					writes++
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			current := &schedulingv1beta1.Workload{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(stored), current))
+
+			err := updateMutableWorkloadFields(ctx, fakeClient, current, desired.DeepCopy())
+			assert.Equal(t, tc.wantWrites, writes)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			got := &schedulingv1beta1.Workload{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(stored), got))
+			assert.Equal(t, int32(3), got.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount)
+			assert.Equal(t, lws.Name, got.Labels[leaderworkerset.SetNameLabelKey])
+		})
+	}
+}
+
 func TestLeafMembership(t *testing.T) {
 	assert.Equal(t, int32(1), leafMembership(leaderWorkloadTemplateName, 4))
 	assert.Equal(t, int32(3), leafMembership(workerWorkloadTemplateName, 4))
