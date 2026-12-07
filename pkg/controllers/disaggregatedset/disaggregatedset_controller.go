@@ -60,17 +60,20 @@ type DisaggregatedSetReconciler struct {
 	ScalerManager *ScalerManager
 	// Last unusable status-write version per object, bounded by size and age.
 	staleStatusVersions *utilcache.LRUExpireCache // client.ObjectKey -> statusVersion
+	// Pending replacements already reported by a rollout executor.
+	reportedReplacements *utilcache.LRUExpireCache
 }
 
 // NewDisaggregatedSetReconciler initializes controller state before workers start.
 func NewDisaggregatedSetReconciler(c client.Client, scheme *runtime.Scheme, record events.EventRecorder) *DisaggregatedSetReconciler {
 	return &DisaggregatedSetReconciler{
-		Client:              c,
-		Scheme:              scheme,
-		Record:              record,
-		LWSManager:          NewLeaderWorkerSetManager(c),
-		ScalerManager:       NewScalerManager(c, record),
-		staleStatusVersions: utilcache.NewLRUExpireCache(maxStaleStatusVersions),
+		Client:               c,
+		Scheme:               scheme,
+		Record:               record,
+		LWSManager:           NewLeaderWorkerSetManager(c),
+		ScalerManager:        NewScalerManager(c, record),
+		staleStatusVersions:  utilcache.NewLRUExpireCache(maxStaleStatusVersions),
+		reportedReplacements: utilcache.NewLRUExpireCache(maxReportedReplacements),
 	}
 }
 
@@ -542,8 +545,9 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 
 func (r *DisaggregatedSetReconciler) createRollingUpdateExecutor() *RollingUpdateExecutor {
 	return &RollingUpdateExecutor{
-		Record:     r.Record,
-		LWSManager: r.LWSManager,
+		Record:               r.Record,
+		LWSManager:           r.LWSManager,
+		reportedReplacements: r.reportedReplacements,
 	}
 }
 
@@ -763,6 +767,9 @@ func disaggregatedSetRequest(lws *leaderworkersetv1.LeaderWorkerSet) (ctrl.Reque
 func (r *DisaggregatedSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.staleStatusVersions == nil {
 		r.staleStatusVersions = utilcache.NewLRUExpireCache(maxStaleStatusVersions)
+	}
+	if r.reportedReplacements == nil {
+		r.reportedReplacements = utilcache.NewLRUExpireCache(maxReportedReplacements)
 	}
 	if r.LWSManager == nil {
 		r.LWSManager = NewLeaderWorkerSetManager(mgr.GetClient())

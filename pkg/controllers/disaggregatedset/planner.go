@@ -322,23 +322,18 @@ func drainsOverSurgeUnschedulableRole(snapshot rolloutSnapshot, proposed RoleRep
 	return false
 }
 
-// A single persistently rejected role may drain a retiring peer whose target
-// is 0 to take the freed group. A coordinated pair of unsatisfied roles cannot:
-// one released group does not complete their joint start, so the release waits.
-// Draining a role that still wants capacity, or a release that frees nothing,
-// is refused.
+// A persistently rejected role that still wants capacity may drain retiring
+// peers whose target is 0. Draining a role that still wants capacity, or a
+// release that frees nothing, is refused.
 func releasesZeroTargetForRejectedPeer(snapshot rolloutSnapshot, proposed RoleReplicaState, unschedulable []bool) bool {
 	if len(proposed) != len(snapshot.Config) || len(unschedulable) != len(snapshot.Config) {
 		return false
 	}
-	blocked, only := 0, -1
-	for i, desired := range snapshot.Target.DesiredReplicas {
-		if desired > 0 && snapshot.Target.RawReadyReplicas[i] < desired {
-			blocked++
-			only = i
-		}
+	rejected := false
+	for i, unschedulable := range unschedulable {
+		rejected = rejected || unschedulable && snapshot.Target.DesiredReplicas[i] > 0
 	}
-	if blocked != 1 || !unschedulable[only] {
+	if !rejected {
 		return false
 	}
 	released := false

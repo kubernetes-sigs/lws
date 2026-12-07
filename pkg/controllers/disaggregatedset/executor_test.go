@@ -5796,3 +5796,92 @@ func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
 	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
 	assert.Contains(t, emitted, "[x w]")
 }
+
+func TestPendingReplacementIsReportedWithoutDraining(t *testing.T) {
+	gated := func(pod *corev1.Pod, since time.Time) {
+		pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+			Reason: corev1.PodReasonSchedulingGated, LastTransitionTime: metav1.NewTime(since)}}
+	}
+	pending := func(pod *corev1.Pod, since time.Time) { pod.CreationTimestamp = metav1.NewTime(since) }
+	for name, tc := range map[string]struct {
+		hold   func(*corev1.Pod, time.Time)
+		reason string
+	}{
+		"gated":   {gated, replacementGated},
+		"pending": {pending, replacementPending},
+	} {
+		t.Run(name, func(t *testing.T) {
+			createdAt := time.Now()
+			objects := revisionLWSObjects("old", [2]int32{1, 0}, [2]int32{1, 0}, [2]int32{1, 0}, createdAt)
+			objects = append(objects, revisionLWSObjects("new", [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
+			fakeClient := newTestClient(objects...)
+			executor := newTestExecutor(fakeClient)
+			recorder := executor.Record.(*events.FakeRecorder)
+			ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+			emitted := func() string {
+				events := ""
+				for len(recorder.Events) > 0 {
+					events += <-recorder.Events
+				}
+				return events
+			}
+			reconcileExistingForTest(t, executor, ds, "new")
+			assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+			assert.Contains(t, emitted(), EventReasonBootstrapSurge)
+
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-0-new-decode-0", Namespace: testNamespace, UID: "decode-0",
+				Labels: map[string]string{leaderworkersetv1.SetNameLabelKey: "test-0-new-decode"}}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+			tc.hold(pod, time.Now())
+			require.NoError(t, fakeClient.Create(t.Context(), pod))
+			reconcileExistingForTest(t, executor, ds, "new")
+			assert.NotContains(t, emitted(), EventReasonReplacementPending, "a recent Pending Pod is slow startup")
+
+			require.NoError(t, fakeClient.Delete(t.Context(), pod))
+			pod.ResourceVersion = ""
+			tc.hold(pod, time.Now().Add(-unschedulablePodGracePeriod-time.Second))
+			require.NoError(t, fakeClient.Create(t.Context(), pod))
+			for range 3 {
+				reconcileExistingForTest(t, executor, ds, "new")
+				assertRevisionReplicas(t, fakeClient, "old", [2]int32{1, 0})
+				assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+			}
+			events := emitted()
+			assert.NotContains(t, events, EventReasonAvailabilityFallback, "only a scheduler rejection relaxes availability")
+			assert.Equal(t, 1, strings.Count(events, EventReasonReplacementPending), "reported once per blocked state: %s", events)
+			assert.Contains(t, events, "Pod test-0-new-decode-0 of target role decode has been "+tc.reason)
+		})
+	}
+	// Each reconcile builds a new executor; the reconciler keeps what was reported.
+	r := newTestReconciler(newTestClient())
+	require.NotNil(t, r.createRollingUpdateExecutor().reportedReplacements)
+	assert.Same(t, r.createRollingUpdateExecutor().reportedReplacements, r.createRollingUpdateExecutor().reportedReplacements)
+}
+
+func TestPodPendingReason(t *testing.T) {
+	now := time.Now()
+	old := metav1.NewTime(now.Add(-unschedulablePodGracePeriod - time.Second))
+	recent := metav1.NewTime(now)
+	scheduled := func(reason string, at metav1.Time) []corev1.PodCondition {
+		return []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: reason, LastTransitionTime: at}}
+	}
+	gates := []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+	for name, tc := range map[string]struct {
+		pod    corev1.Pod
+		reason string
+	}{
+		"gated":                     {corev1.Pod{Spec: corev1.PodSpec{SchedulingGates: gates}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: scheduled(corev1.PodReasonSchedulingGated, old)}}, replacementGated},
+		"recently gated":            {corev1.Pod{Spec: corev1.PodSpec{SchedulingGates: gates}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: scheduled(corev1.PodReasonSchedulingGated, recent)}}, ""},
+		"no scheduling result":      {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Status: corev1.PodStatus{Phase: corev1.PodPending}}, replacementPending},
+		"recently created":          {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: recent}, Status: corev1.PodStatus{Phase: corev1.PodPending}}, ""},
+		"rejected by the scheduler": {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: scheduled(corev1.PodReasonUnschedulable, old)}}, ""},
+		"bound and pulling images":  {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Spec: corev1.PodSpec{NodeName: "node"}, Status: corev1.PodStatus{Phase: corev1.PodPending}}, ""},
+		"running":                   {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}, ""},
+	} {
+		reason, ok := podPendingReason(&tc.pod, now)
+		assert.Equal(t, tc.reason != "", ok, name)
+		if ok {
+			assert.Equal(t, tc.reason, reason, name)
+		}
+	}
+}

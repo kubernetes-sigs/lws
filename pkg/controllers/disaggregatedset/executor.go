@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -49,6 +50,7 @@ const (
 	EventReasonBootstrapSurge         = "BootstrapSurge"
 	EventReasonAvailabilityFallback   = "AvailabilityFallback"
 	EventReasonZeroTargetRelease      = "ZeroTargetRelease"
+	EventReasonReplacementPending     = "ReplacementPending"
 	EventReasonRevisionDrainBlocked   = "RevisionDrainBlocked"
 	EventReasonCanaryHeld             = "CanaryHeld"
 	EventReasonInitialReplicasMissing = "InitialReplicasMissing"
@@ -59,6 +61,9 @@ const (
 	EventReasonUnexpectedComputeDomainOwner = "UnexpectedComputeDomainOwner"
 	unschedulablePodGracePeriod             = time.Minute
 	idleRolloutRetry                        = 10 * time.Second
+	// Bounds the memory of reported pending replacements, not supported Pods.
+	maxReportedReplacements = 4096
+	reportedReplacementTTL  = 24 * time.Hour
 )
 
 type RollingUpdateExecutor struct {
@@ -71,6 +76,8 @@ type RollingUpdateExecutor struct {
 	canaryMessage             string
 	canaryMessageBlocking     bool
 	prefetchedReadiness       cachedReadiness
+	// Pending replacements already reported, shared across reconciles.
+	reportedReplacements *utilcache.LRUExpireCache
 }
 
 // A later slice may defer demand or retain a singleton pair, but that must not
@@ -301,6 +308,11 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 	if err != nil {
 		return ctrl.Result{}, false, err
 	}
+	if selectedStep == nil {
+		if err := executor.reportPendingReplacements(ctx, disaggregatedSet, slice, targetRevision, inputs); err != nil {
+			return ctrl.Result{}, false, err
+		}
+	}
 	if selectedStep == nil && inputs.proportionalCanary {
 		// No step can also mean groups are still starting. The status records
 		// the hold (condition reason CanaryHeld and one event) only once
@@ -456,8 +468,8 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		}
 		// Remember the first emergency step, but prefer ordinary progress from
 		// any candidate before exceeding a configured surge ceiling.
-		if emergencyStep(step) {
-			if prefersEmergencyStep(selectedStep, step) {
+		if step.Kind == BootstrapSurgeStep {
+			if selectedStep == nil {
 				selectedRevision, selectedState, selectedStep = candidate, state, step
 			}
 			continue
@@ -465,7 +477,7 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		// Keep looking for an ordinary old drain before reducing the target.
 		// A safe target reduction still beats an emergency bootstrap step.
 		if targetRevisionScalesDown(state, step) {
-			if selectedStep == nil || emergencyStep(selectedStep) {
+			if selectedStep == nil || selectedStep.Kind == BootstrapSurgeStep {
 				selectedRevision, selectedState, selectedStep = candidate, state, step
 			}
 			continue
@@ -495,18 +507,6 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		return candidate, state, step, nil
 	}
 	return selectedRevision, selectedState, nil, nil
-}
-
-// Emergency steps exceed a configured budget. Ordinary progress from any
-// candidate revision is preferred over them.
-func emergencyStep(step *UpdateStep) bool {
-	return step.Kind == BootstrapSurgeStep
-}
-
-// Across candidates, keep the planner's order: remember the first emergency
-// step and let a later candidate's ordinary progress replace it.
-func prefersEmergencyStep(selected, step *UpdateStep) bool {
-	return selected == nil
 }
 
 func targetRevisionScalesDown(state RolloutState, step *UpdateStep) bool {
@@ -633,6 +633,106 @@ func podIsPersistentlyUnschedulable(pod *corev1.Pod, now time.Time) bool {
 		condition.Reason == corev1.PodReasonUnschedulable &&
 		!condition.LastTransitionTime.IsZero() &&
 		!condition.LastTransitionTime.Add(unschedulablePodGracePeriod).After(now)
+}
+
+// Pending reasons that never authorize the availability fallback.
+const (
+	replacementGated   = "held by scheduling gates"
+	replacementPending = "Pending without a scheduling result"
+)
+
+// pendingReplacement is a target Pod that has stayed Pending for the grace
+// period without a scheduler rejection. Only rejection relaxes availability,
+// so a blocked rollout cannot recover from this on its own.
+type pendingReplacement struct {
+	role, pod, reason string
+	uid               string
+}
+
+// podPendingReason reports a Pending Pod that the scheduler has not rejected:
+// one held by scheduling gates, such as Kueue admission, or one that has no
+// scheduling result. A rejected, bound or recently created Pod is not reported.
+func podPendingReason(pod *corev1.Pod, now time.Time) (string, bool) {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodPending || pod.Spec.NodeName != "" {
+		return "", false
+	}
+	since, reason := pod.CreationTimestamp, replacementPending
+	_, condition := podutils.GetPodCondition(&pod.Status, corev1.PodScheduled)
+	switch {
+	case len(pod.Spec.SchedulingGates) > 0 || condition != nil && condition.Reason == corev1.PodReasonSchedulingGated:
+		reason = replacementGated
+		if condition != nil && condition.Reason == corev1.PodReasonSchedulingGated {
+			since = condition.LastTransitionTime
+		}
+	case condition != nil:
+		return "", false
+	}
+	return reason, !since.IsZero() && !since.Add(unschedulablePodGracePeriod).After(now)
+}
+
+// targetPendingReplacements finds, per target role with unready groups, the
+// first Pod that podPendingReason reports.
+func (executor *RollingUpdateExecutor) targetPendingReplacements(
+	ctx context.Context,
+	target disaggregatedsetutils.RevisionRoles,
+	roleNames []string,
+	readiness rolloutReadiness,
+) ([]pendingReplacement, error) {
+	var pending []pendingReplacement
+	now := time.Now()
+	for _, roleName := range roleNames {
+		parent, child := roleParts(roleName)
+		lws := target.Roles[parent]
+		if lws == nil {
+			continue
+		}
+		if observed := readiness.role(target, roleName); observed.spec <= observed.committed {
+			continue
+		}
+		pods, err := executor.LWSManager.listPods(ctx, lws)
+		if err != nil {
+			return nil, err
+		}
+		for j := range pods {
+			if child != "" && pods[j].Labels[disaggregatedsetv1.SubRoleLabelKey] != child {
+				continue
+			}
+			if reason, ok := podPendingReason(&pods[j], now); ok {
+				pending = append(pending, pendingReplacement{role: roleName, pod: pods[j].Name, reason: reason, uid: string(pods[j].UID)})
+				break
+			}
+		}
+	}
+	return pending, nil
+}
+
+// reportPendingReplacements records one Warning per pending replacement while
+// the rollout has no step, instead of leaving only RevisionDrainBlocked.
+func (executor *RollingUpdateExecutor) reportPendingReplacements(
+	ctx context.Context,
+	disaggregatedSet *disaggregatedsetv1.DisaggregatedSet,
+	slice int,
+	targetRevision disaggregatedsetutils.RevisionRoles,
+	inputs rolloutInputs,
+) error {
+	pending, err := executor.targetPendingReplacements(ctx, targetRevision, inputs.allRoleNames, inputs.readiness)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if executor.reportedReplacements == nil {
+		executor.reportedReplacements = utilcache.NewLRUExpireCache(maxReportedReplacements)
+	}
+	log := logf.FromContext(ctx)
+	for _, replacement := range pending {
+		key := fmt.Sprintf("%s/%d/%s/%s/%s", disaggregatedSet.UID, slice, replacement.role, replacement.uid, replacement.reason)
+		if _, reported := executor.reportedReplacements.Get(key); reported {
+			continue
+		}
+		executor.reportedReplacements.Add(key, struct{}{}, reportedReplacementTTL)
+		log.Info("Rolling update is blocked by a pending replacement", "slice", slice, "role", replacement.role, "pod", replacement.pod, "reason", replacement.reason)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated([]string{replacement.role}, targetRevision), corev1.EventTypeWarning, EventReasonReplacementPending, "Wait", "Rolling update for slice %d is blocked: Pod %s of target role %s has been %s for over %s. Only a scheduler rejection relaxes availability, so old capacity is kept until the Pod is scheduled", slice, replacement.pod, replacement.role, replacement.reason, unschedulablePodGracePeriod)
+	}
+	return nil
 }
 
 // --- Helpers ---
