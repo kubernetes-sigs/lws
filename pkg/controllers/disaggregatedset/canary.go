@@ -436,7 +436,7 @@ func canaryRestorationState(old disaggutils.RevisionRolesList, target, stable, c
 
 func canaryRestorationStep(state RolloutState) *UpdateStep {
 	step := ComputeNextStep(state)
-	if step == nil || step.Kind == ZeroTargetReleaseStep {
+	if step == nil {
 		return nil
 	}
 	// This pass only grows A; ordinary planning selects its reductions.

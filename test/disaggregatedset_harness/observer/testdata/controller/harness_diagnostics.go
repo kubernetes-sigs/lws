@@ -276,7 +276,7 @@ func harnessCandidate(names []string, state RolloutState) map[string]any {
 	oldBudget := s.oldDrain()
 	oldMin := oldBudget.minimumTargets()
 	_, targetMin := targetScaleDownBounds(s)
-	fallback := snapshotWithUnavailableFallback(s)
+	fallback := snapshotWithUnavailableFallback(s, s.Target.UnschedulableRoles)
 	rows := []map[string]any{}
 	for i, name := range names {
 		pendingLimit, credit := s.pendingGrowthLimit(i, progress, steps, disjoint)
@@ -316,7 +316,7 @@ func harnessStep(step *UpdateStep) any {
 	if step == nil {
 		return nil
 	}
-	return map[string]any{"past": step.Past, "new": step.New, "kind": []string{"ordinary", "bootstrap", "unavailable-fallback", "target-rebalance", "zero-target-release"}[step.Kind]}
+	return map[string]any{"past": step.Past, "new": step.New, "kind": []string{"ordinary", "bootstrap", "unavailable-fallback", "target-rebalance"}[step.Kind]}
 }
 
 func harnessUnschedulable(target disaggutils.RevisionRoles, inputs rolloutInputs, snapshots map[string]*replicagroups.Snapshot) []bool {

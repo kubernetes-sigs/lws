@@ -858,7 +858,7 @@ func TestPlannerViewsKeepTheirObservationsIndependent(t *testing.T) {
 	require.Equal(t, oldView.roles[0].floor, targetView.roles[0].floor)
 	oldView.roles[0].serving = 99
 	targetView.roles[0].observed.serving = 99
-	fallback := snapshotWithUnavailableFallback(snapshot)
+	fallback := snapshotWithUnavailableFallback(snapshot, nil)
 	fallback.Config[0].MaxSurge = 99
 	require.Equal(t, 3, snapshot.oldDrain().roles[0].serving)
 	require.Equal(t, 4, snapshot.targetDrain().roles[0].observed.serving)
@@ -1292,7 +1292,7 @@ func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 		newSpec, newReady RoleReplicaState
 		want              *StepKind
 	}{
-		"no target group":           {RoleReplicaState{0, 0}, RoleReplicaState{0, 0}, ptr.To(ZeroTargetReleaseStep)},
+		"no target group":           {RoleReplicaState{0, 0}, RoleReplicaState{0, 0}, ptr.To(BootstrapSurgeStep)},
 		"ready target group":        {RoleReplicaState{0, 1}, RoleReplicaState{0, 1}, ptr.To(OrdinaryStep)},
 		"target group is not Ready": {RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, nil},
 	} {
@@ -1790,4 +1790,90 @@ func TestDisjointSurplusSafety(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 100)
+}
+
+// kubernetes-sigs/lws#1292: moving every group of role x (target 0, no spare
+// maxUnavailable) onto role y (no spare maxSurge) deadlocks. A bootstrap surge
+// starts y's first group while x keeps serving, and only a persistently
+// unschedulable replacement authorizes draining x.
+func TestZeroTargetDeadlockSteps(t *testing.T) {
+	const x, y = 0, 1
+	// x retires with surge but no unavailable budget; y grows with neither.
+	config := configs([]int{1, 0}, []int{0, 1})
+	base := func(newSpec, newReady RoleReplicaState) RolloutState {
+		return rolloutState(
+			RoleReplicaState{1, 0}, RoleReplicaState{1, 0}, RoleReplicaState{1, 0},
+			RoleReplicaState{0, 0}, RoleReplicaState{0, 0},
+			newSpec, newReady, RoleReplicaState{0, 2}, config)
+	}
+	for name, tc := range map[string]struct {
+		newSpec, newReady RoleReplicaState
+		rejected          bool
+		wantKind          *StepKind
+		wantXDrained      bool
+	}{
+		"first step surges y and keeps x": {
+			newSpec: RoleReplicaState{0, 0}, newReady: RoleReplicaState{0, 0},
+			wantKind: ptr.To(BootstrapSurgeStep), wantXDrained: false,
+		},
+		"slow startup keeps x while y schedules": {
+			newSpec: RoleReplicaState{0, 1}, newReady: RoleReplicaState{0, 0},
+			wantKind: nil, wantXDrained: false,
+		},
+		"a ready replacement lets y grow ordinarily": {
+			newSpec: RoleReplicaState{0, 1}, newReady: RoleReplicaState{0, 1},
+			wantKind: ptr.To(OrdinaryStep), wantXDrained: false,
+		},
+		"persistent rejection releases x": {
+			newSpec: RoleReplicaState{0, 1}, newReady: RoleReplicaState{0, 0}, rejected: true,
+			wantKind: ptr.To(UnavailableFallbackStep), wantXDrained: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := base(tc.newSpec, tc.newReady)
+			if tc.rejected {
+				state.Target.UnschedulableRoles[y] = true
+			}
+			step := ComputeNextStep(state)
+			var kind *StepKind
+			if step != nil {
+				kind = &step.Kind
+				require.NoError(t, validateUpdateStep(state, step))
+				assert.Equal(t, tc.wantXDrained, step.Past[x] < state.ActiveOld.SpecReplicas[x], "x drained")
+			}
+			assert.Equal(t, tc.wantKind, kind)
+		})
+	}
+}
+
+// A rejected peer releases one group per retry, never a second while the first
+// replacement is pending.
+func TestZeroTargetReleaseIsNonCumulative(t *testing.T) {
+	// Two retiring zero-target roles (x, w) feed one rejected growing role (y).
+	config := configs([]int{1, 1, 0}, []int{0, 0, 1})
+	state := rolloutState(
+		RoleReplicaState{1, 1, 0}, RoleReplicaState{1, 1, 0}, RoleReplicaState{1, 1, 0},
+		RoleReplicaState{0, 0, 0}, RoleReplicaState{0, 0, 0},
+		RoleReplicaState{0, 0, 1}, RoleReplicaState{0, 0, 0}, RoleReplicaState{0, 0, 3}, config)
+	state.Target.UnschedulableRoles[2] = true
+	fallback := snapshotWithUnavailableFallback(snapshotForRolloutState(state), state.Target.UnschedulableRoles)
+	for i, desired := range state.Target.DesiredReplicas {
+		if desired == 0 {
+			assert.LessOrEqual(t, fallback.Config[i].MaxUnavailable, 1, "role %d keeps a one-group release", i)
+		}
+	}
+}
+
+func TestPrefersFirstEmergencyStep(t *testing.T) {
+	bootstrap := &UpdateStep{Kind: BootstrapSurgeStep}
+	assert.True(t, prefersEmergencyStep(nil, bootstrap), "the first emergency step is kept")
+	assert.False(t, prefersEmergencyStep(bootstrap, bootstrap), "a later emergency step does not replace it")
+}
+
+func TestUnavailableFallbackIsRejectedWhenProgressExists(t *testing.T) {
+	// y can surge, so bootstrap can still make progress and a fabricated
+	// availability fallback must be refused.
+	state := newSimulationState(RoleReplicaState{1, 0}, RoleReplicaState{0, 2}, configs([]int{1, 1}, []int{0, 0}))
+	step := &UpdateStep{Past: RoleReplicaState{0, 0}, New: RoleReplicaState{0, 0}, Kind: UnavailableFallbackStep}
+	require.Error(t, validateUpdateStep(state, step))
 }

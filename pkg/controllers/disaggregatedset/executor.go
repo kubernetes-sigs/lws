@@ -500,13 +500,13 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 // Emergency steps exceed a configured budget. Ordinary progress from any
 // candidate revision is preferred over them.
 func emergencyStep(step *UpdateStep) bool {
-	return step.Kind == BootstrapSurgeStep || step.Kind == ZeroTargetReleaseStep
+	return step.Kind == BootstrapSurgeStep
 }
 
-// Across candidates, keep the planner's order for emergency steps: a bootstrap
-// surge costs no availability, so it beats an earlier candidate's release.
+// Across candidates, keep the planner's order: remember the first emergency
+// step and let a later candidate's ordinary progress replace it.
 func prefersEmergencyStep(selected, step *UpdateStep) bool {
-	return selected == nil || selected.Kind == ZeroTargetReleaseStep && step.Kind == BootstrapSurgeStep
+	return selected == nil
 }
 
 func targetRevisionScalesDown(state RolloutState, step *UpdateStep) bool {
@@ -547,10 +547,13 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 	growFirst := slices.ContainsFunc(inputs.allRoleNames, func(name string) bool { return strings.Contains(name, "/") })
 	// Record the release before any drain write. A drain that fails after
 	// releasing an earlier role is retried without that role in the step.
-	if selectedStep.Kind == ZeroTargetReleaseStep {
-		roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Releasing a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Releasing one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and the rollout cannot otherwise progress", roles, selectedRevision.Revision, slice)
+	// Record a zero-target release before any drain write. A drain that fails
+	// after releasing an earlier role is retried without that role in the step.
+	if selectedStep.Kind == UnavailableFallbackStep {
+		if roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {
+			log.Info("Releasing a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
+			executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Releasing one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and a scheduler-unschedulable peer cannot otherwise progress", roles, selectedRevision.Revision, slice)
+		}
 	}
 	if !growFirst {
 		if err := drain(); err != nil {
@@ -576,9 +579,10 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		}
 	}
 	if selectedStep.Kind == UnavailableFallbackStep {
-		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		if roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {
+			log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
+			executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		}
 	}
 	return nil
 }
@@ -1126,7 +1130,7 @@ func validateStepStructure(state RolloutState, step *UpdateStep) error {
 	if step == nil {
 		return fmt.Errorf("step is nil")
 	}
-	if step.Kind > ZeroTargetReleaseStep {
+	if step.Kind > TargetRebalanceStep {
 		return fmt.Errorf("unknown step kind %d", step.Kind)
 	}
 	if len(step.Past) != len(state.Config) || len(step.New) != len(state.Config) {
@@ -1160,22 +1164,12 @@ func (plan rolloutPlan) boundsForStep(step *UpdateStep) (rolloutSnapshot, RoleRe
 	if plan.bootstrapStep() != nil {
 		return snapshot, nil, fmt.Errorf("availability relaxed while bootstrap surge is available")
 	}
-	release := zeroTargetReleaseStep(snapshot)
-	if step.Kind == ZeroTargetReleaseStep {
-		if release == nil || !slices.Equal(step.Past, release.Past) || !slices.Equal(step.New, release.New) {
-			return snapshot, nil, fmt.Errorf("zero-target release does not match the bounded planner target")
-		}
-		return snapshotWithZeroTargetRelease(snapshot), limits, nil
-	}
-	if release != nil {
-		return snapshot, nil, fmt.Errorf("availability fallback used while a zero-target release is available")
-	}
-	fallback := snapshotWithUnavailableFallback(snapshot)
+	fallback := snapshotWithUnavailableFallback(snapshot, snapshot.Target.UnschedulableRoles)
 	if !slices.Equal(step.Past, furthestOldTargets(fallback)) || !slices.Equal(step.New, snapshot.Target.SpecReplicas) {
 		return snapshot, nil, fmt.Errorf("availability fallback does not match the bounded planner target")
 	}
-	if !drainsOverSurgeUnschedulableRole(fallback, step.Past, snapshot.Target.UnschedulableRoles) {
-		return snapshot, nil, fmt.Errorf("availability fallback does not release excess surge for an unschedulable target role")
+	if !authorizesUnavailableFallback(snapshot, step.Past, snapshot.Target.UnschedulableRoles) {
+		return snapshot, nil, fmt.Errorf("availability fallback does not serve a scheduler-unschedulable target role")
 	}
 	return fallback, limits, nil
 }
