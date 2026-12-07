@@ -320,7 +320,10 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		// the Deployment's ReplicaSet treats Failed/Succeeded leaders as inactive
 		// and spawns a gated replacement without deleting the terminal Pod.
 		// Unless restartBackoff is deferring recreation, delete the terminal Hash
-		// leader so its workers are torn down and the replacement can be admitted.
+		// leader so its workers are torn down and the replacement can be admitted
+		// (matching how a StatefulSet deletes a terminal Ordinal leader when
+		// handleRestartPolicy does not act, e.g., under None or before a
+		// RecreateGroupAfterStart group has started).
 		if leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash && backoffResult.IsZero() {
 			if err := r.deleteTerminalHashLeader(ctx, &leaderWorkerSet, &pod); err != nil {
 				return ctrl.Result{}, err
@@ -727,10 +730,8 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	// RecreateGroupAfterStart only defers a new recreation, so it runs after the
 	// checks above: a terminating or exhausted group must not be held by it. A
 	// recreation that is already pending backoff passed this guard when it was
-	// decided, so it is not checked again. A terminal Hash leader has already
-	// been abandoned by its ReplicaSet and would deadlock its gated replacement
-	// if deferred.
-	if requiresStartedGroup(policy, &leaderWorkerSet) && !isRecreatePending && !alreadyCharged && !hashFailedLeader {
+	// decided, so it is not checked again.
+	if requiresStartedGroup(policy, &leaderWorkerSet) && !isRecreatePending && !alreadyCharged {
 		if workerLoss != nil {
 			// The record describes the original members. A replacement may
 			// remain unschedulable until the group is recreated.

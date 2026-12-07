@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -393,4 +395,193 @@ func TestReconcileTerminalOrdinalLeaderSkipsResourceCreation(t *testing.T) {
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: failedOrdinalLeader.Name}, &sts); !apierrors.IsNotFound(err) {
 		t.Fatalf("worker statefulset should not be created for terminal ordinal leader, err = %v", err)
 	}
+}
+
+func TestReconcileTerminalHashLeaderRecreateGroupAfterStart(t *testing.T) {
+	ctx := context.Background()
+
+	makeWorkerGroup := func(t *testing.T, c client.Client, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod, revKey string, workerStatus corev1.PodStatus) {
+		t.Helper()
+		workerSts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: leader.Spec.Hostname, Namespace: leader.Namespace, UID: "worker-sts-uid",
+				Labels: map[string]string{
+					leaderworkerset.SetNameLabelKey: lws.Name,
+					leaderworkerset.RevisionKey:     revKey,
+				},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(leader, corev1.SchemeGroupVersion.WithKind("Pod"))},
+			},
+			Spec: appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)},
+		}
+		workerPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: workerSts.Name + "-1", Namespace: leader.Namespace, UID: "worker-1-uid",
+				Labels: map[string]string{
+					leaderworkerset.SetNameLabelKey:         lws.Name,
+					leaderworkerset.WorkerIndexLabelKey:     "1",
+					leaderworkerset.GroupIndexLabelKey:      leader.Labels[leaderworkerset.GroupIndexLabelKey],
+					leaderworkerset.GroupUniqueHashLabelKey: leader.Labels[leaderworkerset.GroupUniqueHashLabelKey],
+					leaderworkerset.RevisionKey:             revKey,
+				},
+				Annotations: map[string]string{
+					leaderworkerset.LeaderPodNameAnnotationKey: leader.Name,
+				},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(workerSts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+			},
+			Status: workerStatus,
+		}
+		if err := c.Create(ctx, workerSts); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Create(ctx, workerPod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("pre-start failed Hash leader is cleaned up without charging maxGroupRestarts", func(t *testing.T) {
+		lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
+			Size(2).RestartPolicy(leaderworkerset.RecreateGroupAfterStart).MaxGroupRestarts(0).Obj()
+		lws.Spec.Replicas = ptr.To[int32](1)
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		lws.UID = "lws-uid"
+
+		k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
+		failedLeader := makeTerminalTestHashLeader(lws, "test-lws-abc", "group-a", revKey, "leader-a-uid", corev1.PodFailed, false)
+		replacement := makeTerminalTestHashLeader(lws, "test-lws-def", "group-b", revKey, "leader-b-uid", corev1.PodPending, true)
+		if err := k8sClient.Create(ctx, failedLeader); err != nil {
+			t.Fatal(err)
+		}
+		if err := k8sClient.Create(ctx, replacement); err != nil {
+			t.Fatal(err)
+		}
+		makeWorkerGroup(t, k8sClient, lws, failedLeader, revKey, corev1.PodStatus{Phase: corev1.PodPending})
+
+		r := PodReconciler{Client: k8sClient, Scheme: scheme, Record: fakeEventRecorder{}}
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(failedLeader, false)); err != nil {
+			t.Fatalf("reconcilePod(failedLeader) error = %v", err)
+		}
+
+		// Should be deleted directly as terminal cleanup, not retained as budget-exhausted.
+		var gotOld corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &gotOld); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected pre-start terminal Hash leader to be deleted without exhaustion retention, got err = %v", err)
+		}
+		var updatedLWS leaderworkerset.LeaderWorkerSet
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updatedLWS); err != nil {
+			t.Fatal(err)
+		}
+		if raw := updatedLWS.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey]; raw != "" {
+			t.Fatalf("expected no restart budget charge before group start, got %q", raw)
+		}
+
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(replacement, false)); err != nil {
+			t.Fatalf("reconcilePod(replacement) while old worker remains error = %v", err)
+		}
+		var gotRepl corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), &gotRepl); err != nil {
+			t.Fatal(err)
+		}
+		if !podutils.HasSchedulingGate(&gotRepl, leaderworkerset.GroupReplacementSchedulingGate) {
+			t.Fatalf("expected PostTermination to hold replacement while old group's worker pod still exists")
+		}
+
+		// Simulate foreground GC finishing teardown of the old group's worker pod.
+		if err := k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: failedLeader.Spec.Hostname + "-1", Namespace: "default"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(replacement, false)); err != nil {
+			t.Fatalf("reconcilePod(replacement) error = %v", err)
+		}
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), &gotRepl); err != nil {
+			t.Fatal(err)
+		}
+		if podutils.HasSchedulingGate(&gotRepl, leaderworkerset.GroupReplacementSchedulingGate) {
+			t.Fatalf("expected replacement leader to be ungated after pre-start terminal leader and worker cleanup")
+		}
+	})
+
+	t.Run("unschedulable worker records GroupUnschedulable while still cleaning up terminal Hash leader", func(t *testing.T) {
+		lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
+			Size(2).RestartPolicy(leaderworkerset.RecreateGroupAfterStart).MaxGroupRestarts(0).Obj()
+		lws.Spec.Replicas = ptr.To[int32](1)
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		lws.UID = "lws-uid"
+
+		k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
+		failedLeader := makeTerminalTestHashLeader(lws, "test-lws-abc", "group-a", revKey, "leader-a-uid", corev1.PodFailed, false)
+		if err := k8sClient.Create(ctx, failedLeader); err != nil {
+			t.Fatal(err)
+		}
+		makeWorkerGroup(t, k8sClient, lws, failedLeader, revKey, corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodScheduled,
+				Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable,
+			}},
+		})
+
+		recorder := events.NewFakeRecorder(10)
+		r := PodReconciler{Client: k8sClient, Scheme: scheme, Record: recorder}
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(failedLeader, false)); err != nil {
+			t.Fatalf("reconcilePod(failedLeader) error = %v", err)
+		}
+
+		var gotOld corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &gotOld); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected unschedulable terminal Hash leader to be cleaned up, got err = %v", err)
+		}
+		sawUnschedulable := false
+		for len(recorder.Events) > 0 {
+			ev := <-recorder.Events
+			if strings.Contains(ev, GroupUnschedulable) {
+				sawUnschedulable = true
+			}
+		}
+		if !sawUnschedulable {
+			t.Fatalf("expected %s warning event when worker is unschedulable under RecreateGroupAfterStart", GroupUnschedulable)
+		}
+	})
+
+	t.Run("started group failed Hash leader honors maxGroupRestarts under RecreateGroupAfterStart", func(t *testing.T) {
+		lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
+			Size(2).RestartPolicy(leaderworkerset.RecreateGroupAfterStart).MaxGroupRestarts(0).Obj()
+		lws.Spec.Replicas = ptr.To[int32](1)
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		lws.UID = "lws-uid"
+
+		k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
+		failedLeader := makeTerminalTestHashLeader(lws, "test-lws-abc", "group-a", revKey, "leader-a-uid", corev1.PodFailed, false)
+		replacement := makeTerminalTestHashLeader(lws, "test-lws-def", "group-b", revKey, "leader-b-uid", corev1.PodPending, true)
+		if err := k8sClient.Create(ctx, failedLeader); err != nil {
+			t.Fatal(err)
+		}
+		if err := k8sClient.Create(ctx, replacement); err != nil {
+			t.Fatal(err)
+		}
+		makeWorkerGroup(t, k8sClient, lws, failedLeader, revKey, corev1.PodStatus{Phase: corev1.PodRunning})
+
+		r := PodReconciler{Client: k8sClient, Scheme: scheme, Record: fakeEventRecorder{}}
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(failedLeader, false)); err != nil {
+			t.Fatalf("reconcilePod(failedLeader) error = %v", err)
+		}
+
+		var retained corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &retained); err != nil {
+			t.Fatalf("expected started exhausted leader to be retained, err = %v", err)
+		}
+		if retained.DeletionTimestamp == nil || retained.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] != "true" {
+			t.Fatalf("expected started failed Hash leader to be marked exhausted and terminating")
+		}
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(replacement, false)); err != nil {
+			t.Fatalf("reconcilePod(replacement) error = %v", err)
+		}
+		var gotRepl corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), &gotRepl); err != nil {
+			t.Fatal(err)
+		}
+		if !podutils.HasSchedulingGate(&gotRepl, leaderworkerset.GroupReplacementSchedulingGate) {
+			t.Fatalf("expected replacement leader to remain gated while started group is exhausted")
+		}
+	})
 }
