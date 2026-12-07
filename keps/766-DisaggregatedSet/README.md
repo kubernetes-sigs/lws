@@ -340,7 +340,7 @@ For example, assume the target is `1P/4D`, `maxSurge=1`, and `maxUnavailable=0`.
 
 A merely Pending Pod, an image pull, slow readiness, or a recently reported scheduling failure does not activate the fallback. If releasing one old revision is insufficient, the rollout waits rather than relaxing the bound again.
 
-A renamed role has no same-role old replica to release. When the scheduler keeps rejecting one of its Pods and neither an ordinary step nor bootstrap is available, the drain comes from the retiring roles whose target is 0. The controller does not infer which retiring role holds the needed capacity, so each of them may go one replica below its floor, even to zero. The bound is not cumulative: a repeated fallback while the Pod stays Unschedulable does not drain the same role again.
+A renamed role has no same-role old replica to release. When the scheduler keeps rejecting one of its Pods and neither an ordinary step nor bootstrap is available, the drain comes from the retiring roles whose target is 0. The controller does not infer which retiring role holds the needed capacity, so each of them may go one replica below its floor, even to zero. The bound is not cumulative: once a drain has cost a role Ready capacity, a repeated fallback while the Pod stays Unschedulable does not drain that role again.
 
 A target Pod that stays Pending for one minute without that scheduler condition, for example behind a scheduling gate or without any scheduling result, never activates the fallback. While the rollout is blocked, the controller records one `ReplacementPending` Warning event naming the role and the reason, and keeps the old capacity.
 

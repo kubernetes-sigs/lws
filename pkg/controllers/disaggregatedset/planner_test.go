@@ -1377,13 +1377,27 @@ func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 		}
 		if fallback != nil && fallback.Kind == UnavailableFallbackStep {
 			require.False(t, feasible, "scenario %d: fallback %v while an ordinary mutation exists: %+v", scenario, fallback, rejected)
-			// The relaxed floor is fixed by the baseline, so retries cannot take
-			// a zero-target role's Ready capacity more than one group below it.
+			// Retry with the replacement still Unschedulable. The fallback grants
+			// one extra unavailable group per role, not one per retry: once a drain
+			// has cost a role committed Ready capacity, no retry drains it again.
+			// A drain that removed only uncounted capacity spent nothing, so a
+			// later retry may still spend the extra group.
 			snapshot := snapshotForRolloutState(rejected)
+			spent := make([]bool, len(target))
 			var trace []RoleReplicaState
-			for retry := fallback; retry != nil && retry.Kind == UnavailableFallbackStep && len(trace) < 8; retry = ComputeNextStep(rejected) {
+			for retry := fallback; retry != nil && retry.Kind == UnavailableFallbackStep; retry = ComputeNextStep(rejected) {
+				require.Less(t, len(trace), 8, "scenario %d: fallback keeps draining: %v", scenario, trace)
+				before := slices.Clone(rejected.ActiveOld.ReadyReplicas)
+				for role := range target {
+					require.False(t, spent[role] && retry.Past[role] < rejected.ActiveOld.SpecReplicas[role],
+						"scenario %d: retry %v drains role %d again after %v: initial=%v active=%v/%v raw=%v parked=%v/%v new=%v/%v target=%v config=%v flags=%v",
+						scenario, retry.Past, role, trace, initial, activeSpec, activeReady, activeRawReady, parkedSpec, parkedReady, newSpec, newReady, target, config, rejected.Target.UnschedulableRoles)
+				}
 				applyOldDrain(&rejected, retry)
 				trace = append(trace, retry.Past)
+				for role := range target {
+					spent[role] = spent[role] || rejected.ActiveOld.ReadyReplicas[role] < before[role]
+				}
 			}
 			for role, desired := range target {
 				if desired != 0 {
@@ -1391,8 +1405,7 @@ func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 				}
 				ready := rejected.ActiveOld.ReadyReplicas[role] + parkedReady[role]
 				bound := min(activeReady[role]+parkedReady[role], max(0, snapshot.availabilityFloor(role)-1))
-				require.GreaterOrEqual(t, ready, bound, "scenario %d: role %d drained by %v: initial=%v active=%v/%v raw=%v parked=%v/%v new=%v/%v target=%v config=%v flags=%v baseline=%v",
-					scenario, role, trace, initial, activeSpec, activeReady, activeRawReady, parkedSpec, parkedReady, newSpec, newReady, target, config, rejected.Target.UnschedulableRoles, rejected.AvailabilityBaseline)
+				require.GreaterOrEqual(t, ready, bound, "scenario %d: role %d drained below its relaxed floor by %v", scenario, role, trace)
 			}
 		}
 
@@ -1946,6 +1959,28 @@ func TestZeroTargetReleaseIsNonCumulative(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A drain removes the highest groups, so the planner assumes it may take a
+// Ready one. When it removes a group that was not counted Ready, no extra
+// availability was spent and the retry may spend it once. Committed Ready ends
+// one group below the floor either way.
+func TestUnavailableFallbackSpendsUncountedCapacityFirst(t *testing.T) {
+	state := rolloutState(RoleReplicaState{3, 0}, RoleReplicaState{3, 0}, RoleReplicaState{2, 0}, RoleReplicaState{0, 1}, RoleReplicaState{0, 1},
+		RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, RoleReplicaState{0, 1}, configs([]int{2, 0}, []int{1, 0}))
+	state.ActiveOld.RawReadyReplicas = RoleReplicaState{3, 0}
+	state.Target.UnschedulableRoles[1] = true
+	require.Equal(t, 2, snapshotForRolloutState(state).availabilityFloor(0))
+	for _, want := range []RoleReplicaState{{2, 0}, {1, 0}} {
+		step := ComputeNextStep(state)
+		require.NotNil(t, step)
+		require.Equal(t, UnavailableFallbackStep, step.Kind)
+		require.Equal(t, want, step.Past)
+		require.NoError(t, validateUpdateStep(state, step))
+		applyOldDrain(&state, step)
+	}
+	assert.Equal(t, 1, state.ActiveOld.ReadyReplicas[0], "one group below the floor of 2")
+	assert.Nil(t, ComputeNextStep(state), "the extra group is spent")
 }
 
 func TestUnavailableFallbackIsRejectedWhenProgressExists(t *testing.T) {
