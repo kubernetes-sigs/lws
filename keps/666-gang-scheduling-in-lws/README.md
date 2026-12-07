@@ -916,9 +916,12 @@ leader/worker mode needs only one annotation. The selected template is one of:
   the leader and worker leaves are created below it.
 
 A parent that already has a group per LWS, such as a DisaggregatedSet role
-CPG ([KEP-893][kep893]), uses a replica template. With an LWS root in
-between, its tree would exceed `WorkloadMaxTreeDepth` (4) and kube-scheduler
-would reject it.
+CPG ([KEP-893][kep893]), uses a replica template. On Kubernetes 1.37 an LWS
+root in between would exceed `WorkloadMaxTreeDepth` (4), and kube-scheduler
+would reject the tree. 1.38 raises the limit to 5
+([kubernetes/kubernetes#144193][k8s-144193]), so such a parent may also select
+the LWS root template. The root then only repeats the parent's group, which
+already covers every replica of the LWS.
 
 LWS tells the two apart from the template in the persisted parent Workload,
 not from a new annotation. The leaves of a replica template are matched to
@@ -942,6 +945,7 @@ the annotations or with Phase 2 disabled. Phase 1 keeps materializing one flat
 template, and a composite template name fails materialization as it does today.
 
 [kep893]: https://github.com/kubernetes-sigs/lws/pull/1245
+[k8s-144193]: https://github.com/kubernetes/kubernetes/pull/144193
 
 Use the Kubernetes 1.37 KEP-6089 linkage names. The implementation-sync
 ([kubernetes/enhancements#6244][kep6089-sync]) is merged in 1.38 and the keys are now exported.
