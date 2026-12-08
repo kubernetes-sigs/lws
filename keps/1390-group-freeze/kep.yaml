@@ -1,0 +1,31 @@
+title: Freezing a Replica Group Across Rollouts and Scale-Down
+kep-number: 1390
+authors:
+  - rayowang
+status: provisional
+creation-date: 2026-12-03
+reviewers:
+  - ahg-g
+  - Edwinhr716
+  - panpan0000
+  - pacoxu
+approvers:
+  - ahg-g
+  - Edwinhr716
+
+see-also:
+  - "/keps/511-partition-update"
+  - "/keps/666-gang-scheduling-in-lws"
+  - "/keps/1022-DisaggregatedSet-Scaling-During-Rollout"
+
+# The target maturity stage in the current dev cycle for this KEP.
+stage: alpha
+
+# The most recent milestone for which work toward delivery of this KEP has been
+# done. Update once the target release is agreed.
+latest-milestone: "v1.1.0"
+
+# The following PRR answers are required at alpha release
+feature-gates:
+  - name: GroupFreeze
+disable-supported: true
