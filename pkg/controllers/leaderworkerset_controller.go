@@ -314,9 +314,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if leaderSts == nil {
 		// An event is logged to track sts creation.
 		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsProgressing, Create, "Created leader statefulset %s", lws.Name)
-	} else if !lwsUpdated && partition < *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition {
+	} else if !lwsUpdated && partition < statefulSetPartition(leaderSts) {
 		// An event is logged to track update progress.
-		oldPartition := *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition
+		oldPartition := statefulSetPartition(leaderSts)
 		var updateMsg string
 		if oldPartition-1 == partition {
 			updateMsg = fmt.Sprintf("Updating replica %d", partition)
@@ -767,9 +767,36 @@ func raiseBaselineToReady(baseline int32, states []replicaState, lwsReplicas int
 	return min(lwsReplicas, max(baseline, countReadyStates(states)))
 }
 
+func rollingUpdateConfigOrDefault(lws *leaderworkerset.LeaderWorkerSet) *leaderworkerset.RollingUpdateConfiguration {
+	if lws.Spec.RolloutStrategy.RollingUpdateConfiguration != nil {
+		return lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	}
+	return &leaderworkerset.RollingUpdateConfiguration{
+		MaxUnavailable: intstr.FromInt32(1),
+		MaxSurge:       intstr.FromInt32(0),
+	}
+}
+
+func desiredRollingUpdatePartition(lws *leaderworkerset.LeaderWorkerSet) int32 {
+	if lws.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
+		return 0
+	}
+	return ptr.Deref(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition, 0)
+}
+
+func statefulSetPartition(sts *appsv1.StatefulSet) int32 {
+	if sts.Spec.UpdateStrategy.RollingUpdate == nil {
+		return 0
+	}
+	return ptr.Deref(sts.Spec.UpdateStrategy.RollingUpdate.Partition, 0)
+}
+
 // scaleRollingUpdateBudget resolves maxSurge (rounded up) and maxUnavailable
 // (rounded down) against replicas, without the zero-budget fallback.
 func scaleRollingUpdateBudget(config *leaderworkerset.RollingUpdateConfiguration, replicas int) (maxSurge, maxUnavailable int, err error) {
+	if config == nil {
+		return 0, 1, nil
+	}
 	maxSurge, err = intstr.GetScaledValueFromIntOrPercent(&config.MaxSurge, replicas, true)
 	if err != nil {
 		return 0, 0, err
@@ -806,7 +833,7 @@ func resolveRollingUpdateBudget(config *leaderworkerset.RollingUpdateConfigurati
 // baseline while additions are still Pending.
 func rolloutFloor(lws *leaderworkerset.LeaderWorkerSet, baseline, lwsReplicas int32) (int32, error) {
 	effectiveBaseline := min(baseline, lwsReplicas)
-	config := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	config := rollingUpdateConfigOrDefault(lws)
 	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(&config.MaxUnavailable, int(effectiveBaseline), false)
 	if err != nil {
 		return 0, err
@@ -865,7 +892,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 	log := ctrl.LoggerFrom(ctx).WithValues("leaderworkerset", klog.KObj(lws))
 	ctx = ctrl.LoggerInto(ctx, log)
 	lwsReplicas := *lws.Spec.Replicas
-	userPartition := *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition
+	userPartition := desiredRollingUpdatePartition(lws)
 
 	// readyGroups and updatedReadyGroups are filled by the cases that read
 	// replica states and logged with the plan, so a rollout that the floor
@@ -959,7 +986,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		}, nil
 	}
 
-	partition := *sts.Spec.UpdateStrategy.RollingUpdate.Partition
+	partition := statefulSetPartition(sts)
 	hasRolloutBaseline := sts.Annotations[rolloutBaselineAnnotationKey] != ""
 	stsObserved := sts.Status.ObservedGeneration == 0 || sts.Status.ObservedGeneration >= sts.Generation
 	var (
@@ -1371,7 +1398,7 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 	unschedulableGroupCount := 0
 	partitionedUpdatedNonBurstCount, partitionedCurrentNonBurstCount, partitionedUpdatedAndReadyCount := 0, 0, 0
 	defaultSize := *lws.Spec.LeaderWorkerTemplate.Size
-	lwsPartition := *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition
+	lwsPartition := desiredRollingUpdatePartition(lws)
 
 	// Iterate through all leaderPods.
 	for _, pod := range leaderPodList.Items {

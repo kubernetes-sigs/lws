@@ -2951,3 +2951,85 @@ func TestRolloutFloorPercentageRoundsToZero(t *testing.T) {
 		t.Fatalf("rollingUpdatePartitionWithFloor() = %d, want 3", partition)
 	}
 }
+
+func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
+	ctx := context.Background()
+
+	lwsNilConfig := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		Replica(2).
+		Size(1).
+		RolloutStrategy(leaderworkerset.RolloutStrategy{
+			Type:                       leaderworkerset.RollingUpdateStrategyType,
+			RollingUpdateConfiguration: nil,
+		}).Obj()
+
+	lwsNilPartition := lwsNilConfig.DeepCopy()
+	lwsNilPartition.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkerset.RollingUpdateConfiguration{
+		MaxUnavailable: intstr.FromInt32(1),
+		MaxSurge:       intstr.FromInt32(0),
+		Partition:      nil,
+	}
+
+	for name, lws := range map[string]*leaderworkerset.LeaderWorkerSet{
+		"nil rollingUpdateConfiguration": lwsNilConfig,
+		"nil partition":                  lwsNilPartition,
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = leaderworkerset.AddToScheme(scheme)
+			_ = appsv1.AddToScheme(scheme)
+			_ = corev1.AddToScheme(scheme)
+
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws).Build()
+			reconciler := &LeaderWorkerSetReconciler{
+				Client: k8sClient,
+				Scheme: scheme,
+				Record: events.NewFakeRecorder(10),
+			}
+
+			surge, unavailable, err := scaleRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, 2)
+			if err != nil {
+				t.Fatalf("scaleRollingUpdateBudget() unexpected error: %v", err)
+			}
+			if surge != 0 || unavailable != 1 {
+				t.Fatalf("scaleRollingUpdateBudget() = (%d, %d), want (0, 1)", surge, unavailable)
+			}
+
+			floor, err := rolloutFloor(lws, 2, 2)
+			if err != nil {
+				t.Fatalf("rolloutFloor() unexpected error: %v", err)
+			}
+			if floor != 1 {
+				t.Fatalf("rolloutFloor() = %d, want 1", floor)
+			}
+
+			plan, err := reconciler.planRollingUpdate(ctx, lws, nil, "rev-1", false)
+			if err != nil {
+				t.Fatalf("planRollingUpdate(nil sts) unexpected error: %v", err)
+			}
+			if plan.partition != 0 || plan.replicas != 2 {
+				t.Fatalf("planRollingUpdate(nil sts) = %+v, want partition=0, replicas=2", plan)
+			}
+
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: lws.Name, Namespace: lws.Namespace},
+				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](2)},
+			}
+			if _, err := reconciler.planRollingUpdate(ctx, lws, sts, "rev-1", false); err != nil {
+				t.Fatalf("planRollingUpdate(nil sts.RollingUpdate) unexpected error: %v", err)
+			}
+
+			if _, _, err := reconciler.updateConditions(ctx, lws, "rev-1", 2); err != nil {
+				t.Fatalf("updateConditions() unexpected error: %v", err)
+			}
+
+			stsConfig, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, 0, 2, nil, "rev-1")
+			if err != nil {
+				t.Fatalf("constructLeaderStatefulSetApplyConfigurationWithBaseline() unexpected error: %v", err)
+			}
+			if stsConfig.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable.IntVal != 1 {
+				t.Fatalf("expected MaxUnavailable=1, got %+v", stsConfig.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable)
+			}
+		})
+	}
+}
