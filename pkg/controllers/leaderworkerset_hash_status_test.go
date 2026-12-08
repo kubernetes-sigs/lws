@@ -1086,3 +1086,19 @@ func TestPruneHashGroupRestartCounts(t *testing.T) {
 		t.Errorf("counts after surge pruning (-want +got):\n%s", diff)
 	}
 }
+
+func TestConstructLeaderDeploymentNilTemplateSize(t *testing.T) {
+	lws := lwsStatusHashLWS(2)
+	lws.Spec.LeaderWorkerTemplate.Size = nil
+
+	deployConfig, err := constructLeaderDeploymentApplyConfiguration(lws, nil, "rev-1")
+	if err != nil {
+		t.Fatalf("constructLeaderDeploymentApplyConfiguration() unexpected error: %v", err)
+	}
+	if got := deployConfig.Spec.Template.Annotations[leaderworkerset.SizeAnnotationKey]; got != "1" {
+		t.Errorf("leader size annotation = %q, want %q", got, "1")
+	}
+	if len(deployConfig.Spec.Template.Spec.ReadinessGates) != 0 {
+		t.Errorf("expected no readiness gates when size defaults to 1, got %+v", deployConfig.Spec.Template.Spec.ReadinessGates)
+	}
+}
