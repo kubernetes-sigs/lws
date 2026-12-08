@@ -395,6 +395,13 @@ func TestReconcileTerminalOrdinalLeaderSkipsResourceCreation(t *testing.T) {
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: failedOrdinalLeader.Name}, &sts); !apierrors.IsNotFound(err) {
 		t.Fatalf("worker statefulset should not be created for terminal ordinal leader, err = %v", err)
 	}
+	var gotLeader corev1.Pod
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(failedOrdinalLeader), &gotLeader); err != nil {
+		t.Fatalf("expected terminal ordinal leader to remain undeleted by PR 1, err = %v", err)
+	}
+	if gotLeader.DeletionTimestamp != nil {
+		t.Fatalf("expected terminal ordinal leader DeletionTimestamp to be nil, got %v", gotLeader.DeletionTimestamp)
+	}
 }
 
 func TestReconcileTerminalHashLeaderRecreateGroupAfterStart(t *testing.T) {
