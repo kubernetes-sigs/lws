@@ -18,17 +18,24 @@ package webhooks
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -302,6 +309,27 @@ func TestValidateUnknownTargetRollingUpdateBudget(t *testing.T) {
 
 	if errs := ValidateUnknownTargetRollingUpdateBudget(nil, field.NewPath("test")); len(errs) != 0 {
 		t.Fatalf("unexpected errors for a nil configuration: %v", errs)
+	}
+}
+
+// The autoscaler can scale through /scale below the size where a percentage
+// rounds to a nonzero budget; later spec updates must still be admitted.
+func TestGeneralValidatePercentageRoundsToZero(t *testing.T) {
+	r := &LeaderWorkerSetWebhook{}
+	for _, replicas := range []int{1, 4, 5} {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(replicas).Obj()
+		lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromString("20%")
+		lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge = intstr.FromInt32(0)
+		if errs := r.generalValidate(lws); len(errs) != 0 {
+			t.Fatalf("replicas=%d: unexpected errors: %v", replicas, errs)
+		}
+	}
+
+	lws := wrappers.BuildLeaderWorkerSet("default").Replica(4).Obj()
+	lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromString("0%")
+	lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge = intstr.FromInt32(0)
+	if errs := r.generalValidate(lws); len(errs) != 1 || !strings.Contains(errs[0].Detail, "must not be 0 when `maxSurge` is 0") {
+		t.Fatalf("want the zero-budget error, got %v", errs)
 	}
 }
 
@@ -1359,6 +1387,222 @@ func TestValidateUpdatePlacementPolicyMutable(t *testing.T) {
 				t.Fatalf("unexpected validation error: %v", err)
 			}
 		})
+	}
+}
+
+func TestValidateUpdateVolumeClaimTemplates(t *testing.T) {
+	templates := func(lws *v1.LeaderWorkerSet) []corev1.PersistentVolumeClaim {
+		return lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates
+	}
+	tests := []struct {
+		name string
+		// old returns the templates of the old object. The default is one
+		// "weights" template requesting 1Gi.
+		old     func() []corev1.PersistentVolumeClaim
+		mutate  func(lws *v1.LeaderWorkerSet)
+		wantErr bool
+	}{
+		{name: "unchanged", mutate: func(*v1.LeaderWorkerSet) {}},
+		{
+			name:   "same quantity written differently",
+			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0] = testClaim("weights", "1024Mi") },
+		},
+		{
+			// Labels are not copied to the StatefulSets.
+			name:   "label added",
+			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Labels = map[string]string{"a": "b"} },
+		},
+		{name: "replicas changed", mutate: func(lws *v1.LeaderWorkerSet) { lws.Spec.Replicas = ptr.To[int32](3) }},
+		{
+			// The StatefulSet accepts an empty map in place of an omitted one.
+			name:   "empty limits added",
+			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.Resources.Limits = corev1.ResourceList{} },
+		},
+		{
+			// The API server defaults volumeMode to Filesystem.
+			name: "default volumeMode written explicitly",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				templates(lws)[0].Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
+			},
+		},
+		{
+			name: "default volumeMode removed",
+			old: func() []corev1.PersistentVolumeClaim {
+				c := testClaim("weights", "1Gi")
+				c.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
+				return []corev1.PersistentVolumeClaim{c}
+			},
+			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.VolumeMode = nil },
+		},
+		{
+			name:    "storage request changed",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0] = testClaim("weights", "2Gi") },
+			wantErr: true,
+		},
+		{
+			name: "storage limit set",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				templates(lws)[0].Spec.Resources.Limits = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")}
+			},
+			wantErr: true,
+		},
+		{
+			name:    "storage class set",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.StorageClassName = ptr.To("fast") },
+			wantErr: true,
+		},
+		{
+			name:    "name changed",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Name = "cache" },
+			wantErr: true,
+		},
+		{
+			name: "access modes changed",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				templates(lws)[0].Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+			},
+			wantErr: true,
+		},
+		{
+			name: "volumeMode changed to Block",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				templates(lws)[0].Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
+			},
+			wantErr: true,
+		},
+		{
+			name: "templates reordered",
+			old: func() []corev1.PersistentVolumeClaim {
+				return []corev1.PersistentVolumeClaim{testClaim("weights", "1Gi"), testClaim("cache", "1Gi")}
+			},
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{testClaim("cache", "1Gi"), testClaim("weights", "1Gi")}
+			},
+			wantErr: true,
+		},
+		{
+			name: "template added",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = append(templates(lws), testClaim("cache", "1Gi"))
+			},
+			wantErr: true,
+		},
+		{
+			name: "first template added",
+			old:  func() []corev1.PersistentVolumeClaim { return nil },
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{testClaim("weights", "1Gi")}
+			},
+			wantErr: true,
+		},
+		{
+			name:    "template removed",
+			mutate:  func(lws *v1.LeaderWorkerSet) { lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = nil },
+			wantErr: true,
+		},
+	}
+
+	r := &LeaderWorkerSetWebhook{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			old := []corev1.PersistentVolumeClaim{testClaim("weights", "1Gi")}
+			if tc.old != nil {
+				old = tc.old()
+			}
+			oldLws := wrappers.BuildLeaderWorkerSet("default").VolumeClaimTemplates(old).Obj()
+			newLws := oldLws.DeepCopy()
+			tc.mutate(newLws)
+			_, err := r.ValidateUpdate(context.Background(), oldLws, newLws)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "spec.leaderWorkerTemplate.volumeClaimTemplates") {
+					t.Fatalf("ValidateUpdate() error = %v, want a volumeClaimTemplates error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateUpdate() error = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestValidateUpdateVolumeClaimTemplatesMatchesLeaderStatefulSet covers an
+// object whose templates were changed before the check existed. Its leader
+// StatefulSet still has the original templates, so reverting to them is
+// admitted.
+func TestValidateUpdateVolumeClaimTemplatesMatchesLeaderStatefulSet(t *testing.T) {
+	// The LWS drifted to 2Gi while its leader StatefulSet kept 1Gi, with the
+	// volumeMode the API server filled in.
+	drifted := wrappers.BuildLeaderWorkerSet("default").VolumeClaimTemplates([]corev1.PersistentVolumeClaim{testClaim("weights", "2Gi")}).Obj()
+	drifted.UID = "lws-uid"
+	live := testClaim("weights", "1Gi")
+	live.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
+	leaderSts := func(owner types.UID) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      drifted.Name,
+				Namespace: drifted.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: v1.GroupVersion.String(), Kind: "LeaderWorkerSet", Name: drifted.Name, UID: owner, Controller: ptr.To(true),
+				}},
+			},
+			Spec: appsv1.StatefulSetSpec{VolumeClaimTemplates: []corev1.PersistentVolumeClaim{live}},
+		}
+	}
+	tests := []struct {
+		name    string
+		objs    []client.Object
+		getErr  error
+		storage string
+		wantErr string
+	}{
+		{name: "revert to the live templates", objs: []client.Object{leaderSts("lws-uid")}, storage: "1Gi"},
+		{name: "change to other templates", objs: []client.Object{leaderSts("lws-uid")}, storage: "3Gi", wantErr: "Forbidden"},
+		{name: "StatefulSet owned by another object", objs: []client.Object{leaderSts("other-uid")}, storage: "1Gi", wantErr: "Forbidden"},
+		{name: "no leader StatefulSet", storage: "1Gi", wantErr: "Forbidden"},
+		{name: "StatefulSet read fails", getErr: errors.New("boom"), storage: "1Gi", wantErr: "Internal error"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sch := runtime.NewScheme()
+			if err := appsv1.AddToScheme(sch); err != nil {
+				t.Fatal(err)
+			}
+			c := fake.NewClientBuilder().WithScheme(sch).WithObjects(tc.objs...).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tc.getErr != nil {
+						return tc.getErr
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			r := &LeaderWorkerSetWebhook{Reader: c}
+			newLws := drifted.DeepCopy()
+			newLws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{testClaim("weights", tc.storage)}
+			_, err := r.ValidateUpdate(context.Background(), drifted, newLws)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateUpdate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateUpdate() error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// testClaim returns a ReadWriteOnce claim template requesting storage.
+func testClaim(name, storage string) corev1.PersistentVolumeClaim {
+	return corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(storage)},
+			},
+		},
 	}
 }
 

@@ -98,7 +98,7 @@ endif
 
 # Update these variables when preparing a new release or a release branch.
 # Then run `make prepare-release-branch`
-RELEASE_VERSION=v1.0.0
+RELEASE_VERSION=v1.1.0
 RELEASE_BRANCH=main
 # Version used form Helm which is not using the leading "v"
 CHART_VERSION := $(shell echo $(RELEASE_VERSION) | cut -c2-)
@@ -143,10 +143,13 @@ HELM_RBAC_GENERATED_FILES := \
 	$(HELM_RBAC_DIR)/role_binding.yaml \
 	$(HELM_RBAC_DIR)/service_account.yaml
 
+# Use module mode to be compatible with checkouts that vendor their
+# dependencies: vendor mode fails with "inconsistent vendoring" for
+# modules not listed in vendor/modules.txt.
 .PHONY: update-helm
 update-helm: manifests ## Generate Helm RBAC templates from config/rbac.
 	rm -f $(HELM_RBAC_GENERATED_FILES)
-	$(GO_CMD) run -modfile=$(PROJECT_DIR)/hack/tools/yaml-processor/go.mod \
+	$(GO_CMD) run -mod=mod -modfile=$(PROJECT_DIR)/hack/tools/yaml-processor/go.mod \
 		sigs.k8s.io/kueue/hack/tools/yaml-processor \
 		-zap-log-level=$(YAML_PROCESSOR_LOG_LEVEL) $(PROJECT_DIR)/hack/processing-plan.yaml
 	@for file in $(HELM_RBAC_GENERATED_FILES); do \
@@ -188,7 +191,7 @@ vet: ## Run go vet against code.
 .PHONY: test
 test: manifests fmt vet envtest gotestsum ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-	$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit.xml -- $(GO_TEST_FLAGS) ./api/... ./pkg/... ./cmd/... ./test/examples/... ./test/disaggregatedset_harness/... ./test/performance/... -coverprofile  $(ARTIFACTS)/cover.out
+	$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit.xml -- -timeout 20m $(GO_TEST_FLAGS) ./api/... ./pkg/... ./cmd/... ./test/examples/... ./test/disaggregatedset_harness/... ./test/performance/... -coverprofile  $(ARTIFACTS)/cover.out
 
 .PHONY: disaggset-test-harness-small
 disaggset-test-harness-small: ## Run the small DisaggregatedSet harness in an isolated kind cluster.
@@ -209,8 +212,9 @@ kind-image-build: IMAGE_BUILD_EXTRA_OPTS=--load
 kind-image-build: kind image-build
 
 .PHONY: test-integration
-test-integration: manifests fmt vet envtest ginkgo ## Run integration tests.
+test-integration: manifests fmt vet envtest ginkgo helm kustomize ## Run integration tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
+	HELM="$(HELM)" KUSTOMIZE="$(KUSTOMIZE)" \
 	$(GINKGO) --junit-report=junit.xml --output-dir=$(ARTIFACTS) -v $(INTEGRATION_TARGET)
 
 .PHONY: test-e2e
@@ -441,13 +445,13 @@ artifacts: kustomize helm yq
 	mkdir -p artifacts
 	$(KUSTOMIZE) build config/default -o artifacts/manifests.yaml
 	@$(call clean-manifests)
-	# Update the image tag and policy
-	$(YQ)  e  '.image.manager.repository = "$(IMAGE_REPO)" | .image.manager.tag = "$(GIT_TAG)" | .image.manager.pullPolicy = "IfNotPresent"' -i charts/lws/values.yaml
-	# create the package. TODO: consider signing it
-	$(HELM) package --version $(GIT_TAG) --app-version $(GIT_TAG) charts/lws -d artifacts/
+	# Package the Helm chart from a temporary copy to avoid mutating charts/lws/values.yaml
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	cp -R charts/lws "$$tmpdir/lws"; \
+	$(YQ) e '.image.manager.repository = "$(IMAGE_REPO)" | .image.manager.tag = "$(GIT_TAG)" | .image.manager.pullPolicy = "IfNotPresent"' -i "$$tmpdir/lws/values.yaml"; \
+	$(HELM) package --version $(GIT_TAG) --app-version $(GIT_TAG) "$$tmpdir/lws" -d artifacts/; \
 	mv artifacts/lws-$(GIT_TAG).tgz artifacts/lws-chart-$(GIT_TAG).tgz
-	# Revert the image changes
-	$(YQ)  e  '.image.manager.repository = "$(IMAGE_REGISTRY)/$(IMAGE_NAME)" | .image.manager.tag = "$(RELEASE_BRANCH)" | .image.manager.pullPolicy = "Always"' -i charts/lws/values.yaml	
 
 .PHONY: prepare-release-branch
 prepare-release-branch: yq kustomize ## Prepare the release branch with the release version.
@@ -456,6 +460,8 @@ prepare-release-branch: yq kustomize ## Prepare the release branch with the rele
 	$(SED) -r 's/--version="v?[0-9]+\.[0-9]+\.[0-9]+/--version="$(CHART_VERSION)/g' -i charts/lws/README.md
 	$(YQ) e '.appVersion = "$(RELEASE_VERSION)"' -i charts/lws/Chart.yaml
 	@$(call clean-manifests)
+	# Refresh snapshots after updating the chart appVersion.
+	$(MAKE) helm-update-snapshots
 
 .PHONY: prometheus
 prometheus:
@@ -481,19 +487,26 @@ helm: ## Download helm locally if necessary.
 HELM_PLUGINS_DIR = $(PROJECT_DIR)/bin/helm-plugins
 HELM_CACHE_DIR = $(PROJECT_DIR)/bin/helm-cache
 HELM_ENV = HELM_PLUGINS=$(HELM_PLUGINS_DIR) HELM_CACHE_HOME=$(HELM_CACHE_DIR)
-.PHONY: helm-unittest
-helm-unittest: update-helm helm ## Run Helm chart unit tests (helm-unittest plugin).
+.PHONY: helm-unittest-plugin
+helm-unittest-plugin: helm
 	@if [ "$$($(HELM_ENV) $(HELM) plugin list 2>/dev/null | awk '$$1=="unittest"{print "v"$$2}')" != "$(HELM_UNITTEST_VERSION)" ]; then \
 		$(HELM_ENV) $(HELM) plugin uninstall unittest >/dev/null 2>&1 || true; \
 		$(HELM_ENV) $(HELM) plugin install https://github.com/helm-unittest/helm-unittest.git --version $(HELM_UNITTEST_VERSION) || \
 			{ $(HELM_ENV) $(HELM) plugin uninstall unittest >/dev/null 2>&1; exit 1; }; \
 	fi
+
+.PHONY: helm-unittest
+helm-unittest: update-helm helm-unittest-plugin ## Run Helm chart unit tests (helm-unittest plugin).
 	$(HELM_ENV) $(HELM) unittest charts/lws --strict
+
+.PHONY: helm-update-snapshots
+helm-update-snapshots: update-helm helm-unittest-plugin ## Update Helm chart unit test snapshots.
+	$(HELM_ENV) $(HELM) unittest charts/lws --strict --update-snapshot
 
 .PHONY: helm-verify
 helm-verify: update-helm helm helm-unittest ## Verify the Helm chart and generated RBAC templates.
-	$(HELM) lint charts/lws
-	$(HELM) template charts/lws >/dev/null
+	$(HELM) lint charts/lws --kube-version $(ENVTEST_K8S_VERSION)
+	$(HELM) template charts/lws --kube-version $(ENVTEST_K8S_VERSION) >/dev/null
 
 YQ = $(PROJECT_DIR)/bin/yq
 .PHONY: yq

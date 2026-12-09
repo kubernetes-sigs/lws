@@ -49,17 +49,39 @@ test('Light/Dark persists; Auto follows the system; blocked storage is harmless'
   }
 });
 
-test('documentation pages embed all four prepared animations', async () => {
+test('documentation animations appear in their pages and the visualizer', async () => {
   const scenes = {
     'rollout-strategy': ['fractional'],
     'role-scaler': ['scaling-up', 'scaling-down'],
     'llm-d-integration': ['gating'],
+    'argo-cd': ['canary-promotion', 'canary-replacement', 'canary-scaling', 'canary-deferred', 'canary-slices'],
   };
+  const catalog = JSON.parse(await read('../data/trace_player.json')).find(suite => suite.id === 'docs');
+  for (const scene of catalog.scenarios) await read(`../static${scene.source}`);
   for (const [page, assets] of Object.entries(scenes)) {
     const source = await read(`../content/en/docs/concepts/disaggregatedset/${page}/_index.md`);
-    for (const scene of assets) assert.ok(source.includes(`data="/animations/${scene}.json"`), `${page}: ${scene}`);
+    for (const scene of assets) {
+      const path = `/animations/${scene}.json`;
+      assert.ok(source.includes(`data="${path}"`), `${page}: ${scene}`);
+      assert.ok(catalog.scenarios.some(item => item.source === path), `Documentation suite: ${scene}`);
+    }
     assert.doesNotMatch(source, /<video|\.mp4|\.gif/);
   }
+});
+
+test('100% canary animation completes and accepts the new baseline', async () => {
+  const scene = JSON.parse(await read('../static/animations/canary-promotion.json'));
+  assert.match(scene.frames.at(-2).caption, /status.canary remains, settled=false/);
+  assert.match(scene.frames.at(-1).caption, /Cleanup finished: status.canary is absent/);
+  assert.match(scene.frames.at(-1).caption, /B is the next baseline/);
+  assert.doesNotMatch(scene.frames.at(-1).caption, /templates stay|remove the field to finalize/);
+});
+
+test('Deferred animation separates requested demand from admitted budgets', async () => {
+  const scene = JSON.parse(await read('../static/animations/canary-deferred.json'));
+  assert.ok(scene.frames.some(frame => /desired 8\/16.*Admitted demand 4\/8/.test(frame.caption)));
+  assert.ok(scene.frames.some(frame => /desired 2\/4.*Admitted demand 4\/8/.test(frame.caption)));
+  assert.match(scene.frames.at(-1).caption, /CanaryHeld.*Healthy/);
 });
 
 test('all deployment contexts gate snapshots and the Hugo build on integration tests', async () => {

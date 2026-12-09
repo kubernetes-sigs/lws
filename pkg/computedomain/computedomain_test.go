@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -231,6 +232,67 @@ func TestTargetedContainerNamesAndSpecInjection(t *testing.T) {
 	}
 }
 
+func TestTargetedContainerNamesExplicitList(t *testing.T) {
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	podSpec := &corev1.PodSpec{
+		InitContainers: []corev1.Container{
+			{Name: "model-loader"},
+			{Name: "proxy-sidecar", RestartPolicy: &restartAlways},
+		},
+		Containers: []corev1.Container{
+			{Name: "vllm", Resources: gpuResources("4")},
+			{Name: "metrics"},
+		},
+	}
+
+	tests := []struct {
+		name    string
+		raw     string
+		want    []string
+		wantErr string
+	}{
+		{
+			name: "restartable sidecar initContainer",
+			raw:  "proxy-sidecar",
+			want: []string{"proxy-sidecar"},
+		},
+		{
+			name: "list replaces GPU auto-detection",
+			raw:  "metrics,proxy-sidecar",
+			want: []string{"metrics", "proxy-sidecar"},
+		},
+		{
+			name:    "regular initContainer is rejected",
+			raw:     "model-loader",
+			wantErr: "model-loader",
+		},
+		{
+			name:    "empty value is rejected",
+			raw:     "",
+			wantErr: "empty entry",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := TargetedContainerNames(podSpec, map[string]string{
+				leaderworkersetv1.ComputeDomainContainersAnnotationKey: tc.raw,
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("TargetedContainerNames(%q) = %v, %v, want an error containing %q", tc.raw, sets.List(got), err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TargetedContainerNames(%q) returned error: %v", tc.raw, err)
+			}
+			if diff := cmp.Diff(tc.want, sets.List(got)); diff != "" {
+				t.Fatalf("TargetedContainerNames(%q) (-want +got):\n%s", tc.raw, diff)
+			}
+		})
+	}
+}
+
 func TestInjectPodClaimsCPULeaderGPUWorker(t *testing.T) {
 	// CPU-only leader still gets compute-domain-name stamped so GPU workers join the replica domain,
 	// while the CPU leader itself gets zero ResourceClaims.
@@ -291,7 +353,8 @@ func TestInjectPodClaimsCPULeaderGPUWorker(t *testing.T) {
 	if err := InjectPodClaims(worker); err != nil {
 		t.Fatalf("InjectPodClaims on GPU worker failed: %v", err)
 	}
-	if !PodHasComputeDomainClaim(worker) || *worker.Spec.ResourceClaims[0].ResourceClaimTemplateName != cdName {
+	claims := worker.Spec.ResourceClaims
+	if len(claims) == 0 || claims[0].Name != ChannelClaimName || claims[0].ResourceClaimTemplateName == nil || *claims[0].ResourceClaimTemplateName != cdName {
 		t.Fatalf("worker did not receive matching ComputeDomain claim: %+v", worker.Spec.ResourceClaims)
 	}
 }
@@ -495,6 +558,108 @@ func TestEnsureCleanupAndReconcilerLifecycle(t *testing.T) {
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: sliceCDName}, sliceCD); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected orphaned slice ComputeDomain to be deleted, got err=%v", err)
+	}
+}
+
+// TestCleanupLWSComputeDomainsKeepsDomainClaimedByLeader covers the ComputeDomains that
+// CleanupLWSComputeDomains keeps because a leader claims them. A CPU-only leader of a group with
+// GPU workers carries the compute-domain-name annotation but no ResourceClaims, so until its workers
+// exist no Pod references the ComputeDomain and only the leader's claim keeps it from being deleted.
+func TestCleanupLWSComputeDomainsKeepsDomainClaimedByLeader(t *testing.T) {
+	const cdName = "model-12345-rev1-0-inc01"
+	tests := []struct {
+		name string
+		// leaderClaim is the compute-domain-name annotation of the leader Pod.
+		leaderClaim    string
+		leaderDeleting bool
+		lwsDeleting    bool
+		wantKept       bool
+	}{
+		{name: "an active leader keeps the ComputeDomain it claims", leaderClaim: cdName, wantKept: true},
+		{name: "a terminating leader does not keep its ComputeDomain", leaderClaim: cdName, leaderDeleting: true},
+		{name: "a leader claiming a newer incarnation does not keep the old ComputeDomain", leaderClaim: "model-12345-rev1-0-inc02"},
+		{name: "a deleted LeaderWorkerSet does not keep the ComputeDomain of an active leader", leaderClaim: cdName, lwsDeleting: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			lws := &leaderworkersetv1.LeaderWorkerSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "model",
+					Namespace: "default",
+					UID:       types.UID("lws-uid-1"),
+					Annotations: map[string]string{
+						leaderworkersetv1.AutoComputeDomainAnnotationKey: leaderworkersetv1.AutoComputeDomainEnabled,
+					},
+				},
+				Spec: leaderworkersetv1.LeaderWorkerSetSpec{
+					LeaderWorkerTemplate: leaderworkersetv1.LeaderWorkerTemplate{
+						LeaderTemplate: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "cpu-coordinator"}},
+							},
+						},
+						WorkerTemplate: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "gpu", Resources: gpuResources("4")}},
+							},
+						},
+					},
+				},
+			}
+			if tc.lwsDeleting {
+				lws.DeletionTimestamp = ptr.To(metav1.Now())
+				lws.Finalizers = []string{"test.lws/hold"}
+			}
+			leader := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "model-0",
+					Namespace: "default",
+					Labels: map[string]string{
+						leaderworkersetv1.SetNameLabelKey:     "model",
+						leaderworkersetv1.WorkerIndexLabelKey: "0",
+						leaderworkersetv1.GroupIndexLabelKey:  "0",
+						leaderworkersetv1.RevisionKey:         "rev1",
+					},
+					Annotations: map[string]string{
+						leaderworkersetv1.ComputeDomainNameAnnotationKey: tc.leaderClaim,
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "cpu-coordinator"}},
+				},
+			}
+			if tc.leaderDeleting {
+				leader.DeletionTimestamp = ptr.To(metav1.Now())
+				leader.Finalizers = []string{"test.lws/hold"}
+			}
+			c := newFakeClient(t, lws, leader)
+
+			// Create cdName the way the pod controller does for the leader that claims it.
+			claimant := leader.DeepCopy()
+			claimant.Annotations[leaderworkersetv1.ComputeDomainNameAnnotationKey] = cdName
+			if err := EnsureReplicaComputeDomain(ctx, c, lws, claimant); err != nil {
+				t.Fatalf("EnsureReplicaComputeDomain failed: %v", err)
+			}
+
+			if err := CleanupLWSComputeDomains(ctx, c, lws); err != nil {
+				t.Fatalf("CleanupLWSComputeDomains failed: %v", err)
+			}
+			cd := &ComputeDomain{}
+			err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: cdName}, cd)
+			if !tc.wantKept {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("expected ComputeDomain %s to be deleted, got err=%v", cdName, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected ComputeDomain %s to be kept: %v", cdName, err)
+			}
+			if !cd.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(cd, leaderworkersetv1.ComputeDomainProtectionFinalizer) {
+				t.Fatalf("expected kept ComputeDomain to stay live with its protection finalizer: %+v", cd.ObjectMeta)
+			}
+		})
 	}
 }
 
@@ -709,14 +874,14 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	if err := c.Create(ctx, drainingSlicePod); err != nil {
 		t.Fatalf("create drainingSlicePod: %v", err)
 	}
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, []*leaderworkersetv1.LeaderWorkerSet{drainingChild}, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, []*leaderworkersetv1.LeaderWorkerSet{drainingChild}, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains with draining child: %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: oldSliceName}, &ComputeDomain{}); err != nil {
 		t.Fatalf("expected draining revision ComputeDomain to be retained: %v", err)
 	}
 	// Even after child LWSs are gone, oldSliceName must NOT be marked for deletion while drainingSlicePod still exists.
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains while pod still terminating: %v", err)
 	}
 	stillReferenced := &ComputeDomain{}
@@ -730,7 +895,7 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	if err := c.Delete(ctx, drainingSlicePod); err != nil {
 		t.Fatalf("delete drainingSlicePod: %v", err)
 	}
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains after pod deletion: %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: oldSliceName}, &ComputeDomain{}); !apierrors.IsNotFound(err) {
@@ -740,6 +905,20 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	current := &ComputeDomain{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: newSliceName}, current); err != nil || !current.DeletionTimestamp.IsZero() {
 		t.Fatalf("expected current revision ComputeDomain to be kept, err=%v", err)
+	}
+	// A stray unreferenced current-revision ComputeDomain on a waiting (non-admitted) slice is cleaned up.
+	if err := EnsureSliceComputeDomain(ctx, c, ds, 1, "newrev", false); err != nil {
+		t.Fatalf("EnsureSliceComputeDomain slice 1 newrev: %v", err)
+	}
+	waitingSliceName := SliceComputeDomainName(ds, 1, "newrev")
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true, false}, "newrev"); err != nil {
+		t.Fatalf("CleanupDisaggregatedSetComputeDomains waiting slice: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: waitingSliceName}, &ComputeDomain{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected unreferenced ComputeDomain on non-admitted slice to be deleted, got err=%v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: newSliceName}, &ComputeDomain{}); err != nil {
+		t.Fatalf("expected admitted slice ComputeDomain to remain, got err=%v", err)
 	}
 
 	// DisaggregatedSetUsesAutoComputeDomain detects both slice-scoped and role-scoped opt-in.

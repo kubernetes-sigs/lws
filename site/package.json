@@ -12,12 +12,12 @@
   },
   "dependencies": {
     "gifenc": "1.0.3",
-    "mediabunny": "1.65.2"
+    "mediabunny": "1.66.5"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.0",
-    "autoprefixer": "^10.6.2",
-    "postcss": "^8.5.32",
+    "@playwright/test": "1.65.2",
+    "autoprefixer": "^10.7.1",
+    "postcss": "^8.5.34",
     "postcss-cli": "^12.0.0"
   }
 }

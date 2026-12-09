@@ -270,6 +270,8 @@ type subRoleUpdate struct {
 	membership, target, initial map[string]int
 	rolloutStrategy             *leaderv1.RolloutStrategy
 	scaleDelay                  time.Duration // Only steady-state reconciliation delays scaling.
+	rollout                     bool
+	syncCanaryDemand            bool
 }
 
 type subRoleState struct {
@@ -280,13 +282,20 @@ type subRoleState struct {
 	plan                     *subRolePlan
 	rolloutStrategy          *leaderv1.RolloutStrategy
 	requeueAfter             time.Duration
+	rollout                  bool
+	syncCanaryDemand         bool
 }
 
 func (m *LeaderWorkerSetManager) syncSubRoles(ctx context.Context, ds *disaggv1.DisaggregatedSet, lws *leaderv1.LeaderWorkerSet, update subRoleUpdate) (*subRoleState, error) {
 	if len(update.membership)+len(update.target)+len(update.initial) == 0 && lws.Annotations[subRoleReplicasAnnotation] == "" && lws.Annotations[disaggv1.InitialSubRoleReplicasAnnotationKey] == "" && lws.Annotations[subRolePlanAnnotation] == "" {
 		return nil, nil
 	}
-	state := &subRoleState{lws: lws, rolloutStrategy: update.rolloutStrategy}
+	state := &subRoleState{
+		lws:              lws,
+		rolloutStrategy:  update.rolloutStrategy,
+		rollout:          update.rollout,
+		syncCanaryDemand: update.syncCanaryDemand,
+	}
 	if !metav1.IsControlledBy(lws, ds) {
 		return state, fmt.Errorf("LeaderWorkerSet %s is not owned by DisaggregatedSet %s", lws.Name, ds.Name)
 	}
@@ -459,6 +468,9 @@ func (m *LeaderWorkerSetManager) saveSubRoles(ctx context.Context, state *subRol
 	}
 	if state.issued != nil {
 		live.Spec.Replicas = ptr.To(int32(countSubRoles(state.issued)))
+		if state.syncCanaryDemand && state.pending == nil && live.Annotations[canaryDemandAnnotation] != "" {
+			setSubRoleJSON(live, canaryDemandAnnotation, state.issued)
+		}
 	}
 	setRolloutStrategy(live, state.rolloutStrategy)
 	if state.initial != nil {
@@ -475,7 +487,7 @@ func (m *LeaderWorkerSetManager) saveSubRoles(ctx context.Context, state *subRol
 	}
 	before := state.lws.DeepCopy()
 	before.UID = "" // Include UID and resourceVersion to reject replacement and concurrent intent.
-	if err := m.mutate(ctx, live, false, func(ctx context.Context) error {
+	if err := m.mutateWithRollout(ctx, live, false, state.rollout, func(ctx context.Context) error {
 		return m.client.Patch(ctx, live, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	}); err != nil {
 		return err

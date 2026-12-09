@@ -21,18 +21,22 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	disaggregatedset "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	disaggregatedsetcontroller "sigs.k8s.io/lws/pkg/controllers/disaggregatedset"
+	testing "sigs.k8s.io/lws/test/testutils"
 	"sigs.k8s.io/lws/test/wrappers"
 )
 
@@ -50,6 +54,56 @@ var _ = ginkgo.Describe("leaderworkerset defaulting, creation and update", func(
 		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
 
 		gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Namespace, Name: ns.Name}, ns)).Should(gomega.Succeed())
+	})
+
+	// An LWS whose volumeClaimTemplates were changed before the webhook checked
+	// them has a leader StatefulSet with the original templates. Reverting the
+	// LWS to them must be admitted, or the object cannot be recovered.
+	ginkgo.It("admits reverting volumeClaimTemplates to the leader StatefulSet", func() {
+		ctx := context.Background()
+		claim := func(storage string) []corev1.PersistentVolumeClaim {
+			return []corev1.PersistentVolumeClaim{{
+				ObjectMeta: metav1.ObjectMeta{Name: "weights"},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(storage)},
+					},
+				},
+			}}
+		}
+		// Create the drifted state directly: the LWS has 2Gi while its leader
+		// StatefulSet keeps the original 1Gi. No controller runs in this suite,
+		// so the StatefulSet is created the way the controller would.
+		lws := wrappers.BuildLeaderWorkerSet(ns.Name).Size(1).VolumeClaimTemplates(claim("2Gi")).Obj()
+		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+		labels := map[string]string{leaderworkerset.SetNameLabelKey: lws.Name}
+		leaderSts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: lws.Name, Namespace: ns.Name},
+			Spec: appsv1.StatefulSetSpec{
+				Selector:             &metav1.LabelSelector{MatchLabels: labels},
+				VolumeClaimTemplates: claim("1Gi"),
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
+				},
+			},
+		}
+		gomega.Expect(controllerutil.SetControllerReference(lws, leaderSts, k8sClient.Scheme())).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, leaderSts)).To(gomega.Succeed())
+
+		update := func(storage string) error {
+			var current leaderworkerset.LeaderWorkerSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
+				return err
+			}
+			current.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = claim(storage)
+			return k8sClient.Update(ctx, &current)
+		}
+		// A change to templates the StatefulSet does not have is rejected.
+		gomega.Expect(update("3Gi")).To(gomega.MatchError(gomega.ContainSubstring("spec.leaderWorkerTemplate.volumeClaimTemplates")))
+		// Reverting to the StatefulSet's templates is admitted.
+		gomega.Eventually(func() error { return update("1Gi") }, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 	})
 	type testDefaultingCase struct {
 		makeLeaderWorkerSet func(ns *corev1.Namespace) *wrappers.LeaderWorkerSetWrapper
@@ -340,6 +394,23 @@ var _ = ginkgo.Describe("leaderworkerset defaulting, creation and update", func(
 			},
 			updateShouldFail: false,
 		}),
+		ginkgo.Entry("update to volumeClaimTemplates storage should fail", &testValidationCase{
+			makeLeaderWorkerSet: func(ns *corev1.Namespace) *wrappers.LeaderWorkerSetWrapper {
+				return wrappers.BuildLeaderWorkerSet(ns.Name).Size(2).VolumeClaimTemplates([]corev1.PersistentVolumeClaim{{
+					ObjectMeta: metav1.ObjectMeta{Name: "weights"},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+						},
+					},
+				}})
+			},
+			updateLeaderWorkerSet: func(lws *leaderworkerset.LeaderWorkerSet) {
+				lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("2Gi")
+			},
+			updateShouldFail: true,
+		}),
 		ginkgo.Entry("update with invalid replicas should fail (larger than maxInt32)", &testValidationCase{
 			dsUpdatedTemplateError: "spec.roles[0].spec.replicas",
 			makeLeaderWorkerSet: func(ns *corev1.Namespace) *wrappers.LeaderWorkerSetWrapper {
@@ -570,12 +641,21 @@ var _ = ginkgo.Describe("leaderworkerset defaulting, creation and update", func(
 			},
 			lwsCreationShouldFail: false,
 		}),
-		ginkgo.Entry("set maxSurge to 0 and maxUnavailable to non-zero should be failed", &testValidationCase{
-			dsTemplateError: "maxUnavailable",
+		ginkgo.Entry("set maxSurge to 0 and a percentage maxUnavailable that rounds to 0 should succeed", &testValidationCase{
 			makeLeaderWorkerSet: func(ns *corev1.Namespace) *wrappers.LeaderWorkerSetWrapper {
 				lws := wrappers.BuildLeaderWorkerSet(ns.Name)
 				lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromString("25%")
 				lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge = intstr.FromInt32(0)
+				return lws
+			},
+			lwsCreationShouldFail: false,
+		}),
+		ginkgo.Entry("set maxSurge and maxUnavailable both to 0% should be failed", &testValidationCase{
+			dsTemplateError: "maxUnavailable",
+			makeLeaderWorkerSet: func(ns *corev1.Namespace) *wrappers.LeaderWorkerSetWrapper {
+				lws := wrappers.BuildLeaderWorkerSet(ns.Name)
+				lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromString("0%")
+				lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge = intstr.FromString("0%")
 				return lws
 			},
 			lwsCreationShouldFail: true,

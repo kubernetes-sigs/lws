@@ -516,23 +516,49 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", func() {
 				},
 			},
 		}),
-		ginkgo.Entry("leader statefulset deleted will be recreated", &testCase{
-			makeLeaderWorkerSet: wrappers.BuildLeaderWorkerSet,
-			updates: []*update{
-				{
-					// Fetch the headless service and force delete it, so we can test if it is recreated.
-					lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
-						var leaderSts appsv1.StatefulSet
-						gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &leaderSts)).To(gomega.Succeed())
-						gomega.Expect(k8sClient.Delete(ctx, &leaderSts)).To(gomega.Succeed())
-					},
-					// Service should be recreated during reconciliation
-					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
-						testing.ExpectValidLeaderStatefulSet(ctx, k8sClient, lws, 2)
+		ginkgo.Entry("leader statefulset deleted will be recreated", func() *testCase {
+			var deletedStsUID types.UID
+			var originalRevisionName string
+			return &testCase{
+				makeLeaderWorkerSet: wrappers.BuildLeaderWorkerSet,
+				updates: []*update{
+					{
+						// Fetch the leader StatefulSet and force delete it, so we can test if it is recreated.
+						lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
+							var leaderSts appsv1.StatefulSet
+							gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &leaderSts)).To(gomega.Succeed())
+							deletedStsUID = leaderSts.UID
+
+							var revisions appsv1.ControllerRevisionList
+							gomega.Expect(k8sClient.List(ctx, &revisions, client.InNamespace(lws.Namespace), client.MatchingLabels{
+								leaderworkerset.SetNameLabelKey: lws.Name,
+							})).To(gomega.Succeed())
+							gomega.Expect(revisions.Items).To(gomega.HaveLen(1))
+							originalRevisionName = revisions.Items[0].Name
+
+							gomega.Expect(k8sClient.Delete(ctx, &leaderSts)).To(gomega.Succeed())
+						},
+						// Leader StatefulSet should be recreated during reconciliation while reusing the existing revision.
+						checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
+							gomega.Eventually(func(g gomega.Gomega) {
+								var leaderSts appsv1.StatefulSet
+								g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &leaderSts)).To(gomega.Succeed())
+								g.Expect(leaderSts.UID).NotTo(gomega.Equal(deletedStsUID))
+							}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+							testing.ExpectValidLeaderStatefulSet(ctx, k8sClient, lws, 2)
+							testing.ExpectRevisions(ctx, k8sClient, lws, 1)
+
+							var revisions appsv1.ControllerRevisionList
+							gomega.Expect(k8sClient.List(ctx, &revisions, client.InNamespace(lws.Namespace), client.MatchingLabels{
+								leaderworkerset.SetNameLabelKey: lws.Name,
+							})).To(gomega.Succeed())
+							gomega.Expect(revisions.Items).To(gomega.HaveLen(1))
+							gomega.Expect(revisions.Items[0].Name).To(gomega.Equal(originalRevisionName))
+						},
 					},
 				},
-			},
-		}),
+			}
+		}()),
 		ginkgo.Entry("Able to get scale subResource information", &testCase{
 			makeLeaderWorkerSet: wrappers.BuildLeaderWorkerSet,
 			updates: []*update{
@@ -2830,6 +2856,71 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", func() {
 						testing.ExpectLeaderWorkerSetNoUpgradeInProgress(ctx, k8sClient, lws, "Rolling Upgrade is in progress")
 						testing.ExpectStatefulsetPartitionEqualTo(ctx, k8sClient, lws, 0)
 						testing.ExpectLeaderWorkerSetStatusReplicas(ctx, k8sClient, lws, 4, 4)
+						testing.ExpectRevisions(ctx, k8sClient, lws, 1)
+					},
+				},
+			},
+		}),
+		ginkgo.Entry("rollback during a rolling update reuses the revision of the previous template", &testCase{
+			makeLeaderWorkerSet: func(nsName string) *wrappers.LeaderWorkerSetWrapper {
+				return wrappers.BuildLeaderWorkerSet(nsName).Replica(4)
+			},
+			updates: []*update{
+				{
+					lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.SetSuperPodToReady(ctx, k8sClient, lws, 4)
+					},
+					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+						testing.ExpectRevisions(ctx, k8sClient, lws, 1)
+					},
+				},
+				{
+					lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.UpdateWorkerTemplate(ctx, k8sClient, lws)
+					},
+					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.ExpectLeaderWorkerSetUpgradeInProgress(ctx, k8sClient, lws, "Rolling Upgrade is in progress")
+						testing.ExpectRevisions(ctx, k8sClient, lws, 2)
+					},
+				},
+				{
+					// Update group 3 to the new template.
+					lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.SetPodGroupToReady(ctx, k8sClient, lws.Name+"-3", lws)
+					},
+					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.ExpectUpdatedWorkerStatefulSet(ctx, k8sClient, lws, lws.Name+"-3")
+						testing.ExpectRevisions(ctx, k8sClient, lws, 2)
+					},
+				},
+				{
+					// Roll back to the previous template before the update completes.
+					lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
+						gomega.Eventually(func() error {
+							var leaderworkerset leaderworkerset.LeaderWorkerSet
+							if err := k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &leaderworkerset); err != nil {
+								return err
+							}
+							leaderworkerset.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Name = "worker"
+							return k8sClient.Update(ctx, &leaderworkerset)
+						}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+					},
+					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
+						// Group 3 still runs the new template, so the rollback is a rolling update.
+						// The previous template still has its revision, which is reused rather than created a second time.
+						testing.ExpectLeaderWorkerSetUpgradeInProgress(ctx, k8sClient, lws, "Rolling Upgrade is in progress")
+						testing.ExpectRevisions(ctx, k8sClient, lws, 2)
+					},
+				},
+				{
+					lwsUpdateFn: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.SetSuperPodToReady(ctx, k8sClient, lws, 4)
+					},
+					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
+						testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+						testing.ExpectStatefulsetPartitionEqualTo(ctx, k8sClient, lws, 0)
+						// Truncation leaves a single revision for the restored template.
 						testing.ExpectRevisions(ctx, k8sClient, lws, 1)
 					},
 				},

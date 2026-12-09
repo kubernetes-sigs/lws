@@ -273,6 +273,57 @@ var _ = ginkgo.Describe("disaggregatedset zero-replica rollout validation", func
 	})
 })
 
+var _ = ginkgo.Describe("disaggregatedset maxConcurrentSlices validation", func() {
+	ginkgo.It("validates integer and percentage maxConcurrentSlices on create and update", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-ns-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+		base := func(name string) *disaggregatedset.DisaggregatedSet {
+			disagg := wrappers.BuildDisaggregatedSet(name, ns.Name).
+				Slices(5).
+				WithRole("prefill", 1, "nginx:1.14.2").
+				WithRole("decode", 1, "nginx:1.14.2").Obj()
+			for i := range disagg.Spec.Roles {
+				disagg.Spec.Roles[i].Spec.RolloutStrategy.Type = leaderworkerset.RollingUpdateStrategyType
+				disagg.Spec.Roles[i].Spec.StartupPolicy = leaderworkerset.LeaderCreatedStartupPolicy
+			}
+			return disagg
+		}
+
+		for _, invalid := range []intstr.IntOrString{
+			intstr.FromInt32(0),
+			intstr.FromInt32(-1),
+			intstr.FromString("0%"),
+			intstr.FromString("101%"),
+			intstr.FromString("abc"),
+		} {
+			ds := base("invalid-mcs")
+			ds.Spec.RolloutStrategy = &disaggregatedset.DisaggregatedSetRolloutStrategy{
+				MaxConcurrentSlices: ptr.To(invalid),
+			}
+			err := k8sClient.Create(ctx, ds, client.DryRunAll)
+			gomega.Expect(err).To(gomega.HaveOccurred(), "expected %v to be rejected", invalid)
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("maxConcurrentSlices"))
+		}
+
+		// Valid small percentage (rounds down to 0 on 5 slices; controller raises to 1).
+		ds := base("valid-mcs")
+		ds.Spec.RolloutStrategy = &disaggregatedset.DisaggregatedSetRolloutStrategy{
+			MaxConcurrentSlices: ptr.To(intstr.FromString("10%")),
+		}
+		gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.Succeed())
+
+		// Update to valid integer succeeds; update to 0% fails.
+		ds.Spec.RolloutStrategy.MaxConcurrentSlices = ptr.To(intstr.FromInt32(2))
+		gomega.Expect(k8sClient.Update(ctx, ds)).To(gomega.Succeed())
+
+		ds.Spec.RolloutStrategy.MaxConcurrentSlices = ptr.To(intstr.FromString("0%"))
+		err := k8sClient.Update(ctx, ds)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("maxConcurrentSlices"))
+	})
+})
+
 var _ = ginkgo.Describe("disaggregatedset External role rollout budgets", func() {
 	ginkgo.DescribeTable("validates budgets of roles with defaulted replicas",
 		func(external bool, maxUnavailable intstr.IntOrString, wantError string) {
@@ -311,7 +362,7 @@ var _ = ginkgo.Describe("disaggregatedset External role rollout budgets", func()
 		},
 		ginkgo.Entry("accepts an External percentage that rounds to zero at the default replicas", true, intstr.FromString("25%"), ""),
 		ginkgo.Entry("rejects an External pair that is zero at every size", true, intstr.FromString("0%"), "rollingUpdateConfiguration.maxUnavailable"),
-		ginkgo.Entry("rejects a Static percentage that rounds to zero at the default replicas", false, intstr.FromString("25%"), "rollingUpdateConfiguration.maxUnavailable"),
+		ginkgo.Entry("accepts a Static percentage that rounds to zero at the default replicas", false, intstr.FromString("25%"), ""),
 	)
 })
 
@@ -349,6 +400,53 @@ var _ = ginkgo.Describe("disaggregatedset group identity", func() {
 		// The role without an explicit value gets the CRD default.
 		gomega.Expect(fetched.Spec.Roles[1].Spec.GroupIdentity).To(gomega.Equal(leaderworkerset.GroupIdentityOrdinal))
 	})
+
+	ginkgo.DescribeTable("persists and validates the set-wide canary percentage",
+		func(identity leaderworkerset.GroupIdentityType) {
+			disagg := buildDisaggregatedSet("canary-schema").Obj()
+			disagg.Spec.Roles[0].Spec.GroupIdentity = identity
+			disagg.Spec.RolloutStrategy = &disaggregatedset.DisaggregatedSetRolloutStrategy{Canary: &disaggregatedset.DisaggregatedSetCanary{Percent: ptr.To[int32](25), Dimension: disaggregatedset.CanaryDimensionSlices}}
+			gomega.Expect(k8sClient.Create(ctx, disagg)).To(gomega.Succeed())
+			fetched := &disaggregatedset.DisaggregatedSet{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(disagg), fetched)).To(gomega.Succeed())
+			gomega.Expect(fetched.Spec.RolloutStrategy.Canary.Percent).To(gomega.HaveValue(gomega.Equal(int32(25))))
+			gomega.Expect(fetched.Spec.RolloutStrategy.Canary.Dimension).To(gomega.Equal(disaggregatedset.CanaryDimensionSlices))
+			fetched.Spec.RolloutStrategy.Canary.Dimension = "invalid"
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.MatchError(gomega.ContainSubstring("canary.dimension")))
+			fetched.Spec.RolloutStrategy.Canary.Dimension = disaggregatedset.CanaryDimensionSlices
+			fetched.Spec.RolloutStrategy.Canary.Percent = ptr.To[int32](101)
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.MatchError(gomega.ContainSubstring("canary.percent")))
+			fetched.Spec.RolloutStrategy.Canary.Percent = ptr.To[int32](25)
+			fetched.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = ptr.To[int32](1)
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.MatchError(gomega.ContainSubstring("partition is not supported")))
+			fetched.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = ptr.To[int32](0)
+			fetched.Spec.RolloutStrategy.Canary.Percent = ptr.To[int32](100)
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			fetched.Spec.RolloutStrategy.Canary.Percent = ptr.To[int32](25)
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.MatchError(gomega.ContainSubstring("wait for the current rollout and baseline cleanup to finish")))
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(disagg), fetched)).To(gomega.Succeed())
+			fetched.Status.ObservedGeneration = fetched.Generation
+			for _, role := range fetched.Spec.Roles {
+				fetched.Status.RoleStatuses = append(fetched.Status.RoleStatuses, disaggregatedset.RoleStatus{Name: role.Name, Replicas: 2, UpdatedReplicas: 2, DesiredReplicas: ptr.To[int32](4)})
+			}
+			fetched.Status.Conditions = []metav1.Condition{{Type: string(disaggregatedset.DisaggregatedSetAvailable), Status: metav1.ConditionFalse, ObservedGeneration: fetched.Generation, Reason: "ReplicasNotReady", Message: "single revision still starting", LastTransitionTime: metav1.Now()}}
+			gomega.Expect(k8sClient.Status().Update(ctx, fetched)).To(gomega.Succeed())
+			fetched.Spec.RolloutStrategy.Canary.Percent = ptr.To[int32](25)
+			previousSlices := fetched.Spec.Slices
+			fetched.Spec.Slices = ptr.To[int32](8)
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.MatchError(gomega.ContainSubstring("slice-count changes")))
+			fetched.Spec.Slices = previousSlices
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			fetched.Spec.RolloutStrategy.Canary.Percent = ptr.To[int32](100)
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			fetched.Spec.RolloutStrategy.Canary.Dimension = disaggregatedset.CanaryDimensionGroups
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			fetched.Spec.RolloutStrategy.Canary.Percent = nil
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+		},
+		ginkgo.Entry("Ordinal", leaderworkerset.GroupIdentityOrdinal),
+		ginkgo.Entry("Hash", leaderworkerset.GroupIdentityHash),
+	)
 
 	ginkgo.It("rejects a Hash role with volumeClaimTemplates at admission", func() {
 		disagg := buildDisaggregatedSet("gi-hash-vct").Obj()
@@ -810,7 +908,7 @@ var _ = ginkgo.Describe("DisaggregatedSet legacy admission compatibility", func(
 		}
 	})
 
-	ginkgo.DescribeTable("revalidates percentage budgets on positive replica changes",
+	ginkgo.DescribeTable("revalidates rollout budgets on positive replica changes",
 		func(subRoles bool) {
 			ds := newDisaggregatedSet()
 			for i := range ds.Spec.Roles {
@@ -831,9 +929,8 @@ var _ = ginkgo.Describe("DisaggregatedSet legacy admission compatibility", func(
 					ds.Spec.Roles[i].Spec.Replicas = ptr.To[int32](1)
 				}
 			}
-			err := k8sClient.Update(ctx, ds, client.DryRunAll)
-			gomega.Expect(err).To(gomega.HaveOccurred())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("rollingUpdateConfiguration.maxUnavailable"))
+			// 50% of 1 rounds down to 0; the controller falls back to maxUnavailable 1.
+			gomega.Expect(k8sClient.Update(ctx, ds, client.DryRunAll)).To(gomega.Succeed())
 			for i := range ds.Spec.Roles {
 				ds.Spec.Roles[i].Spec.Replicas = ptr.To[int32](0)
 				for j := range ds.Spec.Roles[i].SubRoles {
@@ -841,6 +938,21 @@ var _ = ginkgo.Describe("DisaggregatedSet legacy admission compatibility", func(
 				}
 			}
 			gomega.Expect(k8sClient.Update(ctx, ds)).To(gomega.Succeed())
+			// A literal 0%/0 is admitted at 0 replicas but rejected on scale-up.
+			for i := range ds.Spec.Roles {
+				ds.Spec.Roles[i].Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromString("0%")
+			}
+			gomega.Expect(k8sClient.Update(ctx, ds)).To(gomega.Succeed())
+			for i := range ds.Spec.Roles {
+				if subRoles {
+					ds.Spec.Roles[i].SubRoles[0].Replicas = ptr.To[int32](1)
+				} else {
+					ds.Spec.Roles[i].Spec.Replicas = ptr.To[int32](1)
+				}
+			}
+			err := k8sClient.Update(ctx, ds, client.DryRunAll)
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("rollingUpdateConfiguration.maxUnavailable"))
 		},
 		ginkgo.Entry("role replicas", false),
 		ginkgo.Entry("sub-role aggregate replicas", true),
