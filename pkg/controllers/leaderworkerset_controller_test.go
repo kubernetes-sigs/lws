@@ -2987,6 +2987,17 @@ func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
 				Record: events.NewFakeRecorder(10),
 			}
 
+			cfg := rollingUpdateConfigOrDefault(lws)
+			if cfg == nil || cfg.Partition == nil || *cfg.Partition != 0 {
+				t.Fatalf("rollingUpdateConfigOrDefault() Partition = %v, want 0", cfg)
+			}
+			if cfg.MaxUnavailable != intstr.FromInt32(1) || cfg.MaxSurge != intstr.FromInt32(0) {
+				t.Fatalf("rollingUpdateConfigOrDefault() = %+v, want MaxUnavailable=1, MaxSurge=0", cfg)
+			}
+			if name == "nil partition" && lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition != nil {
+				t.Fatalf("rollingUpdateConfigOrDefault() mutated lws Partition to %v", *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition)
+			}
+
 			surge, unavailable, err := scaleRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, 2)
 			if err != nil {
 				t.Fatalf("scaleRollingUpdateBudget() unexpected error: %v", err)

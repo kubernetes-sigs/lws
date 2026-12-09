@@ -768,12 +768,18 @@ func raiseBaselineToReady(baseline int32, states []replicaState, lwsReplicas int
 }
 
 func rollingUpdateConfigOrDefault(lws *leaderworkerset.LeaderWorkerSet) *leaderworkerset.RollingUpdateConfiguration {
-	if lws.Spec.RolloutStrategy.RollingUpdateConfiguration != nil {
-		return lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	if cfg := lws.Spec.RolloutStrategy.RollingUpdateConfiguration; cfg != nil {
+		if cfg.Partition != nil {
+			return cfg
+		}
+		copyCfg := *cfg
+		copyCfg.Partition = ptr.To[int32](0)
+		return &copyCfg
 	}
 	return &leaderworkerset.RollingUpdateConfiguration{
 		MaxUnavailable: intstr.FromInt32(1),
 		MaxSurge:       intstr.FromInt32(0),
+		Partition:      ptr.To[int32](0),
 	}
 }
 
