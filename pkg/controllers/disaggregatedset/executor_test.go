@@ -1306,6 +1306,29 @@ func TestSteadySliceCountsItsNextRollout(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(started)-startedBefore, "rollouts started")
 }
 
+// TestRetargetedSliceCountsItsNextRollout checks that a start counted before a
+// rolling slice went back to an earlier target does not hide the next rollout
+// to that revision.
+func TestRetargetedSliceCountsItsNextRollout(t *testing.T) {
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 1}, [2]int{1, 1}, [2]int{})
+	desired := resolveDesiredReplicasByRole(ds, nil)
+	createdAt := time.Now()
+	objects := revisionLWSObjects("A", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, createdAt)
+	objects = append(objects, revisionLWSObjects("B", [2]int32{}, [2]int32{}, [2]int32{1, 1}, createdAt.Add(time.Hour))...)
+	r := newTestReconciler(newTestClient(objects...))
+	started := metrics.DisaggregatedSetRolloutsStartedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	startedBefore := testutil.ToFloat64(started)
+	// A was rolling to B when C's start was counted; C's creation failed and
+	// the spec went back to B, whose rollout continues.
+	require.True(t, r.LWSManager.counted.first(ds.UID, 0, EventReasonRollingUpdateStarted+"/C"))
+
+	_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "B", desired)
+	require.NoError(t, err)
+	_, _, err = r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "C", desired)
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, testutil.ToFloat64(started)-startedBefore, "rollouts started")
+}
+
 func TestOrderedRevisionCandidatesPreferUnreadyThenNewest(t *testing.T) {
 	createdAt := time.Now()
 	oldestUnready := disaggregatedsetutils.RevisionRoles{Revision: "A", Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{

@@ -95,6 +95,21 @@ func (c *countedRollouts) forget(uid types.UID, slice int) {
 	}
 }
 
+// retarget drops the slice's entry when it was counted for another revision:
+// the slice now rolls to revision, so a later rollout back to the counted
+// revision is a new rollout.
+func (c *countedRollouts) retarget(uid types.UID, slice int, revision string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.last == nil {
+		return
+	}
+	key := fmt.Sprintf("%s/%d", uid, slice)
+	if last, found := c.last.Get(key); found && !strings.HasSuffix(last.(string), "/"+revision) {
+		c.last.Remove(key)
+	}
+}
+
 func NewLeaderWorkerSetManager(c client.Client) *LeaderWorkerSetManager {
 	manager := &LeaderWorkerSetManager{client: c, reader: c, clock: clock.RealClock{}}
 	manager.observeReadiness = manager.observeCachedReadiness

@@ -131,6 +131,9 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 	if len(oldRevisions) == 0 {
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
+	// A rollout counted for another revision was replaced by this one, so a
+	// later rollout back to that revision counts again.
+	executor.LWSManager.counted.retarget(disaggregatedSet.UID, slice, revision)
 	executor.rollingSlices++
 	// Guardrail: old LWS objects should already have their initial-replicas
 	// baseline. Recover it before planning if that annotation is unexpectedly
