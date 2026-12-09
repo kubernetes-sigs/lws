@@ -1,6 +1,6 @@
 module sigs.k8s.io/lws
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
