@@ -816,6 +816,87 @@ func TestKubernetesProviderReportsDroppedSchedulingConstraints(t *testing.T) {
 		})
 	}
 
+	// Role mode is the only shape with more than one template, and the worker
+	// leaf is the second one. A check that stops at the first template reports
+	// nothing for a Workload that kept the leader constraints and dropped the
+	// worker ones.
+	t.Run("worker leaf only", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+			Leader: &leaderworkerset.LeaderWorkerSetLeaderScheduling{},
+			Worker: &leaderworkerset.LeaderWorkerSetWorkerScheduling{SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{
+				Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+			}},
+		}
+		podGroupCreated := false
+		fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*schedulingv1beta1.PodGroup); ok {
+					podGroupCreated = true
+				}
+				return dropSchedulingConstraints(ctx, c, obj, opts...)
+			},
+		}).Build()
+		provider := NewKubernetesProvider(fakeClient)
+
+		err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err)
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+		assert.Contains(t, err.Error(), fmt.Sprintf("%q", workerWorkloadTemplateName))
+		assert.False(t, podGroupCreated)
+	})
+
+	// The provider reads through the manager's cache, so between a failed
+	// reconcile and the next one the informer can still be missing the
+	// Workload: the UID-indexed list comes back empty, Create reports
+	// AlreadyExists, and the Get after it is the only place the stored object
+	// is seen. Without the check there, that reconcile returns success and
+	// creates PodGroups from a Workload that lost its constraints.
+	t.Run("AlreadyExists with a stale ownership index", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling.SchedulingPolicy = &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+			Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+		}
+		lws.Spec.Scheduling.SchedulingConstraints = topology
+		podGroupCreated := false
+		hideFromList := false
+		var lists, gets int
+		fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := obj.(*schedulingv1beta1.WorkloadList); !ok || !hideFromList {
+					return c.List(ctx, obj, opts...)
+				}
+				lists++
+				return nil
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*schedulingv1beta1.Workload); ok {
+					gets++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*schedulingv1beta1.PodGroup); ok {
+					podGroupCreated = true
+				}
+				return dropSchedulingConstraints(ctx, c, obj, opts...)
+			},
+		}).Build()
+		provider := NewKubernetesProvider(fakeClient)
+
+		err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err)
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+
+		hideFromList = true
+		err = provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err, "the Workload is only reachable through the Get after AlreadyExists")
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+		assert.Positive(t, lists)
+		assert.Positive(t, gets)
+		assert.False(t, podGroupCreated)
+	})
+
 	t.Run("empty constraints count as dropped", func(t *testing.T) {
 		lws := testScheduledLWS()
 		lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{SchedulingConstraints: topology}
