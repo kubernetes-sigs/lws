@@ -1408,9 +1408,40 @@ func TestValidateUpdateVolumeClaimTemplates(t *testing.T) {
 			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0] = testClaim("weights", "1024Mi") },
 		},
 		{
-			// Labels are not copied to the StatefulSets.
-			name:   "label added",
-			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Labels = map[string]string{"a": "b"} },
+			name:    "label added",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Labels = map[string]string{"a": "b"} },
+			wantErr: true,
+		},
+		{
+			name:    "annotation added",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Annotations = map[string]string{"a": "b"} },
+			wantErr: true,
+		},
+		{
+			name: "dataSource set",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				templates(lws)[0].Spec.DataSource = &corev1.TypedLocalObjectReference{
+					APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: "weights",
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "selector set",
+			mutate: func(lws *v1.LeaderWorkerSet) {
+				templates(lws)[0].Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "fast"}}
+			},
+			wantErr: true,
+		},
+		{
+			// An empty selector selects the same volumes as an omitted one.
+			name:   "empty selector set",
+			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.Selector = &metav1.LabelSelector{} },
+		},
+		{
+			name:    "volumeAttributesClassName set",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.VolumeAttributesClassName = ptr.To("gold") },
+			wantErr: true,
 		},
 		{name: "replicas changed", mutate: func(lws *v1.LeaderWorkerSet) { lws.Spec.Replicas = ptr.To[int32](3) }},
 		{

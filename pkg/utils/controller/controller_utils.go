@@ -20,11 +20,14 @@ import (
 	"context"
 	"fmt"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
+	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -71,13 +74,18 @@ func CreateHeadlessServiceIfNotExists(ctx context.Context, k8sClient client.Clie
 	return nil
 }
 
+// GetPVCApplyConfiguration returns the claim templates the controller applies
+// to the leader and worker StatefulSets, copied from the LeaderWorkerSet.
 func GetPVCApplyConfiguration(lws *leaderworkerset.LeaderWorkerSet) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
-	pvcApplyConfiguration := []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{}
 	if lws == nil {
-		return pvcApplyConfiguration
+		return []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{}
 	}
+	return pvcApplyConfigurations(lws.Namespace, lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates)
+}
 
-	for _, pvc := range lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates {
+func pvcApplyConfigurations(namespace string, templates []corev1.PersistentVolumeClaim) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
+	pvcApplyConfiguration := []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{}
+	for _, pvc := range templates {
 		pvcSpecApplyConfig := coreapplyv1.PersistentVolumeClaimSpec().WithAccessModes(pvc.Spec.AccessModes...)
 		if pvc.Spec.StorageClassName != nil {
 			pvcSpecApplyConfig = pvcSpecApplyConfig.WithStorageClassName(*pvc.Spec.StorageClassName)
@@ -95,9 +103,109 @@ func GetPVCApplyConfiguration(lws *leaderworkerset.LeaderWorkerSet) []*coreapply
 			}
 			pvcSpecApplyConfig = pvcSpecApplyConfig.WithResources(&vrrApplyConfig)
 		}
-		config := coreapplyv1.PersistentVolumeClaim(pvc.Name, lws.Namespace).
+		if selector := labelSelectorApplyConfiguration(pvc.Spec.Selector); selector != nil {
+			pvcSpecApplyConfig = pvcSpecApplyConfig.WithSelector(selector)
+		}
+		if ds := pvc.Spec.DataSource; ds != nil {
+			dataSource := coreapplyv1.TypedLocalObjectReference().WithKind(ds.Kind).WithName(ds.Name)
+			if ds.APIGroup != nil {
+				dataSource = dataSource.WithAPIGroup(*ds.APIGroup)
+			}
+			pvcSpecApplyConfig = pvcSpecApplyConfig.WithDataSource(dataSource)
+		}
+		if ref := pvc.Spec.DataSourceRef; ref != nil {
+			dataSourceRef := coreapplyv1.TypedObjectReference().WithKind(ref.Kind).WithName(ref.Name)
+			if ref.APIGroup != nil {
+				dataSourceRef = dataSourceRef.WithAPIGroup(*ref.APIGroup)
+			}
+			if ref.Namespace != nil {
+				dataSourceRef = dataSourceRef.WithNamespace(*ref.Namespace)
+			}
+			pvcSpecApplyConfig = pvcSpecApplyConfig.WithDataSourceRef(dataSourceRef)
+		}
+		if pvc.Spec.VolumeAttributesClassName != nil {
+			pvcSpecApplyConfig = pvcSpecApplyConfig.WithVolumeAttributesClassName(*pvc.Spec.VolumeAttributesClassName)
+		}
+		config := coreapplyv1.PersistentVolumeClaim(pvc.Name, namespace).
 			WithSpec(pvcSpecApplyConfig)
+		if len(pvc.Labels) > 0 {
+			config = config.WithLabels(pvc.Labels)
+		}
+		if len(pvc.Annotations) > 0 {
+			config = config.WithAnnotations(pvc.Annotations)
+		}
 		pvcApplyConfiguration = append(pvcApplyConfiguration, config)
 	}
 	return pvcApplyConfiguration
+}
+
+func labelSelectorApplyConfiguration(selector *metav1.LabelSelector) *metaapplyv1.LabelSelectorApplyConfiguration {
+	if selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
+		return nil
+	}
+	config := metaapplyv1.LabelSelector()
+	if len(selector.MatchLabels) > 0 {
+		config = config.WithMatchLabels(selector.MatchLabels)
+	}
+	for _, requirement := range selector.MatchExpressions {
+		config = config.WithMatchExpressions(metaapplyv1.LabelSelectorRequirement().
+			WithKey(requirement.Key).
+			WithOperator(requirement.Operator).
+			WithValues(requirement.Values...))
+	}
+	return config
+}
+
+// NormalizedPVCApplyConfiguration returns the claim templates the controller
+// applies for templates, with the defaults the API server fills in, so that
+// writing a default explicitly does not count as a change.
+func NormalizedPVCApplyConfiguration(namespace string, templates []corev1.PersistentVolumeClaim) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
+	configs := pvcApplyConfigurations(namespace, templates)
+	for _, cfg := range configs {
+		if cfg.Spec != nil && cfg.Spec.VolumeMode == nil {
+			cfg.Spec.WithVolumeMode(corev1.PersistentVolumeFilesystem)
+		}
+	}
+	return configs
+}
+
+// withoutLateCopiedFields returns configs without the claim fields that
+// earlier releases did not copy to the StatefulSets: claim labels and
+// annotations, selector, dataSource, dataSourceRef and volumeAttributesClassName.
+func withoutLateCopiedFields(configs []*coreapplyv1.PersistentVolumeClaimApplyConfiguration) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
+	stripped := make([]*coreapplyv1.PersistentVolumeClaimApplyConfiguration, 0, len(configs))
+	for _, cfg := range configs {
+		c := *cfg
+		c.Labels, c.Annotations = nil, nil
+		if cfg.Spec != nil {
+			spec := *cfg.Spec
+			spec.Selector, spec.DataSource, spec.DataSourceRef, spec.VolumeAttributesClassName = nil, nil, nil, nil
+			c.Spec = &spec
+		}
+		stripped = append(stripped, &c)
+	}
+	return stripped
+}
+
+// StatefulSetPVCApplyConfiguration returns the claim templates to apply to an
+// existing StatefulSet. volumeClaimTemplates are immutable on a StatefulSet. A
+// StatefulSet created by an older release carries the templates without the
+// fields that release did not copy, so applying the full templates would fail
+// on every reconcile. When the live templates match the LeaderWorkerSet in
+// every other field, the live templates are applied unchanged. Otherwise the
+// LeaderWorkerSet templates are returned.
+func StatefulSetPVCApplyConfiguration(lws *leaderworkerset.LeaderWorkerSet, live *appsv1.StatefulSet) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
+	desired := GetPVCApplyConfiguration(lws)
+	if lws == nil || live == nil {
+		return desired
+	}
+	liveTemplates := NormalizedPVCApplyConfiguration(lws.Namespace, live.Spec.VolumeClaimTemplates)
+	normalizedDesired := NormalizedPVCApplyConfiguration(lws.Namespace, lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates)
+	if apiequality.Semantic.DeepEqual(normalizedDesired, liveTemplates) {
+		return desired
+	}
+	if apiequality.Semantic.DeepEqual(withoutLateCopiedFields(normalizedDesired), liveTemplates) {
+		return liveTemplates
+	}
+	return desired
 }
