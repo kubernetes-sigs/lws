@@ -37,6 +37,7 @@ import (
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/metrics"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	podutils "sigs.k8s.io/lws/pkg/utils/pod"
 )
@@ -130,6 +131,9 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 	if len(oldRevisions) == 0 {
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
+	// A rollout counted for another revision was replaced by this one, so a
+	// later rollout back to that revision counts again.
+	executor.LWSManager.counted.retarget(disaggregatedSet.UID, slice, revision)
 	executor.rollingSlices++
 	// Guardrail: old LWS objects should already have their initial-replicas
 	// baseline. Recover it before planning if that annotation is unexpectedly
@@ -147,7 +151,12 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 	if created || newRevision == nil {
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
-	return executor.reconcileExistingRollout(ctx, disaggregatedSet, slice, oldRevisions, *newRevision, desiredReplicasByRole)
+	result, complete, err := executor.reconcileExistingRollout(ctx, disaggregatedSet, slice, oldRevisions, *newRevision, desiredReplicasByRole)
+	// complete comes with the RollingUpdateCompleted event; count it once per slice.
+	if complete && executor.LWSManager.counted.first(disaggregatedSet.UID, slice, EventReasonRollingUpdateCompleted+"/"+revision) {
+		metrics.DisaggregatedSetRolloutCompleted(disaggregatedSet.Namespace, disaggregatedSet.Name)
+	}
+	return result, complete, err
 }
 
 // sliceEventRelated returns a deterministic LeaderWorkerSet from the slice so
@@ -200,6 +209,9 @@ func (executor *RollingUpdateExecutor) ensureDesiredRevision(
 		log.Info("Initiating new rolling update", "revision", revision, "slice", slice)
 		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roleNames, oldRevisions...), corev1.EventTypeNormal, EventReasonRollingUpdateStarted,
 			"Update", "Started rolling update to revision %s for slice %d", revision, slice)
+		if executor.LWSManager.counted.first(disaggregatedSet.UID, slice, EventReasonRollingUpdateStarted+"/"+revision) {
+			metrics.DisaggregatedSetRolloutStarted(disaggregatedSet.Namespace, disaggregatedSet.Name)
+		}
 	}
 
 	created := false
@@ -549,6 +561,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, selectedState, selectedStep)
 		log.Info("Used bootstrap surge to unblock rolling update", "slice", slice, "roles", roles)
 		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, targetRevision), corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v without a free maxSurge slot to preserve revision completeness for slice %d", roles, slice)
+		metrics.DisaggregatedSetRecoveryStep(disaggregatedSet.Namespace, disaggregatedSet.Name, metrics.RecoveryStepReasonBootstrapSurge)
 	}
 	if growFirst {
 		if err := drain(); err != nil {
@@ -559,6 +572,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
 		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
 		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		metrics.DisaggregatedSetRecoveryStep(disaggregatedSet.Namespace, disaggregatedSet.Name, metrics.RecoveryStepReasonAvailabilityFallback)
 	}
 	return nil
 }
