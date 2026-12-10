@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 )
 
 func configs(surge, unavailable []int) []RollingUpdateConfig {
@@ -857,7 +858,7 @@ func TestPlannerViewsKeepTheirObservationsIndependent(t *testing.T) {
 	require.Equal(t, oldView.roles[0].floor, targetView.roles[0].floor)
 	oldView.roles[0].serving = 99
 	targetView.roles[0].observed.serving = 99
-	fallback := snapshotWithUnavailableFallback(snapshot)
+	fallback := snapshotWithUnavailableFallback(snapshot, nil)
 	fallback.Config[0].MaxSurge = 99
 	require.Equal(t, 3, snapshot.oldDrain().roles[0].serving)
 	require.Equal(t, 4, snapshot.targetDrain().roles[0].observed.serving)
@@ -1284,8 +1285,36 @@ func assertProgressWithinFractionalWindow(
 
 func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 	t.Parallel() // The seeded corpus and planner state are local to this test.
+	// Pin the kubernetes-sigs/lws#1292 shape: y bootstraps while x keeps
+	// serving, grows ordinarily once its group is Ready, and waits before that.
+	// The oracle models no scheduler rejection, so the rejected case pins only
+	// the step kind.
+	for name, tc := range map[string]struct {
+		newSpec, newReady RoleReplicaState
+		rejected          bool
+		want              *StepKind
+	}{
+		"no target group":           {RoleReplicaState{0, 0}, RoleReplicaState{0, 0}, false, ptr.To(BootstrapSurgeStep)},
+		"ready target group":        {RoleReplicaState{0, 1}, RoleReplicaState{0, 1}, false, ptr.To(OrdinaryStep)},
+		"target group is not Ready": {RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, false, nil},
+		"target group is rejected":  {RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, true, ptr.To(UnavailableFallbackStep)},
+	} {
+		state := rolloutState(RoleReplicaState{1, 0}, RoleReplicaState{1, 0}, RoleReplicaState{1, 0}, RoleReplicaState{0, 0}, RoleReplicaState{0, 0},
+			tc.newSpec, tc.newReady, RoleReplicaState{0, 2}, configs([]int{1, 0}, []int{0, 1}))
+		state.Target.UnschedulableRoles[1] = tc.rejected
+		step := ComputeNextStep(state)
+		if !tc.rejected {
+			require.Equal(t, hasFeasibleMutation(state), step != nil, "%s: step=%v", name, step)
+		}
+		var kind *StepKind
+		if step != nil {
+			kind = &step.Kind
+		}
+		require.Equal(t, tc.want, kind, "%s: step=%v", name, step)
+	}
 	rng := rand.New(rand.NewSource(907))
 	rawReadyRNG := rand.New(rand.NewSource(908))
+	rejectedRNG := rand.New(rand.NewSource(1292))
 	for scenario := range 20000 {
 		initial, activeSpec, activeReady := make(RoleReplicaState, 2), make(RoleReplicaState, 2), make(RoleReplicaState, 2)
 		parkedSpec, parkedReady := make(RoleReplicaState, 2), make(RoleReplicaState, 2)
@@ -1332,6 +1361,54 @@ func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 			require.NoError(t, validateUpdateStep(state, step), "scenario %d: step=%v state=%+v", scenario, step, state)
 		}
 
+		// Scheduler rejection is outside the oracle. It may only add a bounded
+		// fallback when nothing else is feasible, and a retry with the Pod still
+		// Unschedulable must not drain a zero-target role again.
+		rejected := rolloutState(initial, activeSpec, activeReady, parkedSpec, parkedReady, newSpec, newReady, target, config)
+		rejected.ActiveOld.RawReadyReplicas = slices.Clone(activeRawReady)
+		rejected.ParkedOld[0].RawReadyReplicas = slices.Clone(parkedRawReady)
+		rejected.Target.RawReadyReplicas = slices.Clone(newRawReady)
+		for role := range 2 {
+			rejected.Target.UnschedulableRoles[role] = newSpec[role] > newRawReady[role] && rejectedRNG.Intn(2) == 0
+		}
+		fallback := ComputeNextStep(rejected)
+		if fallback != nil {
+			require.NoError(t, validateUpdateStep(rejected, fallback), "scenario %d: step=%v state=%+v", scenario, fallback, rejected)
+		}
+		if fallback != nil && fallback.Kind == UnavailableFallbackStep {
+			require.False(t, feasible, "scenario %d: fallback %v while an ordinary mutation exists: %+v", scenario, fallback, rejected)
+			// Retry with the replacement still Unschedulable. The fallback grants
+			// one extra unavailable group per role, not one per retry: once a drain
+			// has cost a role committed Ready capacity, no retry drains it again.
+			// A drain that removed only uncounted capacity spent nothing, so a
+			// later retry may still spend the extra group.
+			snapshot := snapshotForRolloutState(rejected)
+			spent := make([]bool, len(target))
+			var trace []RoleReplicaState
+			for retry := fallback; retry != nil && retry.Kind == UnavailableFallbackStep; retry = ComputeNextStep(rejected) {
+				require.Less(t, len(trace), 8, "scenario %d: fallback keeps draining: %v", scenario, trace)
+				before := slices.Clone(rejected.ActiveOld.ReadyReplicas)
+				for role := range target {
+					require.False(t, spent[role] && retry.Past[role] < rejected.ActiveOld.SpecReplicas[role],
+						"scenario %d: retry %v drains role %d again after %v: initial=%v active=%v/%v raw=%v parked=%v/%v new=%v/%v target=%v config=%v flags=%v",
+						scenario, retry.Past, role, trace, initial, activeSpec, activeReady, activeRawReady, parkedSpec, parkedReady, newSpec, newReady, target, config, rejected.Target.UnschedulableRoles)
+				}
+				applyOldDrain(&rejected, retry)
+				trace = append(trace, retry.Past)
+				for role := range target {
+					spent[role] = spent[role] || rejected.ActiveOld.ReadyReplicas[role] < before[role]
+				}
+			}
+			for role, desired := range target {
+				if desired != 0 {
+					continue
+				}
+				ready := rejected.ActiveOld.ReadyReplicas[role] + parkedReady[role]
+				bound := min(activeReady[role]+parkedReady[role], max(0, snapshot.availabilityFloor(role)-1))
+				require.GreaterOrEqual(t, ready, bound, "scenario %d: role %d drained below its relaxed floor by %v", scenario, role, trace)
+			}
+		}
+
 		if config[0].MaxSurge+config[0].MaxUnavailable > 0 && config[1].MaxSurge+config[1].MaxUnavailable > 0 {
 			// The executor grants removed roles their minimum one-group budget.
 			// Keep the raw-state safety corpus above, including explicit zero.
@@ -1349,6 +1426,18 @@ func TestRevisionAwarePlannerFeasibilityOracle(t *testing.T) {
 				"scenario %d did not reach its target: initial=%v target=%v config=%v", scenario, initial, target, config)
 		}
 	}
+}
+
+// applyOldDrain records a step's old-side drain as observed, with the target
+// unchanged and still not Ready.
+func applyOldDrain(state *RolloutState, step *UpdateStep) {
+	old := &state.ActiveOld
+	old.SpecReplicas = slices.Clone(step.Past)
+	for i, replicas := range step.Past {
+		old.ReadyReplicas[i] = min(old.ReadyReplicas[i], replicas)
+		old.RawReadyReplicas[i] = min(old.RawReadyReplicas[i], replicas)
+	}
+	state.Target.SpecReplicas = slices.Clone(step.New)
 }
 
 func hasFeasibleMutation(state RolloutState) bool {
@@ -1393,19 +1482,7 @@ func hasFeasibleMutation(state RolloutState) bool {
 			}
 		}
 	}
-	hasNewMutation := func(newLimits RoleReplicaState) bool {
-		for new0 := state.Target.SpecReplicas[0]; new0 <= min(phaseTargets[0], newLimits[0]); new0++ {
-			for new1 := state.Target.SpecReplicas[1]; new1 <= min(phaseTargets[1], newLimits[1]); new1++ {
-				newTarget := RoleReplicaState{new0, new1}
-				if slices.Equal(boundGrowingRoleTargetsToWindow(state.Target.SpecReplicas, phaseTargets, newTarget), newTarget) &&
-					!slices.Equal(newTarget, state.Target.SpecReplicas) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if hasNewMutation(hardNewReplicaLimits(snapshot)) {
+	if hasFeasibleTargetGrowth(state.Target.SpecReplicas, phaseTargets, hardNewReplicaLimits(snapshot)) {
 		return true
 	}
 	// Independently enumerate whether even one surplus target replica can be
@@ -1426,7 +1503,71 @@ func hasFeasibleMutation(state RolloutState) bool {
 		}
 	}
 	bootstrap, ok := snapshotWithBootstrapSurge(snapshot, phaseTargets, hardNewReplicaLimits(snapshot))
-	return ok && hasNewMutation(hardNewReplicaLimits(bootstrap))
+	return ok && hasFeasibleTargetGrowth(state.Target.SpecReplicas, phaseTargets, hardNewReplicaLimits(bootstrap)) ||
+		hasFeasibleZeroTargetRelease(state)
+}
+
+func hasFeasibleTargetGrowth(current, phaseTargets, newLimits RoleReplicaState) bool {
+	for new0 := current[0]; new0 <= min(phaseTargets[0], newLimits[0]); new0++ {
+		for new1 := current[1]; new1 <= min(phaseTargets[1], newLimits[1]); new1++ {
+			newTarget := RoleReplicaState{new0, new1}
+			if slices.Equal(boundGrowingRoleTargetsToWindow(current, phaseTargets, newTarget), newTarget) &&
+				!slices.Equal(newTarget, current) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Independently enumerate whether a zero-target role can release a group with
+// maxUnavailable raised to 1: only while every target group is Ready, draining
+// only zero-target roles, and only if the drained state lets a target role grow.
+func hasFeasibleZeroTargetRelease(state RolloutState) bool {
+	for i, spec := range state.Target.SpecReplicas {
+		if state.Target.ReadyReplicas[i] < spec {
+			return false
+		}
+	}
+	relaxed := state
+	relaxed.Config = slices.Clone(state.Config)
+	for i, desired := range state.Target.DesiredReplicas {
+		if desired == 0 {
+			relaxed.Config[i].MaxUnavailable = max(relaxed.Config[i].MaxUnavailable, 1)
+		}
+	}
+	budget := snapshotForRolloutState(relaxed).oldDrain()
+	spec := state.ActiveOld.SpecReplicas
+	for old0 := 0; old0 <= spec[0]; old0++ {
+		for old1 := 0; old1 <= spec[1]; old1++ {
+			old := RoleReplicaState{old0, old1}
+			if slices.Equal(old, spec) || !budget.preserves(old) {
+				continue
+			}
+			valid := state.allowsRevisionOutage(state.ActiveOld.RevisionState) ||
+				slices.Equal(boundOldTargetsByRevisionCompleteness(spec, old, state.ActiveOld.RequiredRoles), old)
+			window := boundDrainingRoleTargetsToWindow(spec, state.ActiveOld.InitialReplicas, old)
+			for i := range old {
+				valid = valid && old[i] >= window[i] && (old[i] == spec[i] || state.Target.DesiredReplicas[i] == 0)
+			}
+			if !valid {
+				continue
+			}
+			drained := state
+			drained.ActiveOld.SpecReplicas = old
+			drained.ActiveOld.ReadyReplicas = slices.Clone(state.ActiveOld.ReadyReplicas)
+			drained.ActiveOld.RawReadyReplicas = slices.Clone(state.ActiveOld.RawReadyReplicas)
+			for i := range old {
+				drained.ActiveOld.ReadyReplicas[i] = min(drained.ActiveOld.ReadyReplicas[i], old[i])
+				drained.ActiveOld.RawReadyReplicas[i] = min(drained.ActiveOld.RawReadyReplicas[i], old[i])
+			}
+			snapshot := snapshotForRolloutState(drained)
+			if hasFeasibleTargetGrowth(state.Target.SpecReplicas, targetReplicasForActiveRevision(snapshot), hardNewReplicaLimits(snapshot)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestComputeNextStepDisjointGrowthUsesSharedReadyFraction(t *testing.T) {
@@ -1501,14 +1642,19 @@ func TestComputeNextStepDisjointGrowthUsesCommittedTargetReadiness(t *testing.T)
 	assert.Nil(t, ComputeNextStep(state), "Decode reserved for deletion cannot release a third Prefill")
 }
 
-func TestComputeNextStepDisjointGrowthDoesNotRelaxOldBudgetForUnschedulablePair(t *testing.T) {
+func TestComputeNextStepDisjointGrowthRelaxesOldBudgetOnceForUnschedulablePair(t *testing.T) {
 	state := rolloutState(
 		[]int{4, 0, 0}, []int{3, 0, 0}, []int{3, 0, 0}, nil, nil,
 		[]int{0, 1, 1}, []int{0, 1, 0}, []int{0, 2, 2},
 		configs([]int{0, 0, 0}, []int{1, 1, 1}),
 	)
-	state.Target.UnschedulableRoles[2] = true
 	assert.Nil(t, ComputeNextStep(state), "the growth cap does not make old U1 sufficient for a two-role pair")
+	state.Target.UnschedulableRoles[2] = true
+	step := ComputeNextStep(state)
+	require.Equal(t, &UpdateStep{Past: []int{2, 0, 0}, New: []int{0, 1, 1}, Kind: UnavailableFallbackStep}, step)
+	require.NoError(t, validateUpdateStep(state, step))
+	applyOldDrain(&state, step)
+	assert.Nil(t, ComputeNextStep(state), "a still-rejected pair cannot spend a second old group")
 }
 
 func TestComputeNextStepDisjointGrowthKeepsSharedFractionForOverlappingCandidate(t *testing.T) {
@@ -1586,9 +1732,14 @@ func TestDisjointGrowthStartsMissingRoleBeforeRepeatingAnother(t *testing.T) {
 	require.Equal(t, RoleReplicaState{0, 0, 1, 1}, step.New, "P's larger budget must not consume D's startup capacity")
 	require.Equal(t, state.ActiveOld.SpecReplicas, step.Past)
 	state.Target.SpecReplicas = step.New
+	require.Nil(t, ComputeNextStep(state), "slow startup cannot spend another old replica")
+	state.Target.UnschedulableRoles[3] = true
+	step = ComputeNextStep(state)
+	require.Equal(t, &UpdateStep{Past: []int{1, 1, 0, 0}, New: []int{0, 0, 1, 1}, Kind: UnavailableFallbackStep}, step)
+	require.NoError(t, validateUpdateStep(state, step))
+	applyOldDrain(&state, step)
 	for range 100 {
-		state.Target.UnschedulableRoles[3] = true
-		require.Nil(t, ComputeNextStep(state), "a broken placement configuration cannot spend another old replica")
+		require.Nil(t, ComputeNextStep(state), "a broken placement configuration spends one old group per role, not one per retry")
 	}
 	for _, tc := range []struct{ oldP, wantD int }{{1, 1}, {2, 0}} {
 		// The singleton old role must stay for completeness. A drain observed
@@ -1716,4 +1867,126 @@ func TestDisjointSurplusSafety(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 100)
+}
+
+// kubernetes-sigs/lws#1292: moving every group of role x (target 0, no spare
+// maxUnavailable) onto role y (no spare maxSurge) deadlocks. A bootstrap surge
+// starts y's first group while x keeps serving, and only a persistently
+// unschedulable replacement authorizes draining x.
+func TestZeroTargetDeadlockSteps(t *testing.T) {
+	const x, y = 0, 1
+	// x retires with surge but no unavailable budget; y grows with neither.
+	config := configs([]int{1, 0}, []int{0, 1})
+	base := func(newSpec, newReady RoleReplicaState) RolloutState {
+		return rolloutState(
+			RoleReplicaState{1, 0}, RoleReplicaState{1, 0}, RoleReplicaState{1, 0},
+			RoleReplicaState{0, 0}, RoleReplicaState{0, 0},
+			newSpec, newReady, RoleReplicaState{0, 2}, config)
+	}
+	for name, tc := range map[string]struct {
+		newSpec, newReady RoleReplicaState
+		rejected          bool
+		wantKind          *StepKind
+		wantXDrained      bool
+	}{
+		"first step surges y and keeps x": {
+			newSpec: RoleReplicaState{0, 0}, newReady: RoleReplicaState{0, 0},
+			wantKind: ptr.To(BootstrapSurgeStep), wantXDrained: false,
+		},
+		"slow startup keeps x while y schedules": {
+			newSpec: RoleReplicaState{0, 1}, newReady: RoleReplicaState{0, 0},
+			wantKind: nil, wantXDrained: false,
+		},
+		"a ready replacement lets y grow ordinarily": {
+			newSpec: RoleReplicaState{0, 1}, newReady: RoleReplicaState{0, 1},
+			wantKind: ptr.To(OrdinaryStep), wantXDrained: false,
+		},
+		"persistent rejection releases x": {
+			newSpec: RoleReplicaState{0, 1}, newReady: RoleReplicaState{0, 0}, rejected: true,
+			wantKind: ptr.To(UnavailableFallbackStep), wantXDrained: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := base(tc.newSpec, tc.newReady)
+			if tc.rejected {
+				state.Target.UnschedulableRoles[y] = true
+			}
+			step := ComputeNextStep(state)
+			var kind *StepKind
+			if step != nil {
+				kind = &step.Kind
+				require.NoError(t, validateUpdateStep(state, step))
+				assert.Equal(t, tc.wantXDrained, step.Past[x] < state.ActiveOld.SpecReplicas[x], "x drained")
+			}
+			assert.Equal(t, tc.wantKind, kind)
+		})
+	}
+}
+
+// A rejected replacement drains each retiring zero-target role by one group.
+// Retrying with the replacement still Unschedulable drains nothing more.
+func TestZeroTargetReleaseIsNonCumulative(t *testing.T) {
+	for name, tc := range map[string]struct {
+		initial, old, issued, target RoleReplicaState
+		config                       []RollingUpdateConfig
+		rejected                     int
+		advance                      bool
+		wantOld                      RoleReplicaState
+	}{
+		"two retiring roles feed one rejected role": {
+			initial: RoleReplicaState{1, 1, 0}, old: RoleReplicaState{1, 1, 0}, issued: RoleReplicaState{0, 0, 1}, target: RoleReplicaState{0, 0, 3},
+			config: configs([]int{1, 1, 0}, []int{0, 0, 1}), rejected: 2, wantOld: RoleReplicaState{0, 0, 0},
+		},
+		"renamed pair with only P rejected": {
+			initial: RoleReplicaState{4, 4, 0, 0}, old: RoleReplicaState{3, 3, 0, 0}, issued: RoleReplicaState{0, 0, 3, 1}, target: RoleReplicaState{0, 0, 4, 4},
+			config: configs([]int{0, 0, 0, 0}, []int{1, 1, 1, 1}), rejected: 2, advance: true, wantOld: RoleReplicaState{2, 2, 0, 0},
+		},
+		"renamed pair with its ordinary budget spent": {
+			initial: RoleReplicaState{3, 3, 0, 0}, old: RoleReplicaState{2, 2, 0, 0}, issued: RoleReplicaState{0, 0, 3, 1}, target: RoleReplicaState{0, 0, 3, 3},
+			config: configs([]int{0, 0, 0, 0}, []int{1, 1, 1, 1}), rejected: 2, wantOld: RoleReplicaState{1, 1, 0, 0},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := rolloutState(tc.initial, tc.old, tc.old, nil, nil, tc.issued, make(RoleReplicaState, len(tc.old)), tc.target, tc.config)
+			state.ScaleDownDuringRollout = tc.advance
+			state.Target.UnschedulableRoles[tc.rejected] = true
+			step := ComputeNextStep(state)
+			require.Equal(t, &UpdateStep{Past: tc.wantOld, New: tc.issued, Kind: UnavailableFallbackStep}, step)
+			require.NoError(t, validateUpdateStep(state, step))
+			applyOldDrain(&state, step)
+			for range 3 {
+				require.Nil(t, ComputeNextStep(state), "the replacement is still Unschedulable and old stays at %v", tc.wantOld)
+			}
+		})
+	}
+}
+
+// A drain removes the highest groups, so the planner assumes it may take a
+// Ready one. When it removes a group that was not counted Ready, no extra
+// availability was spent and the retry may spend it once. Committed Ready ends
+// one group below the floor either way.
+func TestUnavailableFallbackSpendsUncountedCapacityFirst(t *testing.T) {
+	state := rolloutState(RoleReplicaState{3, 0}, RoleReplicaState{3, 0}, RoleReplicaState{2, 0}, RoleReplicaState{0, 1}, RoleReplicaState{0, 1},
+		RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, RoleReplicaState{0, 1}, configs([]int{2, 0}, []int{1, 0}))
+	state.ActiveOld.RawReadyReplicas = RoleReplicaState{3, 0}
+	state.Target.UnschedulableRoles[1] = true
+	require.Equal(t, 2, snapshotForRolloutState(state).availabilityFloor(0))
+	for _, want := range []RoleReplicaState{{2, 0}, {1, 0}} {
+		step := ComputeNextStep(state)
+		require.NotNil(t, step)
+		require.Equal(t, UnavailableFallbackStep, step.Kind)
+		require.Equal(t, want, step.Past)
+		require.NoError(t, validateUpdateStep(state, step))
+		applyOldDrain(&state, step)
+	}
+	assert.Equal(t, 1, state.ActiveOld.ReadyReplicas[0], "one group below the floor of 2")
+	assert.Nil(t, ComputeNextStep(state), "the extra group is spent")
+}
+
+func TestUnavailableFallbackIsRejectedWhenProgressExists(t *testing.T) {
+	// y can surge, so bootstrap can still make progress and a fabricated
+	// availability fallback must be refused.
+	state := newSimulationState(RoleReplicaState{1, 0}, RoleReplicaState{0, 2}, configs([]int{1, 1}, []int{0, 0}))
+	step := &UpdateStep{Past: RoleReplicaState{0, 0}, New: RoleReplicaState{0, 0}, Kind: UnavailableFallbackStep}
+	require.Error(t, validateUpdateStep(state, step))
 }

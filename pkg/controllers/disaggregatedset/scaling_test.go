@@ -50,12 +50,14 @@ func TestMovingTargetKeepsDisjointStartupBounds(t *testing.T) {
 		old, issued, ready []int
 		wantOld, wantNew   []int
 		rebalance          bool
+		fallback           bool
 	}{
-		{"drain before using released capacity", []int{4, 4, 0, 0}, []int{0, 0, 0, 0}, []int{0, 0, 0, 0}, []int{3, 3, 0, 0}, []int{0, 0, 0, 0}, false},
-		{"start missing role first", []int{3, 3, 0, 0}, []int{0, 0, 1, 0}, []int{0, 0, 1, 0}, []int{3, 3, 0, 0}, []int{0, 0, 1, 1}, false},
-		{"unready pair cannot spend another old group", []int{3, 3, 0, 0}, []int{0, 0, 1, 1}, []int{0, 0, 1, 0}, nil, nil, false},
-		{"repair earlier unready surplus", []int{3, 3, 0, 0}, []int{0, 0, 3, 1}, []int{0, 0, 0, 0}, []int{3, 3, 0, 0}, []int{0, 0, 1, 1}, true},
-		{"keep scheduled or unknown startup work", []int{3, 3, 0, 0}, []int{0, 0, 3, 1}, []int{0, 0, 0, 0}, nil, nil, false},
+		{"drain before using released capacity", []int{4, 4, 0, 0}, []int{0, 0, 0, 0}, []int{0, 0, 0, 0}, []int{3, 3, 0, 0}, []int{0, 0, 0, 0}, false, false},
+		{"start missing role first", []int{3, 3, 0, 0}, []int{0, 0, 1, 0}, []int{0, 0, 1, 0}, []int{3, 3, 0, 0}, []int{0, 0, 1, 1}, false, false},
+		{"rejected unready pair spends one old group", []int{3, 3, 0, 0}, []int{0, 0, 1, 1}, []int{0, 0, 1, 0}, []int{2, 2, 0, 0}, []int{0, 0, 1, 1}, false, true},
+		{"spent group is not spent again", []int{2, 2, 0, 0}, []int{0, 0, 1, 1}, []int{0, 0, 1, 0}, nil, nil, false, false},
+		{"repair earlier unready surplus", []int{3, 3, 0, 0}, []int{0, 0, 3, 1}, []int{0, 0, 0, 0}, []int{3, 3, 0, 0}, []int{0, 0, 1, 1}, true, false},
+		{"rejected surplus keeps scheduled or unknown startup work", []int{3, 3, 0, 0}, []int{0, 0, 3, 1}, []int{0, 0, 0, 0}, []int{2, 2, 0, 0}, []int{0, 0, 3, 1}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := rolloutState([]int{4, 4, 0, 0}, tc.old, tc.old, nil, nil, tc.issued, tc.ready,
@@ -73,7 +75,7 @@ func TestMovingTargetKeepsDisjointStartupBounds(t *testing.T) {
 			assert.Equal(t, tc.wantNew, step.New)
 			assert.Equal(t, tc.rebalance, step.Kind == TargetRebalanceStep)
 			assert.False(t, step.Kind == BootstrapSurgeStep)
-			assert.False(t, step.Kind == UnavailableFallbackStep)
+			assert.Equal(t, tc.fallback, step.Kind == UnavailableFallbackStep)
 			require.NoError(t, validateUpdateStep(state, step))
 		})
 	}

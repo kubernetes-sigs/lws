@@ -276,7 +276,7 @@ func harnessCandidate(names []string, state RolloutState) map[string]any {
 	oldBudget := s.oldDrain()
 	oldMin := oldBudget.minimumTargets()
 	_, targetMin := targetScaleDownBounds(s)
-	fallback := snapshotWithUnavailableFallback(s)
+	fallback := snapshotWithUnavailableFallback(s, s.Target.UnschedulableRoles)
 	rows := []map[string]any{}
 	for i, name := range names {
 		pendingLimit, credit := s.pendingGrowthLimit(i, progress, steps, disjoint)
