@@ -27,7 +27,9 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
@@ -42,6 +44,11 @@ func TestConfigValidate(t *testing.T) {
 		"no LeaderWorkerSets in a class": func(c *Config) { c.Classes[0].Count = 0 },
 		"scale phase of unknown class":   func(c *Config) { c.Scale[0].Replicas = map[string]int32{"other": 1} },
 		"scale phase named like create":  func(c *Config) { c.Scale[0].Name = phaseCreate },
+		"devices without a device class": func(c *Config) { c.Classes[0].DevicesPerPod = 1 },
+		"negative devices": func(c *Config) {
+			c.DeviceClassName = "gpu"
+			c.Classes[0].DevicesPerPod = -1
+		},
 	}
 	valid := func() *Config {
 		return &Config{
@@ -71,22 +78,29 @@ func TestShippedConfigs(t *testing.T) {
 	if _, err := loadConfig("../configs/smoke/generator.yaml"); err != nil {
 		t.Error(err)
 	}
-	cfg, err := loadConfig("../configs/baseline/generator.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec, err := loadRangeSpec("../configs/baseline/rangespec.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	phases := map[string]bool{phaseCreate: true}
-	for _, phase := range cfg.Scale {
-		phases[phase.Name] = true
-	}
-	for name := range spec.Phases {
-		if !phases[name] {
-			t.Errorf("range spec phase %s is not produced by the baseline config", name)
-		}
+	for _, name := range []string{"baseline", "dra"} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := loadConfig("../configs/" + name + "/generator.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := cfg.usesDevices(), name == "dra"; got != want {
+				t.Errorf("usesDevices() = %t, want %t", got, want)
+			}
+			spec, err := loadRangeSpec("../configs/" + name + "/rangespec.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			phases := map[string]bool{phaseCreate: true}
+			for _, phase := range cfg.Scale {
+				phases[phase.Name] = true
+			}
+			for phase := range spec.Phases {
+				if !phases[phase] {
+					t.Errorf("range spec phase %s is not produced by the %s config", phase, name)
+				}
+			}
+		})
 	}
 }
 
@@ -109,6 +123,84 @@ func TestBuildLeaderWorkerSet(t *testing.T) {
 	}
 	if got := cfg.buildLeaderWorkerSet(Class{Name: "small", Replicas: 1, Size: 1}, 0).Spec.GroupIdentity; got != leaderworkerset.GroupIdentityOrdinal {
 		t.Errorf("group identity of a class without one = %s, want Ordinal", got)
+	}
+}
+
+func TestBuildWithDevices(t *testing.T) {
+	cfg := &Config{Namespace: "ns", DeviceClassName: "gpu"}
+	class := Class{Name: "large", Replicas: 1, Size: 2, DevicesPerPod: 4}
+	lws := cfg.buildLeaderWorkerSet(class, 0)
+	for _, spec := range []corev1.PodSpec{lws.Spec.LeaderWorkerTemplate.LeaderTemplate.Spec, lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec} {
+		want := []corev1.PodResourceClaim{{Name: claimName, ResourceClaimTemplateName: ptr.To("large")}}
+		if diff := cmp.Diff(want, spec.ResourceClaims); diff != "" {
+			t.Errorf("pod ResourceClaims (-want +got):\n%s", diff)
+		}
+		for _, c := range spec.Containers {
+			if diff := cmp.Diff([]corev1.ResourceClaim{{Name: claimName}}, c.Resources.Claims); diff != "" {
+				t.Errorf("claims of container %s (-want +got):\n%s", c.Name, diff)
+			}
+		}
+	}
+	template := cfg.buildResourceClaimTemplate(class)
+	want := []resourcev1.DeviceRequest{{Name: claimName, Exactly: &resourcev1.ExactDeviceRequest{
+		DeviceClassName: "gpu", AllocationMode: resourcev1.DeviceAllocationModeExactCount, Count: 4,
+	}}}
+	if template.Namespace != "ns" || template.Name != "large" {
+		t.Errorf("template is %s/%s, want ns/large", template.Namespace, template.Name)
+	}
+	if diff := cmp.Diff(want, template.Spec.Spec.Devices.Requests); diff != "" {
+		t.Errorf("device requests (-want +got):\n%s", diff)
+	}
+	if spec := cfg.buildLeaderWorkerSet(Class{Name: "small", Replicas: 1, Size: 1}, 0).Spec.LeaderWorkerTemplate.WorkerTemplate.Spec; len(spec.ResourceClaims) != 0 {
+		t.Errorf("pods of a class without devices have ResourceClaims %v", spec.ResourceClaims)
+	}
+}
+
+func TestClaimMismatch(t *testing.T) {
+	pod := func(name, set, claim string) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), Labels: map[string]string{leaderworkerset.SetNameLabelKey: set}}}
+		if claim != "" {
+			p.Status.ResourceClaimStatuses = []corev1.PodResourceClaimStatus{{Name: claimName, ResourceClaimName: ptr.To(claim)}}
+		}
+		return p
+	}
+	claim := func(name, reservedFor string, allocated bool) resourcev1.ResourceClaim {
+		c := resourcev1.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if allocated {
+			c.Status.Allocation = &resourcev1.AllocationResult{}
+		}
+		if reservedFor != "" {
+			c.Status.ReservedFor = []resourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: reservedFor, UID: types.UID(reservedFor)}}
+		}
+		return c
+	}
+	leader, worker := pod("a-0", "a", "a-0-devices"), pod("a-0-1", "a", "a-0-1-devices")
+	plain := pod("b-0", "b", "")
+	shared := claim("a-0-devices", "a-0", true)
+	shared.Status.ReservedFor = append(shared.Status.ReservedFor, resourcev1.ResourceClaimConsumerReference{Resource: "pods", Name: "a-0-1", UID: "a-0-1"})
+	claims := []resourcev1.ResourceClaim{claim("a-0-devices", "a-0", true), claim("a-0-1-devices", "a-0-1", true)}
+	tests := map[string]struct {
+		pods   []corev1.Pod
+		claims []resourcev1.ResourceClaim
+		want   string
+	}{
+		"match":                 {pods: []corev1.Pod{leader, worker, plain}, claims: claims},
+		"claim not created yet": {pods: []corev1.Pod{leader, pod("a-0-1", "a", "")}, claims: claims[:1], want: "pod a-0-1 has no ResourceClaim"},
+		"claim missing":         {pods: []corev1.Pod{leader, worker}, claims: claims[:1], want: "ResourceClaim a-0-1-devices of pod a-0-1 is missing or used by another pod"},
+		"claim not allocated": {pods: []corev1.Pod{leader, worker}, claims: []resourcev1.ResourceClaim{claims[0], claim("a-0-1-devices", "a-0-1", false)},
+			want: "ResourceClaim a-0-1-devices of pod a-0-1 is not allocated and reserved for it"},
+		"claim reserved for another pod": {pods: []corev1.Pod{leader, worker}, claims: []resourcev1.ResourceClaim{claims[0], claim("a-0-1-devices", "a-0", true)},
+			want: "ResourceClaim a-0-1-devices of pod a-0-1 is not allocated and reserved for it"},
+		"claim of a removed pod": {pods: []corev1.Pod{leader}, claims: claims, want: "ResourceClaims without a pod: a-0-1-devices"},
+		"claim shared by two pods": {pods: []corev1.Pod{leader, pod("a-0-1", "a", "a-0-devices")}, claims: []resourcev1.ResourceClaim{shared, claims[1]},
+			want: "ResourceClaim a-0-devices of pod a-0-1 is missing or used by another pod"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got := claimMismatch(tc.pods, tc.claims, map[string]bool{"a": true, "b": false}); got != tc.want {
+				t.Errorf("claimMismatch() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
