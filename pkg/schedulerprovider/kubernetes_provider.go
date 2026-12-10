@@ -621,6 +621,9 @@ func (p *KubernetesProvider) reconcileWorkload(ctx context.Context, lws *leaderw
 		if persisted.Name != desiredWorkload.Name {
 			return nil, NewReconcileError(ReasonInvalidSchedulingConfiguration, fmt.Errorf("owned Workload %s/%s does not have the expected UID-qualified name %q", persisted.Namespace, persisted.Name, desiredWorkload.Name))
 		}
+		if err := checkSchedulingConstraintsPersisted(persisted, desiredWorkload); err != nil {
+			return nil, err
+		}
 		// Scale can change whole-LWS gang minCount; other Workload spec fields stay immutable.
 		if err := updateMutableWorkloadFields(ctx, p.client, persisted, desiredWorkload); err != nil {
 			return nil, NewReconcileError(ReasonInvalidSchedulingConfiguration, err)
@@ -628,7 +631,13 @@ func (p *KubernetesProvider) reconcileWorkload(ctx context.Context, lws *leaderw
 		return persisted, nil
 	}
 
+	// Create overwrites desiredWorkload with the stored object, so keep what was
+	// sent to tell whether the API server dropped any of it.
+	sent := desiredWorkload.DeepCopy()
 	if err := p.client.Create(ctx, desiredWorkload); err == nil {
+		if err := checkSchedulingConstraintsPersisted(desiredWorkload, sent); err != nil {
+			return nil, err
+		}
 		return desiredWorkload, nil
 	} else if !apierrors.IsAlreadyExists(err) {
 		return nil, workloadAPIError(ReasonWorkloadCreateFailed, fmt.Errorf("create Workload %s/%s: %w", desiredWorkload.Namespace, desiredWorkload.Name, err))
@@ -641,6 +650,9 @@ func (p *KubernetesProvider) reconcileWorkload(ctx context.Context, lws *leaderw
 	}
 	if !workloadControlledByLWS(persisted, lws) {
 		return nil, NewReconcileError(ReasonWorkloadCreateFailed, fmt.Errorf("Workload %s already exists but is not controlled by this LeaderWorkerSet UID", key))
+	}
+	if err := checkSchedulingConstraintsPersisted(persisted, sent); err != nil {
+		return nil, err
 	}
 	return persisted, nil
 }
@@ -767,6 +779,35 @@ const maxControllerOwnerHops = 8
 func cachedControllerOwnerObject(group, kind string) client.Object {
 	if group == disaggregatedsetv1.GroupVersion.Group && kind == "DisaggregatedSet" {
 		return &disaggregatedsetv1.DisaggregatedSet{}
+	}
+	return nil
+}
+
+// checkSchedulingConstraintsPersisted reports a template whose topology
+// constraints LWS sent but the stored Workload does not have. Constraints are
+// immutable after creation, so the stored copy only lacks them when the API
+// server dropped the field, which it does while TopologyAwareWorkloadScheduling
+// is disabled. Without this check the next reconcile would only report generic
+// drift, after the PodGroups and leader StatefulSet were already created.
+func checkSchedulingConstraintsPersisted(persisted, sent *schedulingv1beta1.Workload) error {
+	persistedByName := make(map[string]*schedulingv1beta1.PodGroupTemplate, len(persisted.Spec.PodGroupTemplates))
+	for i := range persisted.Spec.PodGroupTemplates {
+		persistedByName[persisted.Spec.PodGroupTemplates[i].Name] = &persisted.Spec.PodGroupTemplates[i]
+	}
+	for i := range sent.Spec.PodGroupTemplates {
+		want := &sent.Spec.PodGroupTemplates[i]
+		if want.SchedulingConstraints == nil || len(want.SchedulingConstraints.Topology) == 0 {
+			continue
+		}
+		got, ok := persistedByName[want.Name]
+		if !ok || (got.SchedulingConstraints != nil && len(got.SchedulingConstraints.Topology) > 0) {
+			continue
+		}
+		return NewReconcileError(ReasonSchedulingConstraintsDropped, fmt.Errorf(
+			"Workload %s/%s was stored without the topology constraints of template %q; "+
+				"the API server drops them while the TopologyAwareWorkloadScheduling feature gate is disabled. "+
+				"Enable it on kube-apiserver, kube-controller-manager and kube-scheduler, then recreate the LeaderWorkerSet",
+			persisted.Namespace, persisted.Name, want.Name))
 	}
 	return nil
 }
