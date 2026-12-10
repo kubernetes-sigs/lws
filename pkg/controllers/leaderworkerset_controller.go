@@ -1153,6 +1153,22 @@ func (r *LeaderWorkerSetReconciler) applyLeaderStatefulSet(ctx context.Context, 
 		log.Error(err, "Constructing StatefulSet apply configuration.")
 		return err
 	}
+	// volumeClaimTemplates are immutable on the StatefulSet. Keep the templates
+	// of a leader StatefulSet created before every claim field was copied.
+	// Without templates there is nothing to keep, so skip the read.
+	if len(lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates) > 0 {
+		var live appsv1.StatefulSet
+		if err := r.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &live); err == nil {
+			if metav1.IsControlledBy(&live, lws) {
+				leaderStatefulSetApplyConfig.Spec.VolumeClaimTemplates = nil
+				if pvcs := controllerutils.StatefulSetPVCApplyConfiguration(lws, &live); len(pvcs) > 0 {
+					leaderStatefulSetApplyConfig.Spec.WithVolumeClaimTemplates(pvcs...)
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
 	if err := setControllerReferenceWithStatefulSet(lws, leaderStatefulSetApplyConfig, r.Scheme); err != nil {
 		log.Error(err, "Setting controller reference.")
 		return err

@@ -21,11 +21,13 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
+	metaapplyv1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -266,6 +268,38 @@ func TestGetPVCApplyConfiguration(t *testing.T) {
 			},
 		},
 		{
+			name: "Claim metadata, selector, data sources and volume attributes class",
+			lws: wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+				VolumeClaimTemplates([]corev1.PersistentVolumeClaim{fullClaim()}).Obj(),
+			expected: []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{
+				coreapplyv1.PersistentVolumeClaim("weights", "default").
+					WithLabels(map[string]string{"backup": "daily"}).
+					WithAnnotations(map[string]string{"example.com/tier": "hot"}).
+					WithSpec(coreapplyv1.PersistentVolumeClaimSpec().
+						WithAccessModes(corev1.ReadWriteOnce).
+						WithResources(&coreapplyv1.VolumeResourceRequirementsApplyConfiguration{
+							Requests: &corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+						}).
+						WithSelector(metaapplyv1.LabelSelector().
+							WithMatchLabels(map[string]string{"pool": "fast"}).
+							WithMatchExpressions(metaapplyv1.LabelSelectorRequirement().
+								WithKey("zone").
+								WithOperator(metav1.LabelSelectorOpIn).
+								WithValues("a", "b"))).
+						WithDataSource(coreapplyv1.TypedLocalObjectReference().
+							WithAPIGroup("snapshot.storage.k8s.io").
+							WithKind("VolumeSnapshot").
+							WithName("weights-snapshot")).
+						WithDataSourceRef(coreapplyv1.TypedObjectReference().
+							WithAPIGroup("snapshot.storage.k8s.io").
+							WithKind("VolumeSnapshot").
+							WithName("weights-snapshot").
+							WithNamespace("models")).
+						WithVolumeAttributesClassName("gold"),
+					),
+			},
+		},
+		{
 			name:     "Nil LeaderWorkerSet",
 			lws:      nil,
 			expected: []*coreapplyv1.PersistentVolumeClaimApplyConfiguration{},
@@ -276,6 +310,110 @@ func TestGetPVCApplyConfiguration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			result := GetPVCApplyConfiguration(tc.lws)
 			if diff := cmp.Diff(tc.expected, result); diff != "" {
+				t.Errorf("Unexpected PVC apply configuration (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// fullClaim returns a claim template that sets every field copied to the
+// StatefulSets, including the ones earlier releases left out.
+func fullClaim() corev1.PersistentVolumeClaim {
+	return corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "weights",
+			Labels:      map[string]string{"backup": "daily"},
+			Annotations: map[string]string{"example.com/tier": "hot"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			},
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"pool": "fast"},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "zone", Operator: metav1.LabelSelectorOpIn, Values: []string{"a", "b"}},
+				},
+			},
+			DataSource: &corev1.TypedLocalObjectReference{
+				APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: "weights-snapshot",
+			},
+			DataSourceRef: &corev1.TypedObjectReference{
+				APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: "weights-snapshot", Namespace: ptr.To("models"),
+			},
+			VolumeAttributesClassName: ptr.To("gold"),
+		},
+	}
+}
+
+// legacyClaim returns claim as a StatefulSet created by an earlier release
+// stores it: without the fields that release did not copy, and with the
+// volumeMode the API server fills in.
+func legacyClaim(claim corev1.PersistentVolumeClaim) corev1.PersistentVolumeClaim {
+	legacy := *claim.DeepCopy()
+	legacy.Labels, legacy.Annotations = nil, nil
+	legacy.Spec.Selector, legacy.Spec.DataSource, legacy.Spec.DataSourceRef, legacy.Spec.VolumeAttributesClassName = nil, nil, nil, nil
+	legacy.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
+	return legacy
+}
+
+func TestStatefulSetPVCApplyConfiguration(t *testing.T) {
+	lws := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		VolumeClaimTemplates([]corev1.PersistentVolumeClaim{fullClaim()}).Obj()
+	desired := GetPVCApplyConfiguration(lws)
+	stsWith := func(claims ...corev1.PersistentVolumeClaim) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{VolumeClaimTemplates: claims}}
+	}
+	resized := legacyClaim(fullClaim())
+	resized.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")}
+	otherSnapshot := fullClaim()
+	otherSnapshot.Spec.DataSource.Name = "other"
+	otherSnapshot.Spec.DataSourceRef.Name = "other"
+
+	tests := []struct {
+		name string
+		live *appsv1.StatefulSet
+		want []*coreapplyv1.PersistentVolumeClaimApplyConfiguration
+	}{
+		{name: "no live StatefulSet", want: desired},
+		{
+			// The API server filled in volumeMode; that is not a difference.
+			name: "live templates match",
+			live: stsWith(func() corev1.PersistentVolumeClaim {
+				c := fullClaim()
+				c.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
+				return c
+			}()),
+			want: desired,
+		},
+		{
+			// Created by an earlier release: applying the full templates would
+			// change the immutable field, so the live templates are kept.
+			name: "live templates lack the fields earlier releases did not copy",
+			live: stsWith(legacyClaim(fullClaim())),
+			want: NormalizedPVCApplyConfiguration("default", []corev1.PersistentVolumeClaim{legacyClaim(fullClaim())}),
+		},
+		{
+			name: "live templates differ in a field earlier releases copied",
+			live: stsWith(resized),
+			want: desired,
+		},
+		{
+			name: "live templates carry a different dataSource",
+			live: stsWith(otherSnapshot),
+			want: desired,
+		},
+		{
+			name: "live StatefulSet without templates",
+			live: stsWith(),
+			want: desired,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StatefulSetPVCApplyConfiguration(lws, tc.live)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("Unexpected PVC apply configuration (-want +got):\n%s", diff)
 			}
 		})

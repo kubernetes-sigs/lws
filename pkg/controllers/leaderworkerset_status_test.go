@@ -1136,6 +1136,52 @@ func TestSSAWithStatefulsetOwnerReferenceError(t *testing.T) {
 	}
 }
 
+// TestSSAWithStatefulsetLiveReadOnlyWithClaimTemplates checks that the live
+// leader StatefulSet is read only when the LeaderWorkerSet has
+// volumeClaimTemplates, so a failed read cannot block other LeaderWorkerSets.
+func TestSSAWithStatefulsetLiveReadOnlyWithClaimTemplates(t *testing.T) {
+	readErr := errors.New("injected statefulset read failure")
+	for _, tc := range []struct {
+		name      string
+		templates []corev1.PersistentVolumeClaim
+		wantErr   bool
+	}{
+		{name: "no claim templates skips the read"},
+		{
+			name:      "claim templates read the live statefulset",
+			templates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}},
+			wantErr:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := wrappers.BuildLeaderWorkerSet("default").Replica(2).Size(2).Obj()
+			lws.UID = types.UID("lws-uid")
+			lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = tc.templates
+			reads := 0
+			reconciler, _ := lwsStatusNewReconcilerWithInterceptor(t, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*appsv1.StatefulSet); ok {
+						reads++
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}, lws)
+
+			err := reconciler.SSAWithStatefulset(context.Background(), lws, 0, 2, "rev-1")
+			if tc.wantErr {
+				if !errors.Is(err, readErr) || reads != 1 {
+					t.Fatalf("SSAWithStatefulset() error = %v after %d reads, want the read error after 1 read", err, reads)
+				}
+				return
+			}
+			if err != nil || reads != 0 {
+				t.Fatalf("SSAWithStatefulset() error = %v after %d reads, want no error and no read", err, reads)
+			}
+		})
+	}
+}
+
 func TestServerSideApplyPropagatesApplyErrors(t *testing.T) {
 	lws := wrappers.BuildLeaderWorkerSet("default").Obj()
 	lws.UID = types.UID("lws-uid")

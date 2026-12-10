@@ -236,16 +236,7 @@ func (r *LeaderWorkerSetWebhook) validateVolumeClaimTemplatesUpdate(ctx context.
 // to the StatefulSets, with the defaults the API server fills in, so that
 // writing a default explicitly does not count as a change.
 func normalizedPVCApplyConfigs(namespace string, templates []corev1.PersistentVolumeClaim) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
-	lws := &v1.LeaderWorkerSet{}
-	lws.Namespace = namespace
-	lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = templates
-	configs := controllerutils.GetPVCApplyConfiguration(lws)
-	for _, cfg := range configs {
-		if cfg.Spec != nil && cfg.Spec.VolumeMode == nil {
-			cfg.Spec.WithVolumeMode(corev1.PersistentVolumeFilesystem)
-		}
-	}
-	return configs
+	return controllerutils.NormalizedPVCApplyConfiguration(namespace, templates)
 }
 
 func (r *LeaderWorkerSetWebhook) validateVolcanoTopology(oldLws, lws *v1.LeaderWorkerSet) field.ErrorList {
