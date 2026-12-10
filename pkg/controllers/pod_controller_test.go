@@ -4284,3 +4284,58 @@ func TestWorkerPodTemplateExclusivePlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestNilTemplateSizeInPodReconciler(t *testing.T) {
+	ctx := context.Background()
+	lws := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		WorkerTemplateSpec(wrappers.MakeWorkerPodSpec()).
+		Replica(1).
+		Obj()
+	lws.Spec.LeaderWorkerTemplate.Size = nil
+
+	leaderPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sample-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				leaderworkerset.SetNameLabelKey:         "test-sample",
+				leaderworkerset.WorkerIndexLabelKey:     "0",
+				leaderworkerset.GroupIndexLabelKey:      "0",
+				leaderworkerset.GroupUniqueHashLabelKey: "test-key",
+				leaderworkerset.RevisionKey:             "rev-1",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Hostname:  "test-sample-0",
+			Subdomain: "test-sample",
+		},
+	}
+
+	stsConfig, err := constructWorkerStatefulSetApplyConfiguration(leaderPod, *lws)
+	if err != nil {
+		t.Fatalf("constructWorkerStatefulSetApplyConfiguration() unexpected error: %v", err)
+	}
+	if got := stsConfig.Spec.Template.Annotations[leaderworkerset.SizeAnnotationKey]; got != "1" {
+		t.Errorf("worker size annotation = %q, want %q", got, "1")
+	}
+	if stsConfig.Spec.Replicas == nil || *stsConfig.Spec.Replicas != 0 {
+		t.Errorf("worker StatefulSet replicas = %v, want 0", stsConfig.Spec.Replicas)
+	}
+
+	scheme := runtime.NewScheme()
+	_ = leaderworkerset.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, &leaderPod).Build()
+	reconciler := &PodReconciler{
+		Client: k8sClient,
+		Scheme: scheme,
+		Record: events.NewFakeRecorder(10),
+	}
+	if _, err := reconciler.reconcilePod(ctx, podReconcileRequest{
+		NamespacedName: types.NamespacedName{Name: leaderPod.Name, Namespace: leaderPod.Namespace},
+	}); err != nil {
+		t.Fatalf("reconcilePod() unexpected error: %v", err)
+	}
+}

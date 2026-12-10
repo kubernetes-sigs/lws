@@ -2951,3 +2951,50 @@ func TestRolloutFloorPercentageRoundsToZero(t *testing.T) {
 		t.Fatalf("rollingUpdatePartitionWithFloor() = %d, want 3", partition)
 	}
 }
+
+func TestNilTemplateSizeDefaultsToOne(t *testing.T) {
+	ctx := context.Background()
+	lws := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		Replica(1).
+		RolloutStrategy(leaderworkerset.RolloutStrategy{
+			Type: leaderworkerset.RollingUpdateStrategyType,
+			RollingUpdateConfiguration: &leaderworkerset.RollingUpdateConfiguration{
+				MaxUnavailable: intstr.FromInt32(1),
+				MaxSurge:       intstr.FromInt32(0),
+				Partition:      ptr.To[int32](0),
+			},
+		}).
+		Obj()
+	lws.Spec.LeaderWorkerTemplate.Size = nil
+
+	template, err := buildLeaderPodTemplateApplyConfiguration(lws, "rev-1")
+	if err != nil {
+		t.Fatalf("buildLeaderPodTemplateApplyConfiguration() unexpected error: %v", err)
+	}
+	if got := template.Annotations[leaderworkerset.SizeAnnotationKey]; got != "1" {
+		t.Fatalf("leader size annotation = %q, want %q", got, "1")
+	}
+
+	scheme := runtime.NewScheme()
+	_ = leaderworkerset.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws).Build()
+	reconciler := &LeaderWorkerSetReconciler{
+		Client: k8sClient,
+		Scheme: scheme,
+		Record: events.NewFakeRecorder(10),
+	}
+
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: lws.Name, Namespace: lws.Namespace},
+		Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)},
+	}
+	if _, _, _, err := reconciler.getReplicaStatesAndLeaders(ctx, lws, sts, 1, "rev-1"); err != nil {
+		t.Fatalf("getReplicaStatesAndLeaders() unexpected error: %v", err)
+	}
+	if _, _, err := reconciler.updateConditions(ctx, lws, "rev-1", 1); err != nil {
+		t.Fatalf("updateConditions() unexpected error: %v", err)
+	}
+}
