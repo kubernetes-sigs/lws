@@ -524,7 +524,10 @@ The validating webhook enforces:
    roles is not expressible. A flat shape also rejects explicit composite
    `minGroupCount` and all other fields that require a runtime CPG. In a
    Phase-2 composite shape, replica-level `minGroupCount` must be `1` or `2`
-   because its immediate children are the leader and worker PodGroups.
+   because its immediate children are the leader and worker PodGroups. A
+   delegated replica template derives it from the leaves LWS instantiates, so a
+   single-host role uses `1`; see [Parent Controller
+   Integration](#parent-controller-integration).
 6. In delegated flat mode, one `group-template-name` can select only one
    flat template. Whole-LWS and replica modes are supported, but
    leader/worker mode is rejected until a composite shape can select a root
@@ -537,7 +540,10 @@ The validating webhook enforces:
    placeholders described above rather than compiling a zero minimum.
 8. Flat leader/worker mode and every multi-level configuration
    require `size >= 2`, keeping both stable leaf templates valid for the
-   lifetime of the Workload.
+   lifetime of the Workload. The one exception is a delegated replica template
+   under a parent CPG, which declares both leaves for that whole lifetime and
+   instantiates the worker only above `size` 1; see [Parent Controller
+   Integration](#parent-controller-integration).
 9. A gang containing both the leader and workers is incompatible with
    `startupPolicy: LeaderReady`, because the workers do not exist when the
    leader is expected to become ready. A worker-only leaf gang remains valid.
@@ -898,13 +904,14 @@ group management:
    selected whole-LWS group or per-replica groups from the one persisted flat
    template. Delegated leader/worker mode is rejected because the single
    annotation cannot identify both role templates.
-5. The resulting root LWS group sets `parentCompositePodGroupName` when the
-   parent annotation is present; LWS then owns all internal descendant links.
-   Phase 1 validates the parent annotation but does not read or attach that
-   CPG, so its groups are admitted without a parent. Attaching starts in
-   Phase 2. LWS reads the named CPG through the API reader or narrowly scoped
-   RBAC, not the cached client, because a cached Get without list and watch
-   stalls the reconciler.
+5. The top-most group LWS creates sets `parentCompositePodGroupName` when the
+   parent annotation is present: the LWS root, or each replica CPG when the
+   template is a replica template (see below). LWS then owns all internal
+   descendant links. Phase 1 validates the parent annotation but does not read
+   or attach that CPG, so its groups are admitted without a parent. Attaching
+   starts in Phase 2. LWS reads the named CPG through the API reader or
+   narrowly scoped RBAC, not the cached client, because a cached Get without
+   list and watch stalls the reconciler.
 
 The annotations are controller-to-controller linkage and are immutable once
 `spec.scheduling` is set. A delegated LWS's controller owner cannot be swapped
@@ -912,9 +919,61 @@ for a different one. Reject a missing template or named Workload, an invalid
 owner chain, or a missing parent CPG. Block pods until the delegated Workload
 and required parent instance exist.
 
-In Phase 2, `group-template-name` selects the LWS root composite template; LWS
-then materializes that CPG and its replica and role descendants, so delegated
-leader/worker mode needs only one annotation.
+In Phase 2, `group-template-name` selects a composite template, so delegated
+leader/worker mode needs only one annotation. The persisted template tells the
+two accepted shapes apart, so no additional annotation is needed:
+
+- **LWS root template**, whose children are composite templates. LWS
+  materializes that CPG and its replica and role descendants, as above.
+- **Replica template**, whose children are only PodGroup templates. LWS
+  creates no root. Each replica gets a CPG instantiated from this template,
+  with its parent set to the annotated CPG and leader and worker leaves below
+  it.
+
+A replica template is for a parent that already has one group per LWS, such as
+a DisaggregatedSet role CPG ([KEP-893][kep893]), where a root below that group
+would cost one level of the Workload tree. `WorkloadMaxTreeDepth` is 4 in
+Kubernetes 1.37, and [kubernetes/kubernetes#144193][k8s-144193] raises it to 5
+in 1.38. Neither number is a budget a delegated LWS can rely on: the levels
+above the annotated CPG belong to the parent, so a parent that nests deeper
+leaves no room at any limit.
+
+For a replica template:
+
+- `parent-compositepodgroup` is required. Without it each replica CPG would
+  become a separate root, and the replicas would no longer share a gang.
+- Leaf templates are matched to roles by name. `<role>-leader` and
+  `<role>-worker` match the role the parent names in the annotation, which
+  keeps template names unique in one Workload when the parent has several
+  roles. Exactly `leader` or `worker` matches only when the parent has a single
+  role.
+- The leader leaf is always declared. The worker leaf is declared too, because
+  Workload template entries cannot be added or removed once the Workload
+  exists, but it is instantiated only when `size` is greater than 1. Raising
+  `size` from 1 then adds the worker without a template change, and lowering it
+  back removes the worker without leaving an unmatched template. A template
+  with an unmatched or duplicate leaf is rejected.
+- `size` of 1 is admitted for this shape alone. Rule 8 requires `size >= 2`
+  for every other multi-level shape so that both leaf templates stay valid for
+  the lifetime of the Workload; here both are declared for that whole lifetime
+  and only instantiation varies, which is the guarantee rule 8 protects.
+- The replica CPG's `minGroupCount` is the number of leaves LWS instantiates:
+  1 when `size` is 1, 2 otherwise. A parent template that fixes it at 2 is
+  rejected for a single-host role, because the missing worker leaf would keep
+  the gang from ever being satisfied.
+- Settings for the LWS level in `spec.scheduling` are rejected, since there is
+  no LWS group to apply them to.
+- Leaf `minCount` comes from the parent's template, as in delegated flat mode.
+  Runtime names, ownership and cleanup follow the Phase 2 replica CPG and its
+  leaves in [Workload and PodGroup Lifecycle](#workload-and-podgroup-lifecycle).
+
+Admission cannot read the parent Workload, so the controller verifies the shape
+before it creates any group, reports `InvalidSchedulingConfiguration`, and
+keeps pods blocked. Phase 1 behavior and LWS objects without the annotations
+are unchanged.
+
+[kep893]: https://github.com/kubernetes-sigs/lws/pull/1245
+[k8s-144193]: https://github.com/kubernetes/kubernetes/pull/144193
 
 Use the Kubernetes 1.37 KEP-6089 linkage names. The implementation-sync
 ([kubernetes/enhancements#6244][kep6089-sync]) is merged in 1.38 and the keys are now exported.
@@ -1327,6 +1386,13 @@ to existing tests to make this code solid before implementation.
 - Delegated whole-LWS and replica modes with the template annotation in Phase
   1, explicit rejection of delegated role mode in Phase 1, and delegated root
   CPG plus role descendants in Phase 2.
+- Delegation that finds the Workload from `scheduling.k8s.io/workload-name`
+  and falls back to the owner chain when the annotation is missing.
+- A delegated replica template in Phase 2: replica CPGs under the annotated
+  parent with no root, no worker leaf while `size` is 1 and one after a `size`
+  increase, `minGroupCount` of 1 for a single-host role, and rejection of a
+  missing parent annotation, a fixed `minGroupCount` of 2 while `size` is 1,
+  LWS-level settings, and unmatched or duplicate leaves.
 - Status conditions and events for invalid configuration, missing parent, and
   API errors.
 - Legacy Volcano behavior when `spec.scheduling` is absent.
@@ -1414,6 +1480,10 @@ to existing tests to make this code solid before implementation.
 - 2026-12-07: Delegation reads `scheduling.k8s.io/workload-name` before
   walking owners, and the parent CPG link is stated as a Phase 2 behavior
   ([lws#1426][lws-issue-1426]).
+- 2026-12-10: A delegated replica template under a parent CPG is specified: the
+  tree-depth budget for 1.37 and 1.38, both leaves declared for the lifetime of
+  the Workload with the worker instantiated only above `size` 1, the resulting
+  `minGroupCount`, and role-qualified leaf names.
 
 [lws-pr-844]: https://github.com/kubernetes-sigs/lws/pull/844
 [lws-issue-1426]: https://github.com/kubernetes-sigs/lws/issues/1426
