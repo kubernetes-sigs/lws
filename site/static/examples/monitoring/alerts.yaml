@@ -1,0 +1,45 @@
+# Example alerts on the series defined in kube-state-metrics.yaml. Add the
+# labels your Prometheus ruleSelector expects, and set each duration above the
+# time your slowest group start or rollout takes.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: lws-status-alerts
+spec:
+  groups:
+    - name: leaderworkerset
+      rules:
+        - alert: LeaderWorkerSetDegraded
+          expr: kube_leaderworkerset_status_condition{condition="Degraded", status="True"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Groups of a LeaderWorkerSet used up their restart budget.
+            description: "{{ $labels.namespace }}/{{ $labels.name }} has groups that used up maxGroupRestarts. They stay down until they are recovered."
+        - alert: LeaderWorkerSetGroupsNotReady
+          expr: kube_leaderworkerset_status_ready_replicas < kube_leaderworkerset_spec_replicas
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: A LeaderWorkerSet has had fewer ready groups than desired for 30 minutes.
+            description: "{{ $labels.namespace }}/{{ $labels.name }} has {{ $value }} ready groups, fewer than its replicas."
+    - name: disaggregatedset
+      rules:
+        - alert: DisaggregatedSetBelowMinimumAvailable
+          expr: kube_disaggregatedset_status_condition{condition="MinimumReplicasAvailable", status="False"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: A DisaggregatedSet role is below its minimum available replicas.
+            description: "{{ $labels.namespace }}/{{ $labels.name }} has a role below its desired replicas minus maxUnavailable."
+        - alert: DisaggregatedSetProgressingTooLong
+          expr: kube_disaggregatedset_status_condition{condition="Progressing", reason="RolloutInProgress", status="True"} == 1
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: A DisaggregatedSet has not reached its desired replicas and revision for an hour.
+            description: "{{ $labels.namespace }}/{{ $labels.name }} has been rolling out or scaling for over an hour."
