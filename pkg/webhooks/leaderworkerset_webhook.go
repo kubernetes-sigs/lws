@@ -315,11 +315,16 @@ func (r *LeaderWorkerSetWebhook) validateScheduling(ctx context.Context, oldLws,
 		// group-template-name names a template in a parent-owned Workload and requires
 		// a controller owner. parent-compositepodgroup is optional and requires the
 		// template annotation; Phase 1 stores it and does not Get a CompositePodGroup.
+		// workload-name is optional too and names the parent-owned Workload.
 		// Delegated scheduling is limited to whole-LWS or replica mode.
 		templateName, delegated := lws.Annotations[schedulerprovider.GroupTemplateNameAnnotation]
 		parentName, hasParent := lws.Annotations[schedulerprovider.ParentCompositePodGroupAnnotation]
+		workloadName, hasWorkload := lws.Annotations[schedulerprovider.ParentWorkloadNameAnnotation]
 		if hasParent && !delegated {
 			allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "annotations").Key(schedulerprovider.ParentCompositePodGroupAnnotation), "requires the group-template-name delegation annotation"))
+		}
+		if hasWorkload && !delegated {
+			allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "annotations").Key(schedulerprovider.ParentWorkloadNameAnnotation), "requires the group-template-name delegation annotation"))
 		}
 		if delegated {
 			if templateName == "" {
@@ -331,6 +336,9 @@ func (r *LeaderWorkerSetWebhook) validateScheduling(ctx context.Context, oldLws,
 			if hasParent && parentName == "" {
 				allErrs = append(allErrs, field.Required(field.NewPath("metadata", "annotations").Key(schedulerprovider.ParentCompositePodGroupAnnotation), "must name a parent CompositePodGroup"))
 			}
+			if hasWorkload && workloadName == "" {
+				allErrs = append(allErrs, field.Required(field.NewPath("metadata", "annotations").Key(schedulerprovider.ParentWorkloadNameAnnotation), "must name the parent Workload"))
+			}
 			if mode, err := schedulerprovider.SchedulingModeFor(lws); err == nil && mode == schedulerprovider.SchedulingModeRole {
 				allErrs = append(allErrs, field.Forbidden(field.NewPath("metadata", "annotations").Key(schedulerprovider.GroupTemplateNameAnnotation), "delegated scheduling supports only whole-LWS or replica mode"))
 			}
@@ -340,6 +348,7 @@ func (r *LeaderWorkerSetWebhook) validateScheduling(ctx context.Context, oldLws,
 		for _, annotation := range []string{
 			schedulerprovider.GroupTemplateNameAnnotation,
 			schedulerprovider.ParentCompositePodGroupAnnotation,
+			schedulerprovider.ParentWorkloadNameAnnotation,
 		} {
 			oldVal, oldSet := oldLws.Annotations[annotation]
 			newVal, newSet := lws.Annotations[annotation]

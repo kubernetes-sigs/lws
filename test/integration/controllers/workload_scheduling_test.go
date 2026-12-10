@@ -186,6 +186,89 @@ var _ = ginkgo.Describe("Workload-aware scheduling controller", func() {
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 	})
 
+	ginkgo.It("uses the Workload named by workload-name instead of the one its owners lead to", func() {
+		newOwner := func(name string) metav1.OwnerReference {
+			revision := &appsv1.ControllerRevision{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
+				Data:       runtime.RawExtension{Raw: []byte("{}")},
+				Revision:   1,
+			}
+			gomega.Expect(k8sClient.Create(ctx, revision)).To(gomega.Succeed())
+			return metav1.OwnerReference{
+				APIVersion: appsv1.SchemeGroupVersion.String(),
+				Kind:       "ControllerRevision",
+				Name:       revision.Name,
+				UID:        revision.UID,
+				Controller: ptr.To(true),
+			}
+		}
+		newWorkload := func(name string, owner metav1.OwnerReference) *schedulingv1beta1.Workload {
+			return &schedulingv1beta1.Workload{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name, OwnerReferences: []metav1.OwnerReference{owner}},
+				Spec: schedulingv1beta1.WorkloadSpec{
+					ControllerRef: &schedulingv1beta1.TypedLocalObjectReference{APIGroup: appsv1.GroupName, Kind: owner.Kind, Name: owner.Name},
+					PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+						Name: "child-template",
+						SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+							Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 3},
+						},
+					}},
+				},
+			}
+		}
+		// The owner walk of the LWS finds owned. named belongs to another
+		// controller, so only the annotation leads to it.
+		parentOwner := newOwner("workload-name-parent")
+		owned := newWorkload("owned-workload", parentOwner)
+		gomega.Expect(k8sClient.Create(ctx, owned)).To(gomega.Succeed())
+		named := newWorkload("named-workload", newOwner("workload-name-other"))
+
+		lws := wrappers.BuildLeaderWorkerSet(ns.Name).
+			Name("named-child").
+			Replica(1).
+			Size(3).
+			Obj()
+		lws.OwnerReferences = []metav1.OwnerReference{parentOwner}
+		lws.Annotations = map[string]string{
+			schedulerprovider.GroupTemplateNameAnnotation:  "child-template",
+			schedulerprovider.ParentWorkloadNameAnnotation: named.Name,
+		}
+		lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{}
+		gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+
+		ginkgo.By("waiting for the named Workload without falling back to the owned one")
+		gomega.Eventually(func(g gomega.Gomega) {
+			persisted := &leaderworkerset.LeaderWorkerSet{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), persisted)).To(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(persisted.Status.Conditions, string(leaderworkerset.LeaderWorkerSetWorkloadSchedulingCreated))
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(cond.Reason).To(gomega.Equal(schedulerprovider.ReasonParentWorkloadNotReady))
+			g.Expect(cond.Message).To(gomega.ContainSubstring(named.Name))
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		leaderStatefulSet := &appsv1.StatefulSet{}
+		gomega.Consistently(func(g gomega.Gomega) {
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: lws.Name}, leaderStatefulSet)
+			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "pods must stay blocked while the named Workload is missing")
+		}, "2s", testing.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("creating the named Workload")
+		gomega.Expect(k8sClient.Create(ctx, named)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: lws.Name}, leaderStatefulSet)).To(gomega.Succeed())
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		gomega.Expect(testing.CreateLeaderPods(ctx, *leaderStatefulSet, k8sClient, lws, 0, 1)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			groups := &schedulingv1beta1.PodGroupList{}
+			g.Expect(k8sClient.List(ctx, groups, client.InNamespace(ns.Name), client.MatchingLabels{
+				leaderworkerset.SetNameLabelKey: lws.Name,
+			})).To(gomega.Succeed())
+			g.Expect(groups.Items).To(gomega.HaveLen(1))
+			g.Expect(groups.Items[0].Spec.WorkloadRef).NotTo(gomega.BeNil())
+			g.Expect(groups.Items[0].Spec.WorkloadRef.WorkloadName).To(gomega.Equal(named.Name))
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+	})
+
 	ginkgo.It("follows cached DisaggregatedSet owner to a grandparent Workload", func() {
 		controller := true
 		grandparent := &appsv1.ControllerRevision{
