@@ -4,7 +4,8 @@ linkTitle: "LeaderWorkerSet"
 weight: 1
 description: >
   LeaderWorkerSet examples, including multi-node inference, autoscaling,
-  topology-aware placement, and native gang scheduling.
+  topology-aware placement, and gang scheduling with the native scheduler or
+  Volcano.
 ---
 
 These guides deploy a distributed, multi-node inference service with
@@ -17,4 +18,4 @@ worker pods. Each guide isolates one feature and ships both a `vllm.yaml` and a
 - [Topology-aware scheduling](topology-aware-scheduling/): pin each group to one
   topology domain with `exclusive-topology`.
 - [Gang scheduling](gang-scheduling/): schedule each leader-worker replica as
-  an all-or-nothing gang with native Kubernetes scheduling.
+  an all-or-nothing gang with native Kubernetes scheduling or Volcano.
