@@ -142,6 +142,12 @@ const (
 	// explicitly resume that group after its terminating Pod objects are inspected.
 	GroupRestartBudgetRecoverAnnotationKey string = "leaderworkerset.sigs.k8s.io/recover"
 
+	// GroupFreezeAnnotationKey is set by a user on a leader Pod to keep that
+	// group running untouched for inspection. While it is set to "true", the
+	// controller does not recreate the group on failure and does not charge its
+	// restart budget. Removing it restores normal failure handling.
+	GroupFreezeAnnotationKey string = "leaderworkerset.sigs.k8s.io/freeze"
+
 	// GroupRestartBudgetCleanupFinalizer retains the terminating Pod API objects
 	// to which it was added until explicit recovery or workload teardown.
 	GroupRestartBudgetCleanupFinalizer string = "leaderworkerset.sigs.k8s.io/group-restart-budget-cleanup"

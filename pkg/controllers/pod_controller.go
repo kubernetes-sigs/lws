@@ -693,6 +693,18 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		deleted, err := r.terminateExhaustedGroup(ctx, &leaderWorkerSet, &leader)
 		return deleted, ctrl.Result{}, err
 	}
+	// A frozen group is left exactly as it is, so that its processes, devices
+	// and network state survive for inspection: no recreation, no restart
+	// budget charge, and no backoff timer. This runs after the checks above so
+	// that freezing cannot hold back a teardown the user already asked for.
+	if leader.Annotations[leaderworkerset.GroupFreezeAnnotationKey] == "true" {
+		if r.counted.first("freeze", leader.UID) {
+			r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupFrozen, Update,
+				"Skipped recreating group %s because leader pod %s is frozen",
+				leader.Labels[leaderworkerset.GroupIndexLabelKey], leader.Name)
+		}
+		return false, ctrl.Result{}, nil
+	}
 	maxGroupRestarts := leaderWorkerSet.Spec.LeaderWorkerTemplate.MaxGroupRestarts
 	restartBackoff := leaderWorkerSet.Spec.LeaderWorkerTemplate.RestartBackoff
 	alreadyCharged := false
