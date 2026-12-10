@@ -1004,6 +1004,9 @@ func TestUpdateStatusHashDegradedRolloutHalted(t *testing.T) {
 			t.Errorf("condition %s = %s, want %s", cond.Type, cond.Status, want)
 		}
 	}
+	if c := apimeta.FindStatusCondition(updated.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing)); c == nil || c.Reason != RolloutStalled {
+		t.Errorf("Progressing = %#v, want reason %s", c, RolloutStalled)
+	}
 }
 
 func TestPruneHashGroupRestartCounts(t *testing.T) {
