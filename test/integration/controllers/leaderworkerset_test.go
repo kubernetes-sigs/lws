@@ -3147,7 +3147,12 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", func() {
 					checkLWSState: func(lws *leaderworkerset.LeaderWorkerSet) {
 						var leaderPod corev1.Pod
 						gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name + "-3", Namespace: lws.Namespace}, &leaderPod)).To(gomega.Succeed())
-						gomega.Consistently(leaderPod.DeletionTimestamp == nil, testing.Timeout, testing.Interval).Should(gomega.BeTrue())
+						gomega.Consistently(func(g gomega.Gomega) {
+							var current corev1.Pod
+							g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name + "-3", Namespace: lws.Namespace}, &current)).To(gomega.Succeed())
+							g.Expect(current.UID).To(gomega.Equal(leaderPod.UID))
+							g.Expect(current.DeletionTimestamp).To(gomega.BeNil())
+						}, 3*time.Second, testing.Interval).Should(gomega.Succeed())
 					},
 				},
 				{
