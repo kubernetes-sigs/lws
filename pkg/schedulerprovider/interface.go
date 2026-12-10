@@ -46,7 +46,9 @@ const (
 	GroupTemplateNameAnnotation = "scheduling.k8s.io/group-template-name"
 	// ParentCompositePodGroupAnnotation names a parent CompositePodGroup.
 	// Set by the user or parent controller, not by LWS. Requires GroupTemplateNameAnnotation.
-	// Phase 1 accepts the annotation and does not read or attach that CPG.
+	// With the WorkloadAwareSchedulingCompositePodGroup gate, the groups LWS
+	// creates are attached to that CPG, and pods are held back until it exists.
+	// Without the gate the annotation is accepted and not used.
 	ParentCompositePodGroupAnnotation = "scheduling.k8s.io/parent-compositepodgroup"
 
 	ReasonAPINotAvailable                = "APINotAvailable"
@@ -55,7 +57,10 @@ const (
 	ReasonWorkloadCreateFailed           = "WorkloadCreateFailed"
 	ReasonPodGroupCreateFailed           = "PodGroupCreateFailed"
 	ReasonParentWorkloadNotReady         = "ParentWorkloadNotReady"
-	ReasonPodGroupCleanupBlocked         = "PodGroupCleanupBlocked"
+	// ReasonParentCompositePodGroupNotReady means the CompositePodGroup named by
+	// ParentCompositePodGroupAnnotation does not exist yet or is being deleted.
+	ReasonParentCompositePodGroupNotReady = "ParentCompositePodGroupNotReady"
+	ReasonPodGroupCleanupBlocked          = "PodGroupCleanupBlocked"
 )
 
 // ReconcileError carries a stable LWS condition reason without hiding the
