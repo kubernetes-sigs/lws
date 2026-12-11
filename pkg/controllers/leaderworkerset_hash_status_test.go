@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1084,5 +1085,21 @@ func TestPruneHashGroupRestartCounts(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantSurge, counts); diff != "" {
 		t.Errorf("counts after surge pruning (-want +got):\n%s", diff)
+	}
+}
+
+func TestConstructLeaderDeploymentNilRollingUpdateConfig(t *testing.T) {
+	lws := lwsStatusHashLWS(2)
+	lws.Spec.RolloutStrategy.RollingUpdateConfiguration = nil
+
+	deployConfig, err := constructLeaderDeploymentApplyConfiguration(lws, nil, "rev-1")
+	if err != nil {
+		t.Fatalf("constructLeaderDeploymentApplyConfiguration() unexpected error: %v", err)
+	}
+	if diff := cmp.Diff(ptr.To(intstr.FromInt32(1)), deployConfig.Spec.Strategy.RollingUpdate.MaxUnavailable); diff != "" {
+		t.Errorf("unexpected MaxUnavailable (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(ptr.To(intstr.FromInt32(0)), deployConfig.Spec.Strategy.RollingUpdate.MaxSurge); diff != "" {
+		t.Errorf("unexpected MaxSurge (-want +got):\n%s", diff)
 	}
 }

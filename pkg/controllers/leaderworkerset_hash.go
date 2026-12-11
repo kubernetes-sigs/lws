@@ -457,7 +457,10 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 	if err != nil {
 		return nil, err
 	}
-	rollingUpdate := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	maxSurge := intstr.FromInt32(0)
+	if rollingUpdate := lws.Spec.RolloutStrategy.RollingUpdateConfiguration; rollingUpdate != nil {
+		maxSurge = rollingUpdate.MaxSurge
+	}
 
 	deploymentConfig := appsapplyv1.Deployment(lws.Name, lws.Namespace).
 		WithSpec(appsapplyv1.DeploymentSpec().
@@ -467,7 +470,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 				WithType(appsv1.RollingUpdateDeploymentStrategyType).
 				WithRollingUpdate(appsapplyv1.RollingUpdateDeployment().
 					WithMaxUnavailable(maxUnavailable).
-					WithMaxSurge(rollingUpdate.MaxSurge))).
+					WithMaxSurge(maxSurge))).
 			WithSelector(metaapplyv1.LabelSelector().
 				WithMatchLabels(map[string]string{
 					leaderworkerset.SetNameLabelKey:     lws.Name,
