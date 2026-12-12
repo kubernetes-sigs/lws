@@ -27,6 +27,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
@@ -39,13 +40,17 @@ import (
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/pkg/computedomain"
 	"sigs.k8s.io/lws/pkg/features"
+	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	"sigs.k8s.io/lws/pkg/webhooks"
 )
 
 // DisaggregatedSetWebhook handles validation for DisaggregatedSet resources.
 type DisaggregatedSetWebhook struct {
-	RESTMapper meta.RESTMapper
+	// SchedulerProvider must match the LeaderWorkerSet webhook's, which admits
+	// the child LeaderWorkerSets that carry roles[].spec.scheduling.
+	SchedulerProvider schedulerprovider.ProviderType
+	RESTMapper        meta.RESTMapper
 }
 
 // SetupDisaggregatedSetWebhook registers the webhook with the manager.
@@ -70,6 +75,7 @@ var _ admission.Validator[*disaggv1.DisaggregatedSet] = &DisaggregatedSetWebhook
 func (w *DisaggregatedSetWebhook) ValidateCreate(ctx context.Context, disagg *disaggv1.DisaggregatedSet) (admission.Warnings, error) {
 	warnings, allErrs := w.validate(disagg, nil)
 	allErrs = append(allErrs, w.validatePlacement(disagg, nil)...)
+	allErrs = append(allErrs, w.validateRoleScheduling(ctx, disagg, nil)...)
 	return warnings, allErrs.ToAggregate()
 }
 
@@ -77,6 +83,7 @@ func (w *DisaggregatedSetWebhook) ValidateCreate(ctx context.Context, disagg *di
 func (w *DisaggregatedSetWebhook) ValidateUpdate(ctx context.Context, oldDisagg, newDisagg *disaggv1.DisaggregatedSet) (admission.Warnings, error) {
 	warnings, allErrs := w.validate(newDisagg, oldDisagg)
 	allErrs = append(allErrs, w.validatePlacement(newDisagg, oldDisagg)...)
+	allErrs = append(allErrs, w.validateRoleScheduling(ctx, newDisagg, oldDisagg)...)
 	return warnings, allErrs.ToAggregate()
 }
 
@@ -430,6 +437,49 @@ func (w *DisaggregatedSetWebhook) validateComputeDomainSupport(path *field.Path)
 		return field.ErrorList{field.Forbidden(path, err.Error())}
 	}
 	return nil
+}
+
+// validateRoleScheduling runs the LeaderWorkerSet create checks for
+// spec.scheduling on each role, because the controller copies the role into
+// new child LeaderWorkerSets. Roles whose scheduling inputs are unchanged are
+// skipped, so that, as for a LeaderWorkerSet, existing roles stay updatable
+// after the feature gate or the scheduler provider is turned off.
+func (w *DisaggregatedSetWebhook) validateRoleScheduling(ctx context.Context, obj, oldObj *disaggv1.DisaggregatedSet) field.ErrorList {
+	oldRoles := make(map[string]*disaggv1.DisaggregatedRoleSpec)
+	if oldObj != nil {
+		for i := range oldObj.Spec.Roles {
+			oldRoles[oldObj.Spec.Roles[i].Name] = &oldObj.Spec.Roles[i]
+		}
+	}
+	var allErrs field.ErrorList
+	for i := range obj.Spec.Roles {
+		role := &obj.Spec.Roles[i]
+		if role.Spec.Scheduling == nil {
+			continue
+		}
+		child := schedulingChild(obj, role)
+		if oldRole := oldRoles[role.Name]; oldRole != nil && apiequality.Semantic.DeepEqual(child, schedulingChild(obj, oldRole)) {
+			continue
+		}
+		allErrs = append(allErrs, webhooks.ValidateSchedulingOnCreate(ctx, field.NewPath("spec", "roles").Index(i), w.SchedulerProvider, w.RESTMapper, child)...)
+	}
+	return allErrs
+}
+
+// schedulingChild returns the parts of a child LeaderWorkerSet that the
+// scheduling checks read, as LeaderWorkerSetManager.Create builds it: the role
+// annotations, the DisaggregatedSet as controller owner, and the role spec with
+// no replicas.
+func schedulingChild(obj *disaggv1.DisaggregatedSet, role *disaggv1.DisaggregatedRoleSpec) *leaderworkerset.LeaderWorkerSet {
+	child := &leaderworkerset.LeaderWorkerSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations:     role.Annotations,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(obj, disaggv1.GroupVersion.WithKind("DisaggregatedSet"))},
+		},
+		Spec: role.Spec,
+	}
+	child.Spec.Replicas = ptr.To[int32](0)
+	return child
 }
 
 // unchangedRoleTemplate preserves legacy templates during unrelated updates and

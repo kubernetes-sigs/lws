@@ -308,7 +308,9 @@ func setupWebhooks(mgr ctrl.Manager, certsReady <-chan struct{}, webhooksReady c
 	if err := pw.Setup(mgr); err != nil {
 		return fmt.Errorf("creating Pod webhook: %w", err)
 	}
-	if err := disaggregatedsetwebhook.SetupDisaggregatedSetWebhook(mgr); err != nil {
+	if err := disaggregatedsetwebhook.SetupDisaggregatedSetWebhook(mgr, disaggregatedsetwebhook.DisaggregatedSetWebhook{
+		SchedulerProvider: providerType,
+	}); err != nil {
 		return fmt.Errorf("creating DisaggregatedSet webhook: %w", err)
 	}
 	close(webhooksReady)
