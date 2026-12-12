@@ -332,6 +332,7 @@ func (r *DisaggregatedSetReconciler) resolveRevision(
 // after attach.
 // An unstarted current LWS uses its recorded intent only when no revision of
 // that role is running in its slice. Drained and deliberately zero targets stay zero.
+// LWS of slices beyond spec.slices do not count.
 func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, revision string) func(string) (int32, error) {
 	// All missing scalers in this reconcile use one lazily loaded snapshot.
 	load := sync.OnceValues(func() (map[string]int32, error) {
@@ -346,6 +347,14 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 		if err != nil {
 			return nil, fmt.Errorf("list LWS for scaler seed: %w", err)
 		}
+		// The scaler target applies to every retained slice. LWS of removed
+		// slices are being deleted by cleanupRemovedSlices, so their replicas
+		// are not capacity to carry over.
+		sliceCount := int(disaggregatedsetutils.GetSlices(ds))
+		all = slices.DeleteFunc(all, func(lws *leaderworkersetv1.LeaderWorkerSet) bool {
+			sliceIdx, err := strconv.Atoi(lws.Labels[disaggregatedsetv1.SliceLabelKey])
+			return err == nil && sliceIdx >= sliceCount
+		})
 		sums := make(map[string]int32)
 		configs := disaggregatedsetutils.GetRoleConfigs(ds)
 		type sliceRole struct{ slice, role string }
