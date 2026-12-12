@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -32,6 +33,8 @@ import (
 
 	disaggv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/features"
+	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	accelerator "sigs.k8s.io/lws/pkg/utils/accelerators"
 	disaggutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	"sigs.k8s.io/lws/pkg/webhooks"
@@ -382,6 +385,84 @@ func TestChildAdmissionConstraints(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestRoleSchedulingChildAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		gate     bool
+		provider schedulerprovider.ProviderType
+		change   func(*disaggv1.DisaggregatedSet)
+		error    string
+	}{
+		{"default install", false, "", nil, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate"},
+		{"gate off", false, schedulerprovider.Kubernetes, nil, "requires the WorkloadAwareScheduling feature gate"},
+		{"no provider", true, "", nil, "spec.roles[0].spec.scheduling: Required value: requires a configured scheduler provider"},
+		{"kubernetes provider", true, schedulerprovider.Kubernetes, nil, ""},
+		{"gang with LeaderReady", true, schedulerprovider.Kubernetes, func(ds *disaggv1.DisaggregatedSet) {
+			ds.Spec.Roles[0].Spec.StartupPolicy = leaderworkerset.LeaderReadyStartupPolicy
+		}, "spec.roles[0].spec.scheduling: Forbidden: a gang containing the leader and workers is incompatible with startupPolicy LeaderReady"},
+		{"volcano provider", true, schedulerprovider.Volcano, nil, ""},
+		{"volcano with Basic policy", true, schedulerprovider.Volcano, func(ds *disaggv1.DisaggregatedSet) {
+			ds.Spec.Roles[0].Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+				SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{Basic: &schedulingv1alpha3.WorkloadCompositePodGroupBasicSchedulingPolicy{}},
+			}
+		}, "spec.roles[0].spec.scheduling.replica.schedulingPolicy: Forbidden: the Volcano provider does not support Basic policy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.WorkloadAwareScheduling, tc.gate)
+			ds := &disaggv1.DisaggregatedSet{ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: "default", UID: "uid"}}
+			ds.Spec.Roles = []disaggv1.DisaggregatedRoleSpec{{Name: "prefill", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{
+				Spec: leaderworkerset.LeaderWorkerSetSpec{
+					Replicas:             ptr.To[int32](2),
+					LeaderWorkerTemplate: leaderworkerset.LeaderWorkerTemplate{Size: ptr.To[int32](2)},
+					Scheduling:           &leaderworkerset.LeaderWorkerSetScheduling{},
+				},
+			}}}
+			if tc.change != nil {
+				tc.change(ds)
+			}
+			hook := &DisaggregatedSetWebhook{SchedulerProvider: tc.provider}
+			_, createErr := hook.ValidateCreate(t.Context(), ds)
+			if tc.error != "" {
+				require.ErrorContains(t, createErr, tc.error)
+			} else {
+				require.NoError(t, createErr)
+			}
+			// The child LWS the controller creates must get the same verdict.
+			role := ds.Spec.Roles[0]
+			lws := &leaderworkerset.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{
+				Name: disaggutils.GenerateName(ds.Name, 0, disaggutils.ComputeRevision(ds.Spec.Roles), role.Name), Namespace: ds.Namespace,
+				Annotations: role.Annotations,
+			}, Spec: role.Spec}
+			lws.Spec.Replicas = ptr.To[int32](0)
+			native := &webhooks.LeaderWorkerSetWebhook{SchedulerProvider: tc.provider}
+			require.NoError(t, native.Default(t.Context(), lws))
+			_, childErr := native.ValidateCreate(t.Context(), lws)
+			require.Equal(t, createErr == nil, childErr == nil, "DisaggregatedSet: %v, child LeaderWorkerSet: %v", createErr, childErr)
+		})
+	}
+
+	t.Run("update", func(t *testing.T) {
+		old := &disaggv1.DisaggregatedSet{ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: "default"}}
+		old.Spec.Roles = []disaggv1.DisaggregatedRoleSpec{{Name: "prefill", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{
+			Spec: leaderworkerset.LeaderWorkerSetSpec{Replicas: ptr.To[int32](2), LeaderWorkerTemplate: leaderworkerset.LeaderWorkerTemplate{Size: ptr.To[int32](2)}},
+		}}}
+		hook := &DisaggregatedSetWebhook{SchedulerProvider: schedulerprovider.Kubernetes}
+		features.SetFeatureGateDuringTest(t, features.WorkloadAwareScheduling, false)
+
+		added := old.DeepCopy()
+		added.Spec.Roles[0].Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{}
+		_, err := hook.ValidateUpdate(t.Context(), old, added)
+		require.ErrorContains(t, err, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")
+
+		// As for a LeaderWorkerSet, a role that already uses scheduling can
+		// still be scaled after the gate is turned off.
+		scaled := added.DeepCopy()
+		scaled.Spec.Roles[0].Spec.Replicas = ptr.To[int32](3)
+		_, err = hook.ValidateUpdate(t.Context(), added, scaled)
+		require.NoError(t, err)
+	})
 }
 
 func TestValidateCreate(t *testing.T) {
@@ -1754,6 +1835,7 @@ func TestValidateCreateGroupIdentity(t *testing.T) {
 	tests := []struct {
 		name        string
 		obj         *disaggv1.DisaggregatedSet
+		scheduling  bool
 		expectError bool
 		errorMsg    string
 	}{
@@ -1822,6 +1904,7 @@ func TestValidateCreateGroupIdentity(t *testing.T) {
 				GroupIdentity: leaderworkerset.GroupIdentityHash,
 				Scheduling:    &leaderworkerset.LeaderWorkerSetScheduling{},
 			}),
+			scheduling:  true,
 			expectError: false,
 		},
 		{
@@ -1886,7 +1969,12 @@ func TestValidateCreateGroupIdentity(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := webhook.ValidateCreate(ctx, tc.obj)
+			hook := webhook
+			if tc.scheduling {
+				features.SetFeatureGateDuringTest(t, features.WorkloadAwareScheduling, true)
+				hook = &DisaggregatedSetWebhook{SchedulerProvider: schedulerprovider.Kubernetes}
+			}
+			_, err := hook.ValidateCreate(ctx, tc.obj)
 			if tc.expectError {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tc.errorMsg)
