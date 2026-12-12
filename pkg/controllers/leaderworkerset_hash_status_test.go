@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -931,6 +932,146 @@ func TestUpdateStatusHashStaleDeploymentObject(t *testing.T) {
 			}
 			if available != tc.wantAvailable {
 				t.Errorf("updateStatusHash() = %t, want %t", available, tc.wantAvailable)
+			}
+			var updated leaderworkerset.LeaderWorkerSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.wantConditions, lwsStatusTrueConditionTypes(&updated)); diff != "" {
+				t.Errorf("unexpected conditions (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Scaling up creates leader pods that are not in the cache yet. Only a
+// template change makes that an update; a replicas-only change does not.
+func TestUpdateStatusHashScaleUp(t *testing.T) {
+	type leader struct {
+		revision    string
+		terminating bool
+	}
+	tests := []struct {
+		name               string
+		deployRevision     string
+		observedGeneration int64
+		deployStatus       appsv1.DeploymentStatus
+		leaders            []leader
+		revisionKey        string
+		// staleUpdateInProgress starts the set with UpdateInProgress=True.
+		staleUpdateInProgress bool
+		wantConditions        []string
+	}{
+		{
+			name:               "replicas-only scale-up, the set is only Progressing",
+			deployRevision:     "rev-1",
+			observedGeneration: 3,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
+			revisionKey:        "rev-1",
+			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+		{
+			name:               "replicas-only scale-up not observed by the deployment yet, the set is only Progressing",
+			deployRevision:     "rev-1",
+			observedGeneration: 2,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
+			revisionKey:        "rev-1",
+			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+		{
+			name:                  "replicas-only scale-up clears a stale UpdateInProgress while new leaders are missing",
+			deployRevision:        "rev-1",
+			observedGeneration:    3,
+			deployStatus:          appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:               []leader{{revision: "rev-1"}, {revision: "rev-1"}},
+			revisionKey:           "rev-1",
+			staleUpdateInProgress: true,
+			wantConditions:        []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+		{
+			name:               "template change during a scale-up, the set is UpdateInProgress",
+			deployRevision:     "rev-2",
+			observedGeneration: 3,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
+			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}, {revision: "rev-2"}},
+			revisionKey:        "rev-2",
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetProgressing),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+		{
+			name:               "template change during a scale-up not observed by the deployment yet, the set is UpdateInProgress",
+			deployRevision:     "rev-2",
+			observedGeneration: 2,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
+			revisionKey:        "rev-2",
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetProgressing),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+		{
+			name:               "old leaders terminating before new leaders exist, the set is UpdateInProgress",
+			deployRevision:     "rev-2",
+			observedGeneration: 3,
+			leaders:            []leader{{revision: "rev-1", terminating: true}, {revision: "rev-1", terminating: true}},
+			revisionKey:        "rev-2",
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetProgressing),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			lws := lwsStatusHashLWS(4)
+			lws.Generation = 3
+			if tc.staleUpdateInProgress {
+				lws.Status.Conditions = []metav1.Condition{makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws)}
+			}
+			deploy := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       lws.Name,
+					Namespace:  lws.Namespace,
+					Generation: 3,
+					Labels:     map[string]string{leaderworkerset.RevisionKey: tc.deployRevision},
+				},
+				Spec:   appsv1.DeploymentSpec{Replicas: ptr.To[int32](4)},
+				Status: tc.deployStatus,
+			}
+			deploy.Status.ObservedGeneration = tc.observedGeneration
+			objs := []client.Object{lws, deploy}
+			for i, l := range tc.leaders {
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      fmt.Sprintf("leader-%d", i),
+						Namespace: lws.Namespace,
+						Labels: map[string]string{
+							leaderworkerset.SetNameLabelKey:     lws.Name,
+							leaderworkerset.WorkerIndexLabelKey: "0",
+							leaderworkerset.RevisionKey:         l.revision,
+						},
+					},
+				}
+				if l.terminating {
+					pod.DeletionTimestamp = ptr.To(metav1.Now())
+					pod.Finalizers = []string{"leaderworkerset.sigs.k8s.io/test"}
+				}
+				objs = append(objs, pod)
+			}
+
+			reconciler, k8sClient := lwsStatusNewReconciler(t, objs...)
+			available, err := reconciler.updateStatusHash(ctx, lws, tc.revisionKey)
+			if err != nil {
+				t.Fatalf("updateStatusHash() unexpected error: %v", err)
+			}
+			if available {
+				t.Error("updateStatusHash() = true, want false while scaling up")
 			}
 			var updated leaderworkerset.LeaderWorkerSet
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
