@@ -537,6 +537,7 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	degradedReadyCount := int32(0)
 	currentRevisionPodCount := 0
 	oldRevisionPodCount := 0
+	terminatingOldRevisionPodCount := 0
 	unschedulableGroupCount := 0
 	for i := range leaderPodList.Items {
 		pod := &leaderPodList.Items[i]
@@ -548,6 +549,8 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 				currentRevisionPodCount++
 			} else if pod.DeletionTimestamp == nil {
 				oldRevisionPodCount++
+			} else {
+				terminatingOldRevisionPodCount++
 			}
 		}
 		if pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
@@ -589,7 +592,15 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	// before this reconcile applied revisionKey, with a status that looks done.
 	deploymentCurrent := deploy.Status.ObservedGeneration >= deploy.Generation &&
 		(deployRevision == "" || (deployRevision == revisionKey && oldRevisionPodCount == 0 && (len(leaderPodList.Items) == 0 || currentRevisionPodCount >= int(lwsReplicas))))
-	updateInProgress := !deploymentCurrent || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
+	// A rolling update is under way while the Deployment does not carry
+	// revisionKey yet or leader pods of an older revision remain. A replicas-only
+	// change keeps the revision, so missing new leader pods alone are not an update.
+	rolloutPending := !deploymentCurrent
+	if deployRevision != "" {
+		rolloutPending = deployRevision != revisionKey || oldRevisionPodCount > 0 ||
+			(terminatingOldRevisionPodCount > 0 && currentRevisionPodCount < int(lwsReplicas))
+	}
+	updateInProgress := rolloutPending || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
 	available := deploymentCurrent && !degraded &&
 		deploy.Status.Replicas == lwsReplicas &&
 		readyNonDegradedCount == lwsReplicas &&
