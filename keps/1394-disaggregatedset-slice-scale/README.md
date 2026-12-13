@@ -55,7 +55,7 @@ This is also the open thread from #948 and #949. That work tried to spread role 
 1. Per-role scaling. That is [KEP-849][kep849].
 2. Deriving the slice count from role replicas (the "slice budget" idea from #949). See [Alternatives](#alternatives).
 3. Choosing which slice to remove on scale-down. KEP-846 removes the highest indices, and this KEP keeps that.
-4. Lifting the alpha rule that `spec.slices > 1` cannot be combined with an External role. This KEP keeps the rule and applies it to `/scale` too. Exposing one `DisaggregatedSetRoleScaler` per slice and role would lift it, which is a separate change to [KEP-849][kep849]; this KEP does not depend on that change and is updated if it lands.
+4. Implementing multi-slice External allocation or per-slice role scalers in the initial release. The first implementation keeps the External single-slice restriction and existing Static replica semantics. The proposed contract below describes how later implementations can extend [KEP-849][kep849] without retargeting deployed autoscalers.
 5. Gang scheduling across the roles of a slice. That is [KEP-893][kep893].
 
 ## Proposal
@@ -124,7 +124,16 @@ A platform runs a planner that decides how many copies each service gets from qu
 
 ### API
 
-No new spec fields. `spec.slices` is already the scaling knob. Two status fields are added:
+The initial slice-count subresource needs no new spec fields: it writes `spec.slices`. The proposed `spec.slicePolicy.mode` on the DisaggregatedSet describes the scope of **role replica targets**, not a second way to set the slice count:
+
+| Mode | Role scaler targeted by HPA/KEDA | Meaning of its replica target |
+|---|---|---|
+| `Global` (default) | One `<ds>-<role>` per External role. Keep its existing name and selector, with no slice filter. | Today the role is confined to a single slice. Once multi-slice allocation is supported, this same target is the total for the role across the set. |
+| `PerSlice` (opt-in, future implementation) | The controller creates `<ds>-slice-<index>-<role>` per slice and External role, with a selector filtered to that slice. | Each target is independent. The DS `/scale`, not a role scaler, sets the number of slices. |
+
+Users choose the mode on the DS and target the generated scaler. A proposed optional `DisaggregatedSetRoleScaler.spec.scope.sliceIndex` records its binding: omitted for Global, populated by the controller for PerSlice (including index `0`). Validate that binding; an existing scaler must not silently switch scope underneath an HPA. Defaulting to Global does not enable multi-slice External scaling or change the meaning of a Static role's replicas.
+
+The slice-count subresource adds two status fields:
 
 ```go
 type DisaggregatedSetStatus struct {
@@ -166,7 +175,7 @@ A mutating path is not needed because a `Scale` carries only the replica count.
 
 ### Interaction with Other Features
 
-- **KEP-849 (`DisaggregatedSetRoleScaler`)**: Different axes. A role scaler changes the replica count of one role; this subresource changes the number of slices. A `DisaggregatedSet` with an External role is limited to one slice in alpha (see Non-Goal 4), so the two do not act on the same object above one slice today. One scaler per slice and role, which would lift that limit, multiplies with the slice count: scaling slices up creates one scaler per role in each new slice, each needing a seeding rule. Whether those scalers may be driven independently is [Open Question 2](#open-questions).
+- **KEP-849 (`DisaggregatedSetRoleScaler`)**: A role scaler changes role replicas; DS `/scale` changes the number of slices. With an External role, both direct updates and DS `/scale` must still reject `spec.slices > 1` in the initial implementation. The future PerSlice mode introduces independent role targets; how new slices are seeded is [Open Question 2](#open-questions).
 - **Canary (`rolloutStrategy.canary`)**: A partial `Slices` canary forbids slice-count changes. The webhook enforces this on `/scale` too, so a scaler gets a clear rejection during the canary and can retry after it ends. A `Groups` canary does not restrict slice count.
 - **`maxConcurrentSlices`**: Unchanged. New slices start at the target revision and do not use a concurrency slot (KEP-846).
 - **KEP-893 (CompositePodGroup)**: KEP-893 creates one root CPG per slice and revision, so changing the slice count adds or removes whole roots and does not change any running `minGroupCount`.
@@ -177,7 +186,7 @@ A mutating path is not needed because a `Scale` carries only the replica count.
    - (a) Leader pods of group 0 of one role in every slice (`disaggregatedset.x-k8s.io/name=<ds>`, `disaggregatedset.x-k8s.io/role=<role>`, `leaderworkerset.sigs.k8s.io/worker-index=0`, `leaderworkerset.sigs.k8s.io/group-index=0`). One pod per slice, so the averaging is consistent. The role would be the first role in spec order, or a new optional `spec.scaleAnchorRole`. In Hash mode the `group-index` label holds the group key, not an ordinal, so there is no "group 0" to select and this needs another anchor.
    - (b) All leader pods of the set. Simple, but averages over groups, not slices, so Pods and Resource metrics give the wrong replica count. Users would have to use External or Object metrics.
    - (c) Leave `status.selector` empty and document External and Object metrics only. HPA then refuses Pods and Resource metrics.
-2. **Per-slice, per-role scalers.** [KEP-849][kep849] exposes one `DisaggregatedSetRoleScaler` per role. Exposing one per slice and role instead would let each slice be driven on its own, with the slice count as a second axis on top. Two things need settling before the two can share an object above one slice: whether those scalers may drift to different role ratios per slice, which brings back the degenerate slice case from #949 that the fixed-ratio invariant is there to prevent, and what a scaler in a newly added slice is seeded with (KEP-849 seeds a fresh role at 1). This KEP addresses neither. It exposes the slice count as a single integer on the `DisaggregatedSet`, and it works with static roles today.
+2. **Seeding new PerSlice targets.** When DS `/scale` adds a slice, what initial replica count should each new External role scaler receive before its autoscaler first writes to it? [KEP-849][kep849] seeds a new role at 1. Independent targets can yield different P:D ratios; the PerSlice implementation needs a seeding rule, not a change to the existing Global scaler.
 
 ### Test Plan
 
@@ -226,6 +235,7 @@ Beta:
 - 2026-12-02: Issue #1394 opened.
 - 2026-12-06: Provisional KEP drafted. Prototype on `40b8639` confirmed the `/scale` bypass and the webhook fix.
 - 2026-12-10: The slice budget is recorded as a follow-up rather than a blocker, and the per-slice, per-role scaler is added as Open Question 2.
+- 2026-12-13: Documented Global and PerSlice scaler identities and the write contract when a future budget owns the slice count.
 
 ## Drawbacks
 
@@ -233,7 +243,9 @@ A third scaling surface: per-slice role replicas in the spec, per-role scaling t
 
 ## Alternatives
 
-**Slice budget (#949).** `spec.sliceBudget` plus a per-role `budgetUsedPerReplica`, with the controller deriving the slice count from role replicas. It handles uneven role scaling better, but it is a larger API change and the budget unit is still open. It is a follow-up rather than a blocker, because `sliceCount` and `sliceBudget` are mutually exclusive: the subresource points at `spec.slices`, a field budget mode does not use, so a slice scaler is inert in budget mode, the same shape as today's "External + slices > 1" rejection. A budget could later change how the slice count is computed, and the `/scale` contract stays a single integer either way.
+**Slice budget (follow-up to [the packing proposal in #949](https://github.com/kubernetes-sigs/lws/pull/949#issuecomment-5185245774)).** In Global mode, a future allocator could combine each External role's set-wide replica target with a declared packing cost per role group to derive the slice count and distribute the role totals. Global scalers remain user inputs. The computed per-slice targets are controller-owned outputs: the allocator can reuse PerSlice reconciliation without exposing those targets as independent HPA inputs. The budget unit, balancing and rollout rules belong to that follow-up.
+
+While the budget owns the slice count, admission must **reject writes** to DS `/scale` with an error identifying the budget as the owner. Reporting success without changing the effective count would mislead the autoscaler. This rule is conditional on budget ownership, not on Global mode itself.
 
 **A separate scaler CRD for slices, like `DisaggregatedSetRoleScaler`.** KEP-849 needed a separate CRD because a `/scale` subresource cannot be parameterized by role. The slice count is a single integer on the `DisaggregatedSet` itself, so a separate object adds lifecycle and ownership work without adding anything.
 
