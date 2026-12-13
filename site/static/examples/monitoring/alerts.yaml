@@ -28,13 +28,24 @@ spec:
     - name: disaggregatedset
       rules:
         - alert: DisaggregatedSetBelowMinimumAvailable
-          expr: kube_disaggregatedset_status_condition{condition="MinimumReplicasAvailable", status="False"} == 1
+          expr: kube_disaggregatedset_role_available_replicas < kube_disaggregatedset_role_min_available_replicas
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: A DisaggregatedSet role is below its minimum available replicas.
-            description: "{{ $labels.namespace }}/{{ $labels.name }} has a role below its desired replicas minus maxUnavailable."
+            description: "{{ $labels.namespace }}/{{ $labels.name }} role {{ $labels.role }} has {{ $value }} available replicas, below its desired replicas minus maxUnavailable."
+        - alert: DisaggregatedSetSubRoleBelowMinimumAvailable
+          expr: |
+            kube_disaggregatedset_status_condition{condition="MinimumReplicasAvailable", status="False"} == 1
+            unless on (namespace, name)
+            (kube_disaggregatedset_role_available_replicas < kube_disaggregatedset_role_min_available_replicas)
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: A DisaggregatedSet sub-role is below its minimum available replicas.
+            description: "{{ $labels.namespace }}/{{ $labels.name }} has every role at or above its floor, but MinimumReplicasAvailable is False: a sub-role is below its own. Sub-role replicas are in status.roleStatuses[].subRoleStatuses."
         - alert: DisaggregatedSetProgressingTooLong
           expr: kube_disaggregatedset_status_condition{condition="Progressing", reason="RolloutInProgress", status="True"} == 1
           for: 1h

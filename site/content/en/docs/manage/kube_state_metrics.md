@@ -78,3 +78,10 @@ from a rollout or scaling that is still moving (`reason="RolloutInProgress"`).
 
 `DisaggregatedSetProgressingTooLong` leaves out a held canary and a role whose
 scaler target is unresolved (`reason="ReplicaTargetsUnresolved"`).
+
+`DisaggregatedSetBelowMinimumAvailable` compares each role's available replicas
+with its floor, so it names the role. While a role's targets are unresolved its
+floor series is absent, and the alert stays silent for that role. Sub-role
+replicas are not exported, so `DisaggregatedSetSubRoleBelowMinimumAvailable`
+fires on the `MinimumReplicasAvailable` condition only when no role is below
+its floor, which leaves a sub-role below its own.
