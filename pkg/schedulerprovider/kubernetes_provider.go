@@ -494,7 +494,9 @@ const (
 func updateMutablePodGroupFields(ctx context.Context, c client.Client, current, desired *schedulingv1beta1.PodGroup, minCount minCountPolicy) error {
 	currentOwner := metav1.GetControllerOf(current)
 	desiredOwner := metav1.GetControllerOf(desired)
-	ownerMatches := controllerReferencesEqual(currentOwner, desiredOwner)
+	if !controllerReferencesEqual(currentOwner, desiredOwner) {
+		return fmt.Errorf("%w: PodGroup %s/%s has controller owner %+v; expected %+v", ErrUnexpectedPodGroupOwner, current.Namespace, current.Name, currentOwner, desiredOwner)
+	}
 	currentSpec := current.Spec.DeepCopy()
 	desiredSpec := desired.Spec.DeepCopy()
 	if desiredSpec.PriorityClassName == "" {
@@ -521,7 +523,7 @@ func updateMutablePodGroupFields(ctx context.Context, c client.Client, current, 
 		}
 		currentSpec.SchedulingPolicy.Gang.MinCount = desiredSpec.SchedulingPolicy.Gang.MinCount
 	}
-	if !ownerMatches || !reflect.DeepEqual(currentSpec, desiredSpec) {
+	if !reflect.DeepEqual(currentSpec, desiredSpec) {
 		return fmt.Errorf("PodGroup %s/%s has immutable scheduling configuration drift", current.Namespace, current.Name)
 	}
 	if current.Labels == nil {
@@ -956,12 +958,16 @@ func (p *KubernetesProvider) podGroupsReadyForAdmittedLeader(ctx context.Context
 		return false
 	}
 	delegated := lws.Annotations[GroupTemplateNameAnnotation] != ""
+	desiredOwner := metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet"))
 	for _, group := range groups {
 		existing := &schedulingv1beta1.PodGroup{}
 		// PodGroups live in the namespace of the LWS and its Workload, as
 		// materialized by ensurePodGroups.
 		key := types.NamespacedName{Namespace: lws.Namespace, Name: group.name}
 		if err := p.client.Get(ctx, key, existing); err != nil || !existing.DeletionTimestamp.IsZero() {
+			return false
+		}
+		if !controllerReferencesEqual(metav1.GetControllerOf(existing), desiredOwner) {
 			return false
 		}
 		if group.gangMinCount != nil && existing.Spec.SchedulingPolicy.Gang != nil && !delegated &&

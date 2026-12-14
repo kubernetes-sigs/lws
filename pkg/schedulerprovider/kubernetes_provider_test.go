@@ -2283,3 +2283,122 @@ func TestKubernetesProviderCreatePodGroupIfNotExistsShortCircuitsAdmittedLeader(
 	assert.Equal(t, "revision-1", pg.Labels[leaderworkerset.RevisionKey])
 	assert.NotNil(t, workloadOwnerReference(pg))
 }
+
+func TestKubernetesProviderUnexpectedPodGroupOwner(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("updateMutablePodGroupFields wraps ErrUnexpectedPodGroupOwner without mutating current", func(t *testing.T) {
+		lws := testScheduledLWS()
+		desired := &schedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "group",
+				Namespace:       lws.Namespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet"))},
+			},
+			Spec: schedulingv1beta1.PodGroupSpec{
+				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 4},
+				},
+			},
+		}
+		for _, tc := range []struct {
+			name   string
+			owners []metav1.OwnerReference
+		}{
+			{name: "missing controller owner"},
+			{
+				name: "conflicting controller owner",
+				owners: []metav1.OwnerReference{{
+					APIVersion: leaderworkerset.GroupVersion.String(),
+					Kind:       "LeaderWorkerSet",
+					Name:       "other-lws",
+					UID:        types.UID("other-uid"),
+					Controller: ptr.To(true),
+				}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				current := desired.DeepCopy()
+				current.OwnerReferences = tc.owners
+				current.Spec.PriorityClassName = "different-class"
+				current.Spec.SchedulingPolicy.Gang.MinCount = 3
+
+				err := updateMutablePodGroupFields(ctx, newKubernetesFakeClientBuilder().Build(), current, desired, minCountUpdate)
+				require.ErrorIs(t, err, ErrUnexpectedPodGroupOwner)
+				assert.Equal(t, int32(3), current.Spec.SchedulingPolicy.Gang.MinCount, "current PodGroup must not be mutated on owner mismatch")
+			})
+		}
+	})
+
+	t.Run("CreatePodGroupIfNotExists wraps ErrUnexpectedPodGroupOwner for gated and admitted leaders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			gated bool
+		}{
+			{name: "gated leader", gated: true},
+			{name: "admitted leader", gated: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lws := testScheduledLWS()
+				fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+					Create: createWithGeneratedUID,
+				}).Build()
+				provider := NewKubernetesProvider(fakeClient)
+				require.NoError(t, provider.ReconcileScheduling(ctx, lws, 1, "revision-1"))
+
+				leader := ordinalLeaderPod(lws, "0")
+				leader.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: leaderworkerset.GroupReplacementSchedulingGate}}
+				require.NoError(t, provider.CreatePodGroupIfNotExists(ctx, lws, leader))
+
+				// Replace the controller owner on the existing PodGroup while keeping labels,
+				// minCount, and the non-controller Workload owner reference intact.
+				key := types.NamespacedName{Namespace: lws.Namespace, Name: KubernetesPodGroupName(lws, "0", "revision-1")}
+				pg := &schedulingv1beta1.PodGroup{}
+				require.NoError(t, fakeClient.Get(ctx, key, pg))
+				for i := range pg.OwnerReferences {
+					if ptr.Deref(pg.OwnerReferences[i].Controller, false) {
+						pg.OwnerReferences[i].UID = types.UID("foreign-lws-uid")
+					}
+				}
+				require.NoError(t, fakeClient.Update(ctx, pg))
+
+				if !tc.gated {
+					leader.Spec.SchedulingGates = nil
+				}
+				err := provider.CreatePodGroupIfNotExists(ctx, lws, leader)
+				require.ErrorIs(t, err, ErrUnexpectedPodGroupOwner)
+				assert.Equal(t, ReasonInvalidSchedulingConfiguration, ReconcileErrorReason(err))
+			})
+		}
+	})
+
+	t.Run("ReconcileScheduling wraps ErrUnexpectedPodGroupOwner in whole-LWS mode", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+			SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+				Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+			},
+		}
+		foreignPG := &schedulingv1beta1.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      KubernetesLWSGroupName(lws),
+				Namespace: lws.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: leaderworkerset.GroupVersion.String(),
+					Kind:       "LeaderWorkerSet",
+					Name:       "other-lws",
+					UID:        types.UID("other-uid"),
+					Controller: ptr.To(true),
+				}},
+			},
+		}
+		fakeClient := newKubernetesFakeClientBuilder().WithObjects(lws, foreignPG).WithInterceptorFuncs(interceptor.Funcs{
+			Create: createWithGeneratedUID,
+		}).Build()
+		provider := NewKubernetesProvider(fakeClient)
+
+		err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.ErrorIs(t, err, ErrUnexpectedPodGroupOwner)
+		assert.Equal(t, ReasonInvalidSchedulingConfiguration, ReconcileErrorReason(err))
+	})
+}
