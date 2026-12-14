@@ -51,7 +51,7 @@ func TestRolloutSettled(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := rolloutSettled(tc.states, 2, tc.stsMaxUnavailable); got != tc.want {
+			if got, _ := rolloutSettled(tc.states, 2, tc.stsMaxUnavailable); got != tc.want {
 				t.Errorf("rolloutSettled() = %t, want %t", got, tc.want)
 			}
 		})
@@ -135,12 +135,69 @@ func TestPlanRollingUpdateReportsStalledRollout(t *testing.T) {
 	}
 }
 
+// The partition already reached the user partition, but the Degraded group uses
+// the budget the StatefulSet needs to replace group 0.
+func TestPlanRollingUpdateReportsStallAtUserPartition(t *testing.T) {
+	degraded := func(lws *leaderworkerset.LeaderWorkerSet, index int) *corev1.Pod {
+		pod := lwsStatusLeaderPod(lws, index, "rev-2", true)
+		pod.Annotations = map[string]string{leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey: "true"}
+		return pod
+	}
+	cases := map[string]struct {
+		maxSurge, maxUnavailable, stsReplicas int32
+		group0Revision                        string
+		wantStalled                           bool
+	}{
+		"group 0 waits behind a Degraded group":         {maxUnavailable: 1, stsReplicas: 2, group0Revision: "rev-1", wantStalled: true},
+		"group 0 waits behind a Degraded surge group":   {maxSurge: 1, stsReplicas: 3, group0Revision: "rev-1", wantStalled: true},
+		"the StatefulSet can still replace group 0":     {maxUnavailable: 2, stsReplicas: 2, group0Revision: "rev-1"},
+		"every group at or above the partition updated": {maxUnavailable: 1, stsReplicas: 2, group0Revision: "rev-2"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			lws := stalledRolloutLWS(tc.maxSurge, tc.maxUnavailable)
+			lws.Spec.Replicas = ptr.To[int32](2)
+			groups := []client.Object{lwsStatusLeaderPod(lws, 0, tc.group0Revision, true)}
+			for i := 1; i < int(tc.stsReplicas)-1; i++ {
+				groups = append(groups, lwsStatusLeaderPod(lws, i, "rev-2", true))
+			}
+			groups = append(groups, degraded(lws, int(tc.stsReplicas)-1))
+			r, _ := lwsStatusNewReconciler(t, groups...)
+
+			sts := stalledRolloutLeaderSts(lws)
+			sts.Annotations[leaderworkerset.ReplicasAnnotationKey] = "2"
+			sts.Annotations[rolloutBaselineAnnotationKey] = "2"
+			sts.Spec.Replicas = ptr.To(tc.stsReplicas)
+			sts.Spec.UpdateStrategy.RollingUpdate.Partition = ptr.To[int32](0)
+			plan, err := r.planRollingUpdate(context.Background(), lws, sts, "rev-2", false)
+			if err != nil {
+				t.Fatalf("planRollingUpdate() error = %v", err)
+			}
+			if plan.partition != 0 || plan.replicas != tc.stsReplicas {
+				t.Errorf("partition, replicas = %d, %d, want 0, %d", plan.partition, plan.replicas, tc.stsReplicas)
+			}
+			if got := plan.stalled != ""; got != tc.wantStalled {
+				t.Errorf("stalled = %q, want stalled %t", plan.stalled, tc.wantStalled)
+			}
+			if !tc.wantStalled {
+				return
+			}
+			if _, _, err := r.updateConditions(context.Background(), lws, "rev-2", int(plan.replicas), plan.stalled); err != nil {
+				t.Fatal(err)
+			}
+			if c := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing)); c == nil || c.Status != metav1.ConditionFalse || c.Reason != RolloutStalled {
+				t.Errorf("Progressing = %#v, want False %s", c, RolloutStalled)
+			}
+		})
+	}
+}
+
 func TestUpdateConditionsReportsStalledRollout(t *testing.T) {
 	lws := stalledRolloutLWS(0, 1)
 	r, _ := lwsStatusNewReconciler(t, stalledRolloutGroups(lws, true, "rev-2")...)
 	recorder := events.NewFakeRecorder(20)
 	r.Record = recorder
-	message := "Rolling update cannot progress past partition 2: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable"
+	message := "Rolling update cannot progress at partition 2: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable"
 	for range 2 {
 		if _, _, err := r.updateConditions(context.Background(), lws, "rev-2", 4, message); err != nil {
 			t.Fatal(err)

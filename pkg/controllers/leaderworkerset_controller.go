@@ -1151,8 +1151,11 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 	if err != nil {
 		return rollingUpdatePlan{}, err
 	}
-	if rolloutActive && nextPartition == partition && partition > userPartition && targetReplicas == stsReplicas && rolloutSettled(states, partition, stsMaxUnavailable) {
-		stalled = fmt.Sprintf("Rolling update cannot progress past partition %d: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable", partition)
+	settled, staleReady := rolloutSettled(states, partition, stsMaxUnavailable)
+	// At the user partition the rollout is unfinished only while a group at or
+	// above it still runs an older revision.
+	if rolloutActive && nextPartition == partition && targetReplicas == stsReplicas && settled && (partition > userPartition || staleReady) {
+		stalled = fmt.Sprintf("Rolling update cannot progress at partition %d: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable", partition)
 	}
 	return rollingUpdatePlan{
 		partition: nextPartition,
@@ -1171,23 +1174,23 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 // pod controller tears down. A Ready group at or above the partition that
 // still runs an older revision waits for the StatefulSet controller, which
 // replaces it only while fewer than stsMaxUnavailable leaders are unavailable.
-func rolloutSettled(states []replicaState, partition, stsMaxUnavailable int32) bool {
+// staleReady reports whether such a group exists.
+func rolloutSettled(states []replicaState, partition, stsMaxUnavailable int32) (settled, staleReady bool) {
 	var degraded int32
-	staleReady := false
 	for idx, state := range states {
 		switch {
 		case state.degraded:
 			if int32(idx) >= partition && state.staleRevision {
-				return false
+				return false, staleReady
 			}
 			degraded++
 		case !state.ready:
-			return false
+			return false, staleReady
 		case int32(idx) >= partition && !state.updated:
 			staleReady = true
 		}
 	}
-	return !staleReady || degraded >= stsMaxUnavailable
+	return !staleReady || degraded >= stsMaxUnavailable, staleReady
 }
 
 func (r *LeaderWorkerSetReconciler) applyLeaderStatefulSet(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, partition, replicas int32, rolloutBaseline *int32, revisionKey string) error {
