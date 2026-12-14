@@ -22,7 +22,8 @@ import (
 
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	cache "k8s.io/client-go/tools/cache"
-	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	v1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
 
 // GenericInformer is type of SharedIndexInformer which will locate and delegate to other
@@ -51,8 +52,14 @@ func (f *genericInformer) Lister() cache.GenericLister {
 // TODO extend this to unknown resources with a client pool
 func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource) (GenericInformer, error) {
 	switch resource {
-	// Group=leaderworkerset.x-k8s.io, Version=v1
-	case v1.SchemeGroupVersion.WithResource("leaderworkersets"):
+	// Group=disaggregatedset.x-k8s.io, Version=v1
+	case v1.SchemeGroupVersion.WithResource("disaggregatedsets"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Disaggregatedset().V1().DisaggregatedSets().Informer()}, nil
+	case v1.SchemeGroupVersion.WithResource("disaggregatedsetrolescalers"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Disaggregatedset().V1().DisaggregatedSetRoleScalers().Informer()}, nil
+
+		// Group=leaderworkerset.x-k8s.io, Version=v1
+	case leaderworkersetv1.SchemeGroupVersion.WithResource("leaderworkersets"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Leaderworkerset().V1().LeaderWorkerSets().Informer()}, nil
 
 	}
