@@ -536,7 +536,7 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 		if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 			return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
 		}
-		r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonLWSDeleted,
+		r.Record.Eventf(disaggregatedSet, lws, corev1.EventTypeNormal, EventReasonLWSDeleted,
 			"Delete", "Deleted LWS %s for removed slice %d", lws.Name, sliceIdx)
 	}
 
@@ -747,7 +747,7 @@ func (r *DisaggregatedSetReconciler) cleanupDrainedLWS(
 			if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 				return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
 			}
-			r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonLWSDeleted,
+			r.Record.Eventf(disaggregatedSet, lws, corev1.EventTypeNormal, EventReasonLWSDeleted,
 				"Delete", "Deleted drained LWS %s", lws.Name)
 		}
 	}

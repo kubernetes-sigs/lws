@@ -5910,3 +5910,131 @@ func TestPodPendingReason(t *testing.T) {
 		}
 	}
 }
+
+type expectedLWSEvent struct {
+	reason, action, note, related string
+}
+
+// requireDistinctLWSEvents waits until every expected event was created on its
+// own (not folded into another event's EventSeries) with its LWS as Related.
+func requireDistinctLWSEvents(t *testing.T, sink *recordingEventSink, desc string, expected []expectedLWSEvent) {
+	t.Helper()
+	sink.waitFor(t, desc, func(created, _ []*eventsv1.Event) bool {
+		for _, want := range expected {
+			if findCreatedEvent(created, want.reason, want.action, want.note) == nil {
+				return false
+			}
+		}
+		return true
+	})
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, want := range expected {
+		ev := findCreatedEvent(sink.created, want.reason, want.action, want.note)
+		require.NotNil(t, ev.Related, "%s %q", want.reason, want.note)
+		assert.Equal(t, "LeaderWorkerSet", ev.Related.Kind)
+		assert.Equal(t, want.related, ev.Related.Name)
+	}
+}
+
+func TestScalingAndDeletionEventsNotDeduplicatedAcrossLWS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full reconcile preserves distinct scaling and drained deletion events per LWS", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0})
+		ds.Annotations = map[string]string{
+			disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion,
+		}
+		ds.Spec.Slices = ptr.To(int32(2))
+
+		createdAt := time.Now()
+		objects := []client.Object{ds}
+		var oldNames []string
+		for slice := range 2 {
+			for _, obj := range sliceRevisionLWSObjects(slice, "oldrev", [2]int32{2, 2}, [2]int32{2, 2}, [2]int32{2, 2}, createdAt) {
+				oldNames = append(oldNames, obj.GetName())
+				objects = append(objects, obj)
+			}
+		}
+		fakeClient := newTestClient(objects...)
+		reconciler := newTestReconciler(fakeClient)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		reconciler.Record = recorder
+
+		completed := false
+		for range 20 {
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, err)
+			simulateAllReady(fakeClient)
+			if result.RequeueAfter == 0 {
+				completed = true
+				break
+			}
+		}
+		require.True(t, completed, "rollout should complete for all slices")
+
+		var remaining leaderworkersetv1.LeaderWorkerSetList
+		require.NoError(t, fakeClient.List(t.Context(), &remaining, client.InNamespace(ds.Namespace)))
+		require.Len(t, remaining.Items, 4, "two roles x two slices on the target revision")
+
+		var expected []expectedLWSEvent
+		for _, lws := range remaining.Items {
+			expected = append(expected, expectedLWSEvent{EventReasonScalingUp, "Update", fmt.Sprintf("LWS %s from", lws.Name), lws.Name})
+		}
+		for _, name := range oldNames {
+			expected = append(expected,
+				expectedLWSEvent{EventReasonScalingDown, "Update", fmt.Sprintf("LWS %s from", name), name},
+				expectedLWSEvent{EventReasonLWSDeleted, "Delete", fmt.Sprintf("Deleted drained LWS %s", name), name},
+			)
+		}
+		requireDistinctLWSEvents(t, sink, "a distinct ScalingUp, ScalingDown and LWSDeleted event per LWS", expected)
+	})
+
+	t.Run("removed slice cleanup emits a distinct LWSDeleted event per LWS", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0})
+		createdAt := time.Now()
+		var objects []client.Object
+		var lwsList []*leaderworkersetv1.LeaderWorkerSet
+		for slice := range 3 {
+			for _, obj := range sliceRevisionLWSObjects(slice, "rev", [2]int32{2, 2}, [2]int32{2, 2}, [2]int32{2, 2}, createdAt) {
+				objects = append(objects, obj)
+				lwsList = append(lwsList, obj.(*leaderworkersetv1.LeaderWorkerSet))
+			}
+		}
+		fakeClient := newTestClient(objects...)
+		reconciler := newTestReconciler(fakeClient)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		reconciler.Record = recorder
+
+		require.NoError(t, reconciler.cleanupRemovedSlices(t.Context(), ds, lwsList, 1))
+
+		var expected []expectedLWSEvent
+		for _, lws := range lwsList[2:] {
+			expected = append(expected, expectedLWSEvent{EventReasonLWSDeleted, "Delete", fmt.Sprintf("Deleted LWS %s for removed slice", lws.Name), lws.Name})
+		}
+		requireDistinctLWSEvents(t, sink, "a distinct removed-slice LWSDeleted event per LWS", expected)
+	})
+
+	t.Run("initial replicas recovery emits a distinct InitialReplicasMissing event per LWS", func(t *testing.T) {
+		t.Parallel()
+		ds := newTestDisaggregatedSet()
+		prefill := buildTestLWS("test-0-hashA-prefill", testNamespace, testRolePrefill, "hashA").Replica(5).Obj()
+		decode := buildTestLWS("test-0-hashA-decode", testNamespace, testRoleDecode, "hashA").Replica(3).Obj()
+		fakeClient := newTestClient(prefill, decode)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		executor := &RollingUpdateExecutor{LWSManager: newTestLWSManager(fakeClient), Record: recorder}
+		old := disaggregatedsetutils.RevisionRolesList{{Revision: "hashA", Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{
+			testRolePrefill: prefill,
+			testRoleDecode:  decode,
+		}}}
+
+		require.NoError(t, executor.ensureOldInitialReplicas(t.Context(), ds, old))
+
+		requireDistinctLWSEvents(t, sink, "a distinct InitialReplicasMissing event per LWS", []expectedLWSEvent{
+			{EventReasonInitialReplicasMissing, "Recover", fmt.Sprintf("LWS %s has no valid", prefill.Name), prefill.Name},
+			{EventReasonInitialReplicasMissing, "Recover", fmt.Sprintf("LWS %s has no valid", decode.Name), decode.Name},
+		})
+	})
+}
