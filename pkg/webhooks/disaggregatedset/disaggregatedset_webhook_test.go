@@ -462,6 +462,26 @@ func TestRoleSchedulingChildAdmission(t *testing.T) {
 		scaled.Spec.Roles[0].Spec.Replicas = ptr.To[int32](3)
 		_, err = hook.ValidateUpdate(t.Context(), added, scaled)
 		require.NoError(t, err)
+
+		// Fields reconciled in place on the child do not create a new one.
+		rollout := added.DeepCopy()
+		rollout.Spec.Roles[0].Spec.RolloutStrategy = leaderworkerset.RolloutStrategy{
+			Type:                       leaderworkerset.RollingUpdateStrategyType,
+			RollingUpdateConfiguration: &leaderworkerset.RollingUpdateConfiguration{MaxSurge: intstr.FromInt32(1)},
+		}
+		_, err = hook.ValidateUpdate(t.Context(), added, rollout)
+		require.NoError(t, err)
+
+		replacement := added.DeepCopy()
+		replacement.Spec.Roles[0].Spec.GroupReplacementPolicy = leaderworkerset.GroupReplacementPostTermination
+		_, err = hook.ValidateUpdate(t.Context(), added, replacement)
+		require.NoError(t, err)
+
+		// A template change rolls out a new child, which the gate rejects.
+		resized := added.DeepCopy()
+		resized.Spec.Roles[0].Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
+		_, err = hook.ValidateUpdate(t.Context(), added, resized)
+		require.ErrorContains(t, err, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")
 	})
 }
 

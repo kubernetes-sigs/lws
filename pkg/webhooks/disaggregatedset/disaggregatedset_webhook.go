@@ -441,9 +441,11 @@ func (w *DisaggregatedSetWebhook) validateComputeDomainSupport(path *field.Path)
 
 // validateRoleScheduling runs the LeaderWorkerSet create checks for
 // spec.scheduling on each role, because the controller copies the role into
-// new child LeaderWorkerSets. Roles whose scheduling inputs are unchanged are
-// skipped, so that, as for a LeaderWorkerSet, existing roles stay updatable
-// after the feature gate or the scheduler provider is turned off.
+// new child LeaderWorkerSets. Roles whose revision inputs are unchanged get no
+// new child, since fields such as replicas, rolloutStrategy and
+// groupReplacementPolicy are reconciled in place, so they are skipped and, as
+// for a LeaderWorkerSet, stay updatable after the feature gate or the scheduler
+// provider is turned off.
 func (w *DisaggregatedSetWebhook) validateRoleScheduling(ctx context.Context, obj, oldObj *disaggv1.DisaggregatedSet) field.ErrorList {
 	oldRoles := make(map[string]*disaggv1.DisaggregatedRoleSpec)
 	if oldObj != nil {
@@ -457,11 +459,11 @@ func (w *DisaggregatedSetWebhook) validateRoleScheduling(ctx context.Context, ob
 		if role.Spec.Scheduling == nil {
 			continue
 		}
-		child := schedulingChild(obj, role)
-		if oldRole := oldRoles[role.Name]; oldRole != nil && apiequality.Semantic.DeepEqual(child, schedulingChild(obj, oldRole)) {
+		if oldRole := oldRoles[role.Name]; oldRole != nil &&
+			disaggregatedsetutils.ComputeRevision([]disaggv1.DisaggregatedRoleSpec{*role}) == disaggregatedsetutils.ComputeRevision([]disaggv1.DisaggregatedRoleSpec{*oldRole}) {
 			continue
 		}
-		allErrs = append(allErrs, webhooks.ValidateSchedulingOnCreate(ctx, field.NewPath("spec", "roles").Index(i), w.SchedulerProvider, w.RESTMapper, child)...)
+		allErrs = append(allErrs, webhooks.ValidateSchedulingOnCreate(ctx, field.NewPath("spec", "roles").Index(i), w.SchedulerProvider, w.RESTMapper, schedulingChild(obj, role))...)
 	}
 	return allErrs
 }
