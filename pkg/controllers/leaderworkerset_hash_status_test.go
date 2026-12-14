@@ -1025,6 +1025,18 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
 			},
 		},
+		{
+			name:               "old leader terminating after every new leader exists, the set is only Progressing",
+			deployRevision:     "rev-2",
+			observedGeneration: 3,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 4},
+			leaders: []leader{
+				{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-2"},
+				{revision: "rev-1", terminating: true},
+			},
+			revisionKey:    "rev-2",
+			wantConditions: []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
