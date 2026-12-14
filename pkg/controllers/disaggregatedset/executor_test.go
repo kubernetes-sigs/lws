@@ -5724,6 +5724,31 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 2})
 }
 
+// The retiring role has one Ready group of two, so its floor is already 1 with
+// maxUnavailable: 1. Rejection must still release capacity.
+func TestZeroTargetReleaseAtFloorOfOne(t *testing.T) {
+	createdAt := time.Now()
+	objects := revisionLWSObjects("old", [2]int32{2, 0}, [2]int32{1, 0}, [2]int32{2, 0}, createdAt)
+	objects = append(objects, revisionLWSObjects("new", [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
+	fakeClient := newTestClient(objects...)
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{0, 0}, [2]int{1, 1})
+
+	for range 3 {
+		reconcileExistingForTest(t, executor, ds, "new")
+		assertRevisionReplicas(t, fakeClient, "old", [2]int32{2, 0})
+		assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+	}
+	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
+
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	reconcileExistingForTest(t, executor, ds, "new")
+	assertRevisionReplicas(t, fakeClient, "old", [2]int32{0, 0})
+	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+	assert.Contains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
+}
+
 // Under Deferred scale-down an External sub-role keeps its target Spec while
 // old capacity overlaps it. Its rollout target is then 1 although the desired
 // count is 0, so maxUnavailable: 0 still protects the old Ready group.

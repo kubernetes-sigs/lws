@@ -1961,6 +1961,23 @@ func TestZeroTargetReleaseIsNonCumulative(t *testing.T) {
 	}
 }
 
+// A retiring role at a floor of 1 still gets the extra group when its own
+// maxUnavailable is already positive.
+func TestUnavailableFallbackRelaxesFloorOfOne(t *testing.T) {
+	state := rolloutState(RoleReplicaState{2, 0}, RoleReplicaState{2, 0}, RoleReplicaState{1, 0}, nil, nil,
+		RoleReplicaState{0, 1}, RoleReplicaState{0, 0}, RoleReplicaState{0, 2}, configs([]int{0, 0}, []int{1, 1}))
+	require.Equal(t, 1, snapshotForRolloutState(state).availabilityFloor(0))
+	require.Nil(t, ComputeNextStep(state), "slow startup keeps the old groups")
+
+	state.Target.UnschedulableRoles[1] = true
+	step := ComputeNextStep(state)
+	require.NotNil(t, step)
+	assert.Equal(t, UnavailableFallbackStep, step.Kind)
+	assert.Equal(t, RoleReplicaState{0, 0}, step.Past, "the uncounted group leaves with the one Ready group")
+	assert.Equal(t, RoleReplicaState{0, 1}, step.New)
+	require.NoError(t, validateUpdateStep(state, step))
+}
+
 // A drain removes the highest groups, so the planner assumes it may take a
 // Ready one. When it removes a group that was not counted Ready, no extra
 // availability was spent and the retry may spend it once. Committed Ready ends

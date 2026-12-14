@@ -282,21 +282,19 @@ func snapshotWithBootstrapSurge(snapshot rolloutSnapshot, phase, normalLimits Ro
 	return bootstrap, needed
 }
 
-// Persistent scheduler rejection may spend one extra unavailable replica, but
-// never lower a positive availability floor to zero. A retiring zero-target
-// role has no floor to protect, so a rejected peer may release one of its
-// groups to take the freed capacity. Both relaxations are non-cumulative: a
-// retry never grants a second group while the first replacement is pending.
+// Persistent scheduler rejection may spend one extra unavailable replica beyond
+// maxUnavailable, but never lower a positive availability floor to zero. Only a
+// retiring zero-target role may go from one to zero, when a peer is rejected and
+// may need its capacity. Both relaxations are non-cumulative: a retry never
+// grants a second group while the first replacement is pending.
 func snapshotWithUnavailableFallback(snapshot rolloutSnapshot, unschedulable []bool) rolloutSnapshot {
 	fallback := snapshot
 	fallback.Config = slices.Clone(snapshot.Config)
 	rejected := slices.Contains(unschedulable, true)
 	for i := range fallback.Config {
-		switch {
-		case snapshot.availabilityFloor(i) > 1:
+		floor := snapshot.availabilityFloor(i)
+		if floor > 1 || floor == 1 && rejected && snapshot.Target.DesiredReplicas[i] == 0 {
 			fallback.Config[i].MaxUnavailable++
-		case rejected && snapshot.Target.DesiredReplicas[i] == 0:
-			fallback.Config[i].MaxUnavailable = max(fallback.Config[i].MaxUnavailable, 1)
 		}
 	}
 	return fallback
