@@ -752,10 +752,10 @@ func (r *DisaggregatedSetReconciler) cleanupDrainedLWS(
 }
 
 func disaggregatedSetRequest(lws *leaderworkersetv1.LeaderWorkerSet) (ctrl.Request, bool) {
-	owner := metav1.GetControllerOf(lws)
-	if owner == nil || owner.Kind != "DisaggregatedSet" || owner.APIVersion != disaggregatedsetv1.GroupVersion.String() {
+	if !disaggregatedsetutils.IsOwnedByDisaggregatedSet(lws) {
 		return ctrl.Request{}, false
 	}
+	owner := metav1.GetControllerOf(lws)
 	return ctrl.Request{NamespacedName: client.ObjectKey{Namespace: lws.Namespace, Name: owner.Name}}, true
 }
 

@@ -2586,8 +2586,10 @@ func TestDisaggregatedSetRequest(t *testing.T) {
 		want bool
 	}{
 		{"owned", func(*metav1.OwnerReference) {}, true},
+		{"previous API version", func(o *metav1.OwnerReference) { o.APIVersion = disaggregatedsetv1.GroupVersion.Group + "/v1alpha1" }, true},
 		{"wrong kind", func(o *metav1.OwnerReference) { o.Kind = "Other" }, false},
 		{"wrong API", func(o *metav1.OwnerReference) { o.APIVersion = "other/v1" }, false},
+		{"malformed API", func(o *metav1.OwnerReference) { o.APIVersion = disaggregatedsetv1.GroupVersion.Group + "/v1/invalid" }, false},
 		{"not controller", func(o *metav1.OwnerReference) { o.Controller = ptr.To(false) }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
