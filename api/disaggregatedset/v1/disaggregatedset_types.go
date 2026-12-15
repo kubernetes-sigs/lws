@@ -22,6 +22,10 @@ import (
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
 
+// DisaggregatedSetControllerName is the reserved value for the managedBy field
+// for the built-in DisaggregatedSet controller.
+const DisaggregatedSetControllerName = "disaggregatedset.sigs.k8s.io/disaggregatedset-controller"
+
 const (
 	// RevisionHashVersion identifies the current revision hash algorithm, which
 	// covers all generated LeaderWorkerSet fields that require a rollout.
@@ -301,6 +305,23 @@ type DisaggregatedSetSpec struct {
 	// created, so changing it takes effect on the next rollout.
 	// +optional
 	PlacementPolicy *PlacementPolicy `json:"placementPolicy,omitempty"`
+
+	// managedBy is used to indicate the controller or entity that manages a
+	// DisaggregatedSet. The built-in DisaggregatedSet controller reconciles
+	// DisaggregatedSets which don't have this field at all or the field value
+	// is the reserved string `disaggregatedset.sigs.k8s.io/disaggregatedset-controller`,
+	// but skips reconciling DisaggregatedSets with a custom value for this
+	// field. A skipped DisaggregatedSet gets no LeaderWorkerSets, Services,
+	// DisaggregatedSetRoleScalers or ComputeDomains, and its status is left to
+	// the managing controller.
+	//
+	// The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+	// all characters before the first "/" must be a valid subdomain as defined
+	// by RFC 1123. All characters trailing the first "/" must be valid HTTP Path
+	// characters as defined by RFC 3986. The value cannot exceed 63 characters.
+	// This field is immutable.
+	// +optional
+	ManagedBy *string `json:"managedBy,omitempty"`
 }
 
 // CanaryDimension selects the unit used to divide a canary.

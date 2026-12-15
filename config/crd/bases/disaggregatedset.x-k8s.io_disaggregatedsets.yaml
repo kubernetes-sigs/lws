@@ -67,6 +67,23 @@ spec:
           spec:
             description: spec defines the desired state of DisaggregatedSet
             properties:
+              managedBy:
+                description: |-
+                  managedBy is used to indicate the controller or entity that manages a
+                  DisaggregatedSet. The built-in DisaggregatedSet controller reconciles
+                  DisaggregatedSets which don't have this field at all or the field value
+                  is the reserved string `disaggregatedset.sigs.k8s.io/disaggregatedset-controller`,
+                  but skips reconciling DisaggregatedSets with a custom value for this
+                  field. A skipped DisaggregatedSet gets no LeaderWorkerSets, Services,
+                  DisaggregatedSetRoleScalers or ComputeDomains, and its status is left to
+                  the managing controller.
+
+                  The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+                  all characters before the first "/" must be a valid subdomain as defined
+                  by RFC 1123. All characters trailing the first "/" must be valid HTTP Path
+                  characters as defined by RFC 3986. The value cannot exceed 63 characters.
+                  This field is immutable.
+                type: string
               placementPolicy:
                 description: |-
                   PlacementPolicy controls how a slice's roles are co-located and how the

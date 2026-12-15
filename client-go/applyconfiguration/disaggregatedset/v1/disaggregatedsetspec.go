@@ -47,6 +47,21 @@ type DisaggregatedSetSpecApplyConfiguration struct {
 	// LeaderWorkerSet pod templates. Placement is applied when a LeaderWorkerSet is
 	// created, so changing it takes effect on the next rollout.
 	PlacementPolicy *PlacementPolicyApplyConfiguration `json:"placementPolicy,omitempty"`
+	// managedBy is used to indicate the controller or entity that manages a
+	// DisaggregatedSet. The built-in DisaggregatedSet controller reconciles
+	// DisaggregatedSets which don't have this field at all or the field value
+	// is the reserved string `disaggregatedset.sigs.k8s.io/disaggregatedset-controller`,
+	// but skips reconciling DisaggregatedSets with a custom value for this
+	// field. A skipped DisaggregatedSet gets no LeaderWorkerSets, Services,
+	// DisaggregatedSetRoleScalers or ComputeDomains, and its status is left to
+	// the managing controller.
+	//
+	// The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+	// all characters before the first "/" must be a valid subdomain as defined
+	// by RFC 1123. All characters trailing the first "/" must be valid HTTP Path
+	// characters as defined by RFC 3986. The value cannot exceed 63 characters.
+	// This field is immutable.
+	ManagedBy *string `json:"managedBy,omitempty"`
 }
 
 // DisaggregatedSetSpecApplyConfiguration constructs a declarative configuration of the DisaggregatedSetSpec type for use with
@@ -97,5 +112,13 @@ func (b *DisaggregatedSetSpecApplyConfiguration) WithRolloutStrategy(value *Disa
 // If called multiple times, the PlacementPolicy field is set to the value of the last call.
 func (b *DisaggregatedSetSpecApplyConfiguration) WithPlacementPolicy(value *PlacementPolicyApplyConfiguration) *DisaggregatedSetSpecApplyConfiguration {
 	b.PlacementPolicy = value
+	return b
+}
+
+// WithManagedBy sets the ManagedBy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ManagedBy field is set to the value of the last call.
+func (b *DisaggregatedSetSpecApplyConfiguration) WithManagedBy(value string) *DisaggregatedSetSpecApplyConfiguration {
+	b.ManagedBy = &value
 	return b
 }

@@ -85,12 +85,37 @@ func (w *DisaggregatedSetWebhook) ValidateDelete(ctx context.Context, disagg *di
 	return nil, nil
 }
 
+// maxManagedByLength is the maximum length of spec.managedBy, matching
+// batch/v1 Job and JobSet.
+const maxManagedByLength = 63
+
+// validateManagedBy checks that spec.managedBy, when set, is a domain-prefixed
+// path of at most maxManagedByLength characters, and that it does not change
+// on update.
+func validateManagedBy(obj, oldObj *disaggv1.DisaggregatedSet) field.ErrorList {
+	fldPath := field.NewPath("spec", "managedBy")
+	var allErrs field.ErrorList
+	if oldObj != nil {
+		allErrs = append(allErrs, apivalidation.ValidateImmutableField(obj.Spec.ManagedBy, oldObj.Spec.ManagedBy, fldPath)...)
+	}
+	if obj.Spec.ManagedBy == nil {
+		return allErrs
+	}
+	manager := *obj.Spec.ManagedBy
+	allErrs = append(allErrs, utilvalidation.IsDomainPrefixedPath(fldPath, manager)...)
+	if len(manager) > maxManagedByLength {
+		allErrs = append(allErrs, field.TooLong(fldPath, manager, maxManagedByLength))
+	}
+	return allErrs
+}
+
 func (w *DisaggregatedSetWebhook) validate(obj, oldObj *disaggv1.DisaggregatedSet) (admission.Warnings, field.ErrorList) {
 	var allErrs field.ErrorList
 	var warnings admission.Warnings
 	rolesPath := field.NewPath("spec", "roles")
 	allErrs = append(allErrs, validateCanaryUpdate(obj, oldObj)...)
 	allErrs = append(allErrs, validateMaxConcurrentSlices(obj)...)
+	allErrs = append(allErrs, validateManagedBy(obj, oldObj)...)
 
 	// Roles are a map-style list; reordering must preserve legacy templates.
 	oldRoles := make(map[string]*disaggv1.DisaggregatedRoleSpec)
