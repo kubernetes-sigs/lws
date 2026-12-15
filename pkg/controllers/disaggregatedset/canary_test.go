@@ -123,7 +123,7 @@ func TestCanaryAfterDrainedSubRoleRemoval(t *testing.T) {
 	}
 }
 
-func TestCanaryRetainsRemovedSubRoleWhileWorkerIsLabeled(t *testing.T) {
+func TestCanaryRetainsRemovedSubRoleUntilDrainCompletes(t *testing.T) {
 	f := newSubRoleFixture(t, 0, "a")
 	s := f.observe()
 	setSubRoleJSON(s.LWS, subRoleReplicasAnnotation, map[string]int{"a": 1, "b": 0})
@@ -131,14 +131,20 @@ func TestCanaryRetainsRemovedSubRoleWhileWorkerIsLabeled(t *testing.T) {
 	rev := disaggutils.RevisionRoles{Revision: "old", Roles: map[string]*leaderv1.LeaderWorkerSet{"model": s.LWS}}
 	worker := s.Groups[0].Pods[1]
 	worker.Status.Phase = corev1.PodPending
-	worker.Labels[disaggv1.SubRoleLabelKey] = "b"
-	for _, want := range []bool{false, true} {
+	compatible := func() bool {
 		observed := rolloutReadiness{}
 		observeSubRoleReadiness(state, observed)
 		_, roles := collectDesiredAndOldRoles([]string{"model/a"}, disaggutils.RevisionRolesList{rev}, observed)
-		require.Equal(t, want, compatibleCanaryRevision(rev, roles.UnsortedList(), map[string]int{"model/a": 1}))
-		worker.Labels[disaggv1.SubRoleLabelKey] = "a"
+		return compatibleCanaryRevision(rev, roles.UnsortedList(), map[string]int{"model/a": 1})
 	}
+
+	worker.Labels[disaggv1.SubRoleLabelKey] = "b"
+	require.False(t, compatible(), "worker still carries the retired label")
+	setSubRoleJSON(s.LWS, subRolePlanAnnotation, subRolePlan{Counts: state.issued})
+	worker.Labels[disaggv1.SubRoleLabelKey] = "a"
+	require.False(t, compatible(), "worker relabeled but migration plan still pending")
+	delete(s.LWS.Annotations, subRolePlanAnnotation)
+	require.True(t, compatible(), "worker relabeled and migration plan cleared")
 }
 
 func canaryConfigs(surge, unavailable int, old RoleReplicaState) []RollingUpdateConfig {
