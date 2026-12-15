@@ -1757,3 +1757,71 @@ func TestValidateSubGroupPlacementPolicyRequiresSubGroups(t *testing.T) {
 		t.Fatalf("expected a None subgroup placement to be accepted without subGroupPolicy, got %v", err)
 	}
 }
+
+func TestValidateManagedBy(t *testing.T) {
+	tests := []struct {
+		name      string
+		managedBy *string
+		wantError string
+	}{
+		{name: "unset"},
+		{name: "built-in controller", managedBy: ptr.To(v1.LeaderWorkerSetControllerName)},
+		{name: "external controller", managedBy: ptr.To("kueue.x-k8s.io/multikueue")},
+		{name: "empty", managedBy: ptr.To(""), wantError: "spec.managedBy"},
+		{name: "not domain-prefixed", managedBy: ptr.To("multikueue"), wantError: "spec.managedBy"},
+		{name: "invalid domain", managedBy: ptr.To("Kueue_X/multikueue"), wantError: "spec.managedBy"},
+		{name: "too long", managedBy: ptr.To("kueue.x-k8s.io/" + strings.Repeat("a", 49)), wantError: "may not be more than 63 bytes"},
+		{name: "longest allowed", managedBy: ptr.To("kueue.x-k8s.io/" + strings.Repeat("a", 48))},
+	}
+	r := &LeaderWorkerSetWebhook{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+			lws.Spec.ManagedBy = tc.managedBy
+			_, err := r.ValidateCreate(context.Background(), lws)
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("unexpected validation error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantError, err)
+			}
+		})
+	}
+}
+
+func TestValidateUpdateManagedByImmutable(t *testing.T) {
+	external := ptr.To("kueue.x-k8s.io/multikueue")
+	tests := []struct {
+		name      string
+		old, new  *string
+		wantError bool
+	}{
+		{name: "unset stays unset"},
+		{name: "unchanged", old: external, new: ptr.To(*external)},
+		{name: "set after creation", new: external, wantError: true},
+		{name: "removed", old: external, wantError: true},
+		{name: "changed", old: external, new: ptr.To(v1.LeaderWorkerSetControllerName), wantError: true},
+	}
+	r := &LeaderWorkerSetWebhook{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldLws := wrappers.BuildLeaderWorkerSet("default").Obj()
+			oldLws.Spec.ManagedBy = tc.old
+			newLws := oldLws.DeepCopy()
+			newLws.Spec.ManagedBy = tc.new
+			_, err := r.ValidateUpdate(context.Background(), oldLws, newLws)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "spec.managedBy") || !strings.Contains(err.Error(), "immutable") {
+					t.Fatalf("expected an immutable spec.managedBy error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+		})
+	}
+}

@@ -357,6 +357,24 @@ recreated, or when the LeaderWorkerSet is deleted.
 This field is immutable.</p>
 </td>
 </tr>
+<tr><td><code>managedBy</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>managedBy is used to indicate the controller or entity that manages a
+LeaderWorkerSet. The built-in LeaderWorkerSet controller reconciles
+LeaderWorkerSets which don't have this field at all or the field value
+is the reserved string <code>leaderworkerset.sigs.k8s.io/lws-controller</code>,
+but skips reconciling LeaderWorkerSets with a custom value for this
+field. A skipped LeaderWorkerSet gets no StatefulSets, Deployments,
+Services or pods, and its status is left to the managing controller.</p>
+<p>The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+all characters before the first &quot;/&quot; must be a valid subdomain as defined
+by RFC 1123. All characters trailing the first &quot;/&quot; must be valid HTTP Path
+characters as defined by RFC 3986. The value cannot exceed 63 characters.
+This field is immutable.</p>
+</td>
+</tr>
 </tbody>
 </table>
 
