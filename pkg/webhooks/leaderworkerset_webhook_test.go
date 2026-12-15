@@ -1434,9 +1434,11 @@ func TestValidateUpdateVolumeClaimTemplates(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			// An empty selector selects the same volumes as an omitted one.
-			name:   "empty selector set",
-			mutate: func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.Selector = &metav1.LabelSelector{} },
+			// An empty selector is copied as is and blocks dynamic
+			// provisioning, so adding one is a change.
+			name:    "empty selector set",
+			mutate:  func(lws *v1.LeaderWorkerSet) { templates(lws)[0].Spec.Selector = &metav1.LabelSelector{} },
+			wantErr: true,
 		},
 		{
 			name:    "volumeAttributesClassName set",
@@ -1625,6 +1627,59 @@ func TestValidateUpdateVolumeClaimTemplatesMatchesLeaderStatefulSet(t *testing.T
 }
 
 // testClaim returns a ReadWriteOnce claim template requesting storage.
+func TestValidateVolumeClaimTemplateDataSources(t *testing.T) {
+	snapshot := func(name string) *corev1.TypedLocalObjectReference {
+		return &corev1.TypedLocalObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: name}
+	}
+	snapshotRef := func(name string) *corev1.TypedObjectReference {
+		return &corev1.TypedObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: name}
+	}
+	tests := []struct {
+		name    string
+		ds      *corev1.TypedLocalObjectReference
+		ref     *corev1.TypedObjectReference
+		wantErr bool
+	}{
+		{name: "neither set"},
+		{name: "only dataSource", ds: snapshot("a")},
+		{name: "only dataSourceRef", ref: snapshotRef("a")},
+		{name: "matching", ds: snapshot("a"), ref: snapshotRef("a")},
+		{name: "different names", ds: snapshot("a"), ref: snapshotRef("b"), wantErr: true},
+		{
+			name:    "different kinds",
+			ds:      &corev1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: "a"},
+			ref:     snapshotRef("a"),
+			wantErr: true,
+		},
+		{
+			name: "dataSourceRef namespace with dataSource",
+			ds:   snapshot("a"),
+			ref: func() *corev1.TypedObjectReference {
+				r := snapshotRef("a")
+				r.Namespace = ptr.To("other")
+				return r
+			}(),
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := testClaim("weights", "1Gi")
+			claim.Spec.DataSource, claim.Spec.DataSourceRef = tc.ds, tc.ref
+			lws := wrappers.BuildLeaderWorkerSet("default").VolumeClaimTemplates([]corev1.PersistentVolumeClaim{claim}).Obj()
+			webhook := &LeaderWorkerSetWebhook{}
+			_, err := webhook.ValidateCreate(context.Background(), lws)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("ValidateCreate() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			// An object stored by an earlier release stays updatable.
+			if _, err := webhook.ValidateUpdate(context.Background(), lws.DeepCopy(), lws); err != nil {
+				t.Fatalf("ValidateUpdate() of unchanged templates error = %v", err)
+			}
+		})
+	}
+}
+
 func testClaim(name, storage string) corev1.PersistentVolumeClaim {
 	return corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name},

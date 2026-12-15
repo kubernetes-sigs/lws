@@ -139,8 +139,11 @@ func pvcApplyConfigurations(namespace string, templates []corev1.PersistentVolum
 	return pvcApplyConfiguration
 }
 
+// labelSelectorApplyConfiguration keeps an explicitly empty selector: unlike
+// an omitted one it blocks dynamic provisioning (the CSI external-provisioner
+// rejects any non-nil selector), so the two must not be conflated.
 func labelSelectorApplyConfiguration(selector *metav1.LabelSelector) *metaapplyv1.LabelSelectorApplyConfiguration {
-	if selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
+	if selector == nil {
 		return nil
 	}
 	config := metaapplyv1.LabelSelector()

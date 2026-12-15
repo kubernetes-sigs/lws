@@ -316,6 +316,29 @@ func TestGetPVCApplyConfiguration(t *testing.T) {
 	}
 }
 
+func TestGetPVCApplyConfigurationKeepsEmptySelector(t *testing.T) {
+	claim := corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "weights"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Selector:    &metav1.LabelSelector{},
+		},
+	}
+	lws := &leaderworkerset.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{Name: "lws", Namespace: "default"}}
+	lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{claim}
+	got := GetPVCApplyConfiguration(lws)
+	if len(got) != 1 || got[0].Spec == nil || got[0].Spec.Selector == nil {
+		t.Fatalf("explicitly empty selector was dropped: %+v", got)
+	}
+	if diff := cmp.Diff(metaapplyv1.LabelSelector(), got[0].Spec.Selector); diff != "" {
+		t.Errorf("unexpected selector (-want +got):\n%s", diff)
+	}
+	lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates[0].Spec.Selector = nil
+	if got := GetPVCApplyConfiguration(lws); got[0].Spec.Selector != nil {
+		t.Errorf("omitted selector became %+v", got[0].Spec.Selector)
+	}
+}
+
 // fullClaim returns a claim template that sets every field copied to the
 // StatefulSets, including the ones earlier releases left out.
 func fullClaim() corev1.PersistentVolumeClaim {
