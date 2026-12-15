@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -48,6 +49,8 @@ const (
 	EventReasonScalingDown            = "ScalingDown"
 	EventReasonBootstrapSurge         = "BootstrapSurge"
 	EventReasonAvailabilityFallback   = "AvailabilityFallback"
+	EventReasonZeroTargetRelease      = "ZeroTargetRelease"
+	EventReasonReplacementPending     = "ReplacementPending"
 	EventReasonRevisionDrainBlocked   = "RevisionDrainBlocked"
 	EventReasonCanaryHeld             = "CanaryHeld"
 	EventReasonInitialReplicasMissing = "InitialReplicasMissing"
@@ -58,6 +61,9 @@ const (
 	EventReasonUnexpectedComputeDomainOwner = "UnexpectedComputeDomainOwner"
 	unschedulablePodGracePeriod             = time.Minute
 	idleRolloutRetry                        = 10 * time.Second
+	// Bounds the memory of reported pending replacements, not supported Pods.
+	maxReportedReplacements = 4096
+	reportedReplacementTTL  = 24 * time.Hour
 )
 
 type RollingUpdateExecutor struct {
@@ -70,6 +76,8 @@ type RollingUpdateExecutor struct {
 	canaryMessage             string
 	canaryMessageBlocking     bool
 	prefetchedReadiness       cachedReadiness
+	// Pending replacements already reported, shared across reconciles.
+	reportedReplacements *utilcache.LRUExpireCache
 }
 
 // A later slice may defer demand or retain a singleton pair, but that must not
@@ -299,6 +307,11 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 	selectedRevision, selectedState, selectedStep, err := executor.selectNextRolloutStep(ctx, candidates, oldRevisions, targetRevision, inputs)
 	if err != nil {
 		return ctrl.Result{}, false, err
+	}
+	if selectedStep == nil {
+		if err := executor.reportPendingReplacements(ctx, disaggregatedSet, slice, targetRevision, inputs); err != nil {
+			return ctrl.Result{}, false, err
+		}
 	}
 	if selectedStep == nil && inputs.proportionalCanary {
 		// No step can also mean groups are still starting. The status records
@@ -532,6 +545,16 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		return executor.scaleRevision(ctx, disaggregatedSet, selectedRevision, inputs.allRoleNames, selectedStep.Past, scaleDown)
 	}
 	growFirst := slices.ContainsFunc(inputs.allRoleNames, func(name string) bool { return strings.Contains(name, "/") })
+	// Record the release before any drain write. A drain that fails after
+	// releasing an earlier role is retried without that role in the step.
+	// Record a zero-target release before any drain write. A drain that fails
+	// after releasing an earlier role is retried without that role in the step.
+	if selectedStep.Kind == UnavailableFallbackStep {
+		if roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {
+			log.Info("Releasing a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
+			executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Releasing one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and a scheduler-unschedulable peer cannot otherwise progress", roles, selectedRevision.Revision, slice)
+		}
+	}
 	if !growFirst {
 		if err := drain(); err != nil {
 			return err
@@ -556,9 +579,10 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		}
 	}
 	if selectedStep.Kind == UnavailableFallbackStep {
-		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		if roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {
+			log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
+			executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		}
 	}
 	return nil
 }
@@ -609,6 +633,106 @@ func podIsPersistentlyUnschedulable(pod *corev1.Pod, now time.Time) bool {
 		condition.Reason == corev1.PodReasonUnschedulable &&
 		!condition.LastTransitionTime.IsZero() &&
 		!condition.LastTransitionTime.Add(unschedulablePodGracePeriod).After(now)
+}
+
+// Pending reasons that never authorize the availability fallback.
+const (
+	replacementGated   = "held by scheduling gates"
+	replacementPending = "Pending without a scheduling result"
+)
+
+// pendingReplacement is a target Pod that has stayed Pending for the grace
+// period without a scheduler rejection. Only rejection relaxes availability,
+// so a blocked rollout cannot recover from this on its own.
+type pendingReplacement struct {
+	role, pod, reason string
+	uid               string
+}
+
+// podPendingReason reports a Pending Pod that the scheduler has not rejected:
+// one held by scheduling gates, such as Kueue admission, or one that has no
+// scheduling result. A rejected, bound or recently created Pod is not reported.
+func podPendingReason(pod *corev1.Pod, now time.Time) (string, bool) {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodPending || pod.Spec.NodeName != "" {
+		return "", false
+	}
+	since, reason := pod.CreationTimestamp, replacementPending
+	_, condition := podutils.GetPodCondition(&pod.Status, corev1.PodScheduled)
+	switch {
+	case len(pod.Spec.SchedulingGates) > 0 || condition != nil && condition.Reason == corev1.PodReasonSchedulingGated:
+		reason = replacementGated
+		if condition != nil && condition.Reason == corev1.PodReasonSchedulingGated {
+			since = condition.LastTransitionTime
+		}
+	case condition != nil:
+		return "", false
+	}
+	return reason, !since.IsZero() && !since.Add(unschedulablePodGracePeriod).After(now)
+}
+
+// targetPendingReplacements finds, per target role with unready groups, the
+// first Pod that podPendingReason reports.
+func (executor *RollingUpdateExecutor) targetPendingReplacements(
+	ctx context.Context,
+	target disaggregatedsetutils.RevisionRoles,
+	roleNames []string,
+	readiness rolloutReadiness,
+) ([]pendingReplacement, error) {
+	var pending []pendingReplacement
+	now := time.Now()
+	for _, roleName := range roleNames {
+		parent, child := roleParts(roleName)
+		lws := target.Roles[parent]
+		if lws == nil {
+			continue
+		}
+		if observed := readiness.role(target, roleName); observed.spec <= observed.committed {
+			continue
+		}
+		pods, err := executor.LWSManager.listPods(ctx, lws)
+		if err != nil {
+			return nil, err
+		}
+		for j := range pods {
+			if child != "" && pods[j].Labels[disaggregatedsetv1.SubRoleLabelKey] != child {
+				continue
+			}
+			if reason, ok := podPendingReason(&pods[j], now); ok {
+				pending = append(pending, pendingReplacement{role: roleName, pod: pods[j].Name, reason: reason, uid: string(pods[j].UID)})
+				break
+			}
+		}
+	}
+	return pending, nil
+}
+
+// reportPendingReplacements records one Warning per pending replacement while
+// the rollout has no step, instead of leaving only RevisionDrainBlocked.
+func (executor *RollingUpdateExecutor) reportPendingReplacements(
+	ctx context.Context,
+	disaggregatedSet *disaggregatedsetv1.DisaggregatedSet,
+	slice int,
+	targetRevision disaggregatedsetutils.RevisionRoles,
+	inputs rolloutInputs,
+) error {
+	pending, err := executor.targetPendingReplacements(ctx, targetRevision, inputs.allRoleNames, inputs.readiness)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if executor.reportedReplacements == nil {
+		executor.reportedReplacements = utilcache.NewLRUExpireCache(maxReportedReplacements)
+	}
+	log := logf.FromContext(ctx)
+	for _, replacement := range pending {
+		key := fmt.Sprintf("%s/%d/%s/%s/%s", disaggregatedSet.UID, slice, replacement.role, replacement.uid, replacement.reason)
+		if _, reported := executor.reportedReplacements.Get(key); reported {
+			continue
+		}
+		executor.reportedReplacements.Add(key, struct{}{}, reportedReplacementTTL)
+		log.Info("Rolling update is blocked by a pending replacement", "slice", slice, "role", replacement.role, "pod", replacement.pod, "reason", replacement.reason)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated([]string{replacement.role}, targetRevision), corev1.EventTypeWarning, EventReasonReplacementPending, "Wait", "Rolling update for slice %d is blocked: Pod %s of target role %s has been %s for over %s. Only a scheduler rejection relaxes availability, so old capacity is kept until the Pod is scheduled", slice, replacement.pod, replacement.role, replacement.reason, unschedulablePodGracePeriod)
+	}
+	return nil
 }
 
 // --- Helpers ---
@@ -1138,14 +1262,14 @@ func (plan rolloutPlan) boundsForStep(step *UpdateStep) (rolloutSnapshot, RoleRe
 		return bootstrap, hardNewReplicaLimits(bootstrap), nil
 	}
 	if plan.bootstrapStep() != nil {
-		return snapshot, nil, fmt.Errorf("availability fallback used while bootstrap surge is available")
+		return snapshot, nil, fmt.Errorf("availability relaxed while bootstrap surge is available")
 	}
-	fallback := snapshotWithUnavailableFallback(snapshot)
+	fallback := snapshotWithUnavailableFallback(snapshot, snapshot.Target.UnschedulableRoles)
 	if !slices.Equal(step.Past, furthestOldTargets(fallback)) || !slices.Equal(step.New, snapshot.Target.SpecReplicas) {
 		return snapshot, nil, fmt.Errorf("availability fallback does not match the bounded planner target")
 	}
-	if !drainsOverSurgeUnschedulableRole(fallback, step.Past, snapshot.Target.UnschedulableRoles) {
-		return snapshot, nil, fmt.Errorf("availability fallback does not release excess surge for an unschedulable target role")
+	if !authorizesUnavailableFallback(snapshot, step.Past, snapshot.Target.UnschedulableRoles) {
+		return snapshot, nil, fmt.Errorf("availability fallback does not serve a scheduler-unschedulable target role")
 	}
 	return fallback, limits, nil
 }
@@ -1190,6 +1314,16 @@ func bootstrapSurgeRoleNames(roleNames []string, state RolloutState, step *Updat
 	roles := make([]string, 0, len(roleNames))
 	for i, name := range roleNames {
 		if step.New[i] > min(normalLimits[i], phaseTargets[i]) {
+			roles = append(roles, name)
+		}
+	}
+	return roles
+}
+
+func zeroTargetReleaseRoleNames(roleNames []string, state RolloutState, step *UpdateStep) []string {
+	roles := make([]string, 0, len(roleNames))
+	for i, name := range roleNames {
+		if state.Target.DesiredReplicas[i] == 0 && step.Past[i] < state.ActiveOld.SpecReplicas[i] {
 			roles = append(roles, name)
 		}
 	}
