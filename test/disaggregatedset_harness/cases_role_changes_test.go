@@ -13,7 +13,7 @@ func TestRoleChangeHoldProtectsOriginalRoleSet(t *testing.T) {
 		name, held  string
 		old, target Targets
 	}{
-		{"split", "decode", Targets{"aggregate": 2}, pair(2, 2)},
+		{"split", "decode", Targets{"aggregate": 8}, pair(3, 5)},
 		{"add", "encode", pair(2, 2), Targets{"encode": 2, "prefill": 2, "decode": 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -37,14 +37,14 @@ func TestRoleChangeHoldProtectsOriginalRoleSet(t *testing.T) {
 			require.NoError(t, check(counts()))
 			if tc.name == "split" {
 				allowed := counts()
-				allowed["A"]["aggregate"] = Counts{1, 1, 1}
+				allowed["A"]["aggregate"] = Counts{7, 7, 7}
 				require.NoError(t, check(allowed))
 			}
-			for role := range tc.old {
+			for role, desired := range tc.old {
 				bad := counts()
-				n := 0
-				if _, retained := tc.target[role]; retained {
-					n = 1
+				n := desired - 1
+				if _, retained := tc.target[role]; !retained {
+					n--
 				}
 				bad["A"][role] = Counts{n, n, n}
 				require.ErrorContains(t, check(bad), "Incomplete B drained old "+role)
@@ -53,7 +53,8 @@ func TestRoleChangeHoldProtectsOriginalRoleSet(t *testing.T) {
 			bad["B"][tc.held] = Counts{1, 1, 1}
 			require.ErrorContains(t, check(bad), "Held role became Ready")
 			bad = counts()
-			bad["B"][tc.held] = Counts{5, 0, 5}
+			excess := tc.target[tc.held] + 3
+			bad["B"][tc.held] = Counts{excess, 0, excess}
 			require.ErrorContains(t, check(bad), "surge ceiling")
 		})
 	}

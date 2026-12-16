@@ -86,7 +86,7 @@ outage covers integer and percentage budgets.
 | `scale-up` | During a mixed rollout, 4→6 per role. Grow the target; retain needed Ready and loading capacity. | 2 |
 | `scale-down` | During a mixed rollout, 4→2 per role. Deferred versus Immediate with safe old drains. | 4 |
 | `autoscaler-handoff` | Static→External with 3 Prefill/2 Decode two-Pod groups; 15-second delayed scaler write, then `/scale` 3→4→2. Original Pod UIDs must survive the handoff. | 2 |
-| `role-split` | One aggregate role → Prefill/Decode; keep one of two old groups Ready while Decode loads, then drain it completely. | 2 |
+| `role-split` | 8 Aggregate → 3 Prefill/5 Decode Pods; keep seven old groups Ready while Decode loads, then drain it completely. | 2 |
 | `role-add` | Prefill/Decode → Encode/Prefill/Decode; hold Encode, preserve A, then complete all three roles. | 2 |
 | `rename` | Rename both roles at 2/2 under tight capacity; share released slots. | 2 |
 | `rename-outage` | Rename at 2/3 with zero surge and 100% unavailable; explicit full downtime, then independent readiness release. | 2 |
@@ -270,8 +270,9 @@ emergency restoration and evidence schema. They do not replace a live kind run.
 ```
 
 Both cases replace `spec.roles` in one API patch and use ordinary rollouts with
-Static scaling, one slice, two groups per role, `maxSurge=2`, and
-`maxUnavailable=0`. The split case covers removal as well as addition: a removed
+Static scaling, one slice, one Pod per group, `maxSurge=2`, and
+`maxUnavailable=0`. The split starts with 8 Aggregate Pods and ends with
+3 Prefill + 5 Decode Pods; the add case uses two Pods per role. The split case covers removal as well as addition: a removed
 role receives at least one unavailable group of allowance. The add case retains
 the existing roles' zero-unavailability floors while Encode stays unready.
 Both wait for exact final Ready counts and disappearance of all old Pods.

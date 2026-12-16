@@ -42,7 +42,7 @@ var Definitions = []Definition{
 	{"scale-up", "raise demand during unequal rollout progress; 4→6", false},
 	{"scale-down", "lower demand; preserve needed loading groups; 4→2, both policies", false},
 	{"autoscaler-handoff", "Static→External without draining; 3P/2D, then /scale P 3→4→2", false},
-	{"role-split", "one aggregate role → Prefill/Decode; hold Decode and preserve A", false},
+	{"role-split", "8 Aggregate → 3 Prefill/5 Decode Pods; hold Decode and preserve 7 Ready Aggregate", false},
 	{"role-add", "Prefill/Decode → Encode/Prefill/Decode; hold Encode and preserve A", false},
 	{"rename", "renamed roles share released slots; 2P/2D, surge 0, unavailable 1", false},
 	{"rename-outage", "full-downtime rename; 2P/3D, surge 0, unavailable 100%", false},

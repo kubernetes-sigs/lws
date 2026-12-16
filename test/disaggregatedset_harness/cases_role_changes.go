@@ -15,8 +15,8 @@ func roleChangeSpecs(identity, version string, targets Targets, ready bool) []an
 }
 
 func roleSplit(l *Lab) {
-	roleChange(l, Targets{"aggregate": 2}, pair(2, 2), "decode",
-		"Replace one aggregate role with Prefill and Decode.")
+	roleChange(l, Targets{"aggregate": 8}, pair(3, 5), "decode",
+		"Replace one aggregate role (8 Pods) with 3 Prefill and 5 Decode Pods.")
 }
 
 func roleAdd(l *Lab) {
@@ -27,7 +27,7 @@ func roleAdd(l *Lab) {
 func roleChange(l *Lab, old, target Targets, heldRole, title string) {
 	l.Checkpoint("Start with the original role set.", "Create A with "+describe(old)+"; every group becomes Ready. maxSurge=2, maxUnavailable=0.")
 	if _, removed := old["aggregate"]; removed {
-		l.Note("The removed aggregate role receives a minimum one-group unavailability allowance: one of its two groups may drain before B is Ready.")
+		l.Note("The removed aggregate role receives a minimum one-group unavailability allowance: one old group may drain before B is Ready; the remaining groups must stay Ready.")
 	}
 	l.createSet(roleChangeSpecs(l.Case.Identity, "A", old, true))
 	l.Converge("A", old, 0)
