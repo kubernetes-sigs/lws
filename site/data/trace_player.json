@@ -343,12 +343,12 @@
     "scenarios": [
       {
         "id": "role-split--Ordinal--Deferred",
-        "title": "1 → 2 roles: Aggregate → Prefill + Decode · Ordinal · Deferred",
+        "title": "1 → 2 roles: 8 Aggregate → 3 Prefill + 5 Decode · Ordinal · Deferred",
         "source": "/trace-player/scenarios/role-changes/role-split--Ordinal--Deferred.json.gz"
       },
       {
         "id": "role-split--Hash--Deferred",
-        "title": "1 → 2 roles: Aggregate → Prefill + Decode · Hash · Deferred",
+        "title": "1 → 2 roles: 8 Aggregate → 3 Prefill + 5 Decode · Hash · Deferred",
         "source": "/trace-player/scenarios/role-changes/role-split--Hash--Deferred.json.gz"
       },
       {

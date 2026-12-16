@@ -7,10 +7,10 @@ import {buildRoleChangeTimeline} from './role-change-presentation.mjs';
 import {parseDrawing} from '../assets/js/animation-player.ts';
 
 function scenario() {
-  const aggregate = {name: 'aggregate', desired: 2, revisions: []};
+  const aggregate = {name: 'aggregate', desired: 8, revisions: []};
   return {id: 'role-split--Ordinal--Deferred', frames: [
     {elapsed: 0, roles: [aggregate]},
-    {elapsed: 1, roles: [{...aggregate, desired: null}, {name: 'prefill', desired: 2, revisions: []}, {name: 'decode', desired: 2, revisions: []}]},
+    {elapsed: 1, roles: [{...aggregate, desired: null}, {name: 'prefill', desired: 3, revisions: []}, {name: 'decode', desired: 5, revisions: []}]},
   ], steps: [{id: 'create', title: 'Start with the original role set.', frame_indices: [0]},
     {id: 'split', title: 'Replace one aggregate role with Prefill and Decode.', frame_indices: [1]}], outcome: {passed: true}};
 }
@@ -20,7 +20,7 @@ test('changing requested roles retains the old role observations and all frames'
   const observed = timeline.moments.filter(m => !m.noNewObservation);
   assert.deepEqual(observed.map(m => m.frameIndex), [0, 1]);
   assert.match(observed[0].card.lines[0], /aggregate/);
-  assert.match(observed[1].card.lines[0], /prefill \+ decode/);
+  assert.match(observed[1].card.lines[0], /prefill=3 \+ decode=5/);
   assert.doesNotMatch(observed[1].card.lines[0], /aggregate/);
   assert.equal(observed[1].frame.roles[0].name, 'aggregate', 'Removed roles remain in the observed board');
   assert.equal(observed[1].frame.roles[0].desired, null, 'Unknown/removed targets must not become invented zeroes');
@@ -68,12 +68,16 @@ test('bundled role transitions cover both identities and retain complete observe
     assert.deepEqual(targets.map(r => r.name).sort(), entry.id.startsWith('role-split') ? ['decode', 'prefill'] : ['decode', 'encode', 'prefill']);
     for (const role of targets) {
       const b = role.revisions.find(r => r.name === 'B');
-      assert.equal(b.requested, 2); assert.equal(b.ready, 2);
+      const desired = entry.id.startsWith('role-split') ? {prefill: 3, decode: 5}[role.name] : 2;
+      assert.equal(role.desired, desired);
+      assert.equal(b.requested, desired); assert.equal(b.ready, desired);
     }
     for (const role of drawing.source.finalRoles) for (const rev of role.revisions) {
       if (rev.name !== 'B') assert.equal(rev.pods.length, 0, 'Final observation must have no old Pods');
     }
-    assert.match(drawing.frames.map(f => f.caption).join('\n'), /Requested roles:/);
+    const captions = drawing.frames.map(f => f.caption).join('\n');
+    assert.match(captions, /Requested roles:/);
+    if (entry.id.startsWith('role-split')) assert.match(captions, /Requested roles: aggregate=8\./);
     assert.match(drawing.primitives.filter(p => p.type === 'text').map(p => p.text).join('\n'), entry.id.startsWith('role-split') ? /aggregate/ : /encode/);
   }
 });

@@ -82,11 +82,12 @@ before deterministic gzip compression; timing and inspection order are unchanged
 ## Role-count transitions
 
 The **Role Changes** tab adds four recordings captured on December 16, 2026,
-at `43a6af3` (4/4 passing): `role-split` (Aggregate → Prefill +
-Decode) and `role-add` (Prefill + Decode → Encode + Prefill + Decode), each in
-Ordinal and Hash mode. They use two groups per role, `maxSurge=2` and
-`maxUnavailable=0`. Removed roles receive the controller's minimum one-group
-unavailability allowance, so one of the two aggregate groups can drain early.
+at `fa6359d` (4/4 passing): `role-split` (8 Aggregate → 3 Prefill +
+5 Decode Pods) and `role-add` (Prefill + Decode → Encode + Prefill + Decode),
+each in Ordinal and Hash mode. Each group has one Pod; the add case uses two
+Pods per role. Both use `maxSurge=2` and `maxUnavailable=0`. Removed roles receive
+the controller's minimum one-group unavailability allowance, so one of the eight
+aggregate Pods can drain early, leaving seven Ready.
 The remaining old capacity is checked while a required new role is held unready.
 
 The board keeps old removed roles visible while their Pods drain and introduces

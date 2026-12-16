@@ -1,6 +1,6 @@
 /** Presentation only: no interpolation of Pod states or controller decisions. */
 export const roleChangeTitles = {
-  'role-split': '1 → 2 roles: Aggregate → Prefill + Decode',
+  'role-split': '1 → 2 roles: 8 Aggregate → 3 Prefill + 5 Decode',
   'role-add': '2 → 3 roles: Add Encode to Prefill + Decode',
 };
 
@@ -15,9 +15,9 @@ export function buildRoleChangeTimeline(scenario) {
     time += duration;
   };
   push({heading: 'Change the number of roles', kind: 'intro', lines: [
-    'Recorded controller workloads: maxSurge=2, maxUnavailable=0 per role.',
+    'Recorded controller workloads: one Pod per group; maxSurge=2, maxUnavailable=0.',
     scenario.id.startsWith('role-split')
-      ? 'The removed aggregate role may drain one group early; its other group stays Ready.'
+      ? '8 Aggregate Pods become 3 Prefill + 5 Decode. At least 7 Aggregate stay Ready while Decode loads.'
       : 'A keeps both Prefill and Decode Ready while B is missing Encode.',
     'Routing changes and in-flight request draining are outside this test.',
   ]}, 6);
@@ -29,7 +29,7 @@ export function buildRoleChangeTimeline(scenario) {
     for (const next of step.frame_indices) {
       if (next !== visited++) throw new Error('Every selected API observation must appear once, in order');
       index = next; frame = scenario.frames[index];
-      const requested = frame.roles.filter(role => role.desired != null).map(role => role.name);
+      const requested = frame.roles.filter(role => role.desired != null).map(role => `${role.name}=${role.desired}`);
       const state = JSON.stringify([frame.roles, frame.events]);
       const errors = (scenario.read_errors_at ?? []).filter(t => t <= frame.elapsed && t > (scenario.frames[index - 1]?.elapsed ?? -Infinity));
       const lines = [`Requested roles: ${requested.join(' + ') || 'not observed yet'}.`, phase];
