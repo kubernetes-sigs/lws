@@ -647,10 +647,15 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		if !isLeader {
 			return false, ctrl.Result{}, nil
 		}
+		var failedWorker *corev1.Pod
 		var err error
-		workerLoss, err = r.detectWorkerUIDLoss(ctx, &leader)
-		if err != nil || workerLoss == nil {
+		groupSize := podGroupSize(&leader, ptr.Deref(leaderWorkerSet.Spec.LeaderWorkerTemplate.Size, 1))
+		workerLoss, failedWorker, err = r.detectWorkerFailure(ctx, &leader, groupSize)
+		if err != nil || (workerLoss == nil && failedWorker == nil) {
 			return false, ctrl.Result{}, err
+		}
+		if failedWorker != nil {
+			pod = *failedWorker
 		}
 	}
 
@@ -698,11 +703,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	// budget charge, and no backoff timer. This runs after the checks above so
 	// that freezing cannot hold back a teardown the user already asked for.
 	if leader.Annotations[leaderworkerset.GroupFreezeAnnotationKey] == "true" {
-		if r.counted.first("freeze", leader.UID) {
-			r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupFrozen, Update,
-				"Skipped recreating group %s because leader pod %s is frozen",
-				leader.Labels[leaderworkerset.GroupIndexLabelKey], leader.Name)
-		}
+		r.recordGroupFrozen(&leaderWorkerSet, &leader)
 		return false, ctrl.Result{}, nil
 	}
 	maxGroupRestarts := leaderWorkerSet.Spec.LeaderWorkerTemplate.MaxGroupRestarts
@@ -772,6 +773,9 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 		case groupRestartActionStaleLeader:
 			return true, ctrl.Result{}, nil
+		case groupRestartActionFrozen:
+			r.recordGroupFrozen(&leaderWorkerSet, &leader)
+			return false, ctrl.Result{}, nil
 		case groupRestartActionExhausted:
 			deleted, err := r.terminateExhaustedGroup(ctx, &leaderWorkerSet, &leader)
 			return deleted, ctrl.Result{}, err
@@ -826,6 +830,14 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		metrics.GroupRecreated(leaderWorkerSet.Namespace, leaderWorkerSet.Name, metrics.GroupRecreateReasonPodRestart)
 	}
 	return true, ctrl.Result{}, nil
+}
+
+func (r *PodReconciler) recordGroupFrozen(lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) {
+	if r.counted.first("freeze", leader.UID) {
+		r.Record.Eventf(lws, leader, corev1.EventTypeNormal, GroupFrozen, Update,
+			"Skipped recreating group %s because leader pod %s is frozen",
+			leader.Labels[leaderworkerset.GroupIndexLabelKey], leader.Name)
+	}
 }
 
 // maxBackoffExponent prevents bit-shift overflow when computing base * (1 << count).
@@ -907,6 +919,7 @@ const (
 	groupRestartActionBackoff
 	groupRestartActionDeleting
 	groupRestartActionStaleLeader
+	groupRestartActionFrozen
 )
 
 type groupRestartChargeResult struct {
@@ -966,6 +979,10 @@ func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworke
 			// it the live Pod and let the optimistic lock match.
 			*leader = liveLeader
 			result = groupRestartChargeResult{action: groupRestartActionExhausted}
+			return false, nil
+		}
+		if liveLeader.Annotations[leaderworkerset.GroupFreezeAnnotationKey] == "true" {
+			result.action = groupRestartActionFrozen
 			return false, nil
 		}
 		// Note: When only restartBackoff is configured (without maxGroupRestarts),

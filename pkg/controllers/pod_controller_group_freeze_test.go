@@ -143,6 +143,33 @@ func TestHandleRestartPolicyFrozenGroup(t *testing.T) {
 		}
 	})
 
+	t.Run("a live freeze prevents charging and deleting a cached unfrozen leader", func(t *testing.T) {
+		ctx := context.Background()
+		scheme := freezeTestScheme(t)
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).
+			RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).MaxGroupRestarts(1).Obj()
+		cached := failedLeader(lws)
+		live := cached.DeepCopy()
+		live.Annotations[leaderworkerset.GroupFreezeAnnotationKey] = "true"
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, cached).Build()
+		r := &PodReconciler{Client: c, apiReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(live).Build(), Record: events.NewFakeRecorder(10)}
+
+		deleted, result, err := r.handleRestartPolicy(ctx, *cached, *lws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if deleted || result.RequeueAfter != 0 || !leaderStillExists(t, c, cached) {
+			t.Errorf("live leader is frozen, got deleted=%t, requeueAfter=%v", deleted, result.RequeueAfter)
+		}
+		var updated leaderworkerset.LeaderWorkerSet
+		if err := c.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
+			t.Fatal(err)
+		}
+		if count := updated.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey]; count != "" {
+			t.Errorf("live leader is frozen, unexpected budget charge: %s", count)
+		}
+	})
+
 	t.Run("does not start a backoff timer", func(t *testing.T) {
 		scheme := freezeTestScheme(t)
 		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(1).

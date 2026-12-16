@@ -102,18 +102,22 @@ var _ = ginkgo.Describe("Group freeze", func() {
 			g.Expect(counts).To(gomega.HaveKeyWithValue(revision+"/1", int32(1)))
 		}, 2*time.Second, testing.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("unfreezing group 0 and failing it again")
+		ginkgo.By("unfreezing group 0 without another worker restart")
 		gomega.Eventually(func() error {
 			leader := getPod(lws.Name + "-0")
 			delete(leader.Annotations, leaderworkerset.GroupFreezeAnnotationKey)
 			return k8sClient.Update(ctx, &leader)
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
-		restartWorker(lws.Name+"-0-1", 2)
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			var leader corev1.Pod
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&frozenLeader), &leader)).To(gomega.Succeed())
 			g.Expect(leader.DeletionTimestamp).NotTo(gomega.BeNil())
+			var current leaderworkerset.LeaderWorkerSet
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current)).To(gomega.Succeed())
+			counts := map[string]int32{}
+			g.Expect(json.Unmarshal([]byte(current.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey]), &counts)).To(gomega.Succeed())
+			g.Expect(counts).To(gomega.HaveKeyWithValue(revision+"/0", int32(1)))
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 	})
 })
