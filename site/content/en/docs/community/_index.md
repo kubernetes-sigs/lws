@@ -21,10 +21,14 @@ For questions, API design discussions, and contributor coordination, join
 
 ## Why llm-d Slack?
 
-LWS and DisaggregatedSet can both be used independently of llm-d. Much of the
-current API design and use-case discussion happens with the llm-d community, so
-we use one shared channel to keep users and contributors in the same conversation.
-You are welcome to join regardless of the serving stack you use.
+LWS and DisaggregatedSet are being co-designed with
+[<img src="https://raw.githubusercontent.com/llm-d/llm-d/main/docs/assets/images/llm-d-logo.png" width="80" class="align-middle bg-white rounded p-1" alt="llm-d">](https://github.com/llm-d/llm-d),
+a CNCF Sandbox project for distributed inference.
+
+Both APIs can be used independently of llm-d. Much of the current API design and
+use-case discussion happens with the llm-d community, so we use one shared channel
+to keep users and contributors in the same conversation. You are welcome to join
+regardless of the serving stack you use.
 
 ## Other ways to participate
 
