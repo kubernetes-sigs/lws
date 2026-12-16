@@ -122,18 +122,27 @@ curl https://raw.githubusercontent.com/kubernetes-sigs/lws/main/docs/examples/de
         data = self.generate("--min-version", "1.0")
         self.assertEqual([v["key"] for v in data["versions"]], ["v1.10", "v1.9", "v1.0", "main"])
 
-    def test_shared_community_navigation_in_all_versions(self):
-        link = '---\ntitle: Community\nweight: 110\nmanualLink: /community/\nbuild:\n  render: link\n  list: local\n---\n'
-        self.write("site/content/en/docs/community.md", link)
-        self.write("site/content/en/community/_index.md", "---\ntitle: Community\n---\nCURRENT SLACK CHANNEL\n")
-        self.commit("Shared community navigation")
+    def test_shared_community_page_in_all_versions(self):
+        community = "site/content/en/docs/community/_index.md"
+        self.git("switch", "-q", "release-1.0")
+        self.write(community, "---\ntitle: Community\n---\nOLD SLACK CHANNEL\n")
+        self.commit("Old community information")
+        self.git("switch", "-q", "main")
+        self.write(community, "---\ntitle: Community\nweight: 110\ngithub_branch: main\naliases: [/community]\n---\nCURRENT SLACK CHANNEL\n")
+        self.commit("Current community information")
         data = self.generate()
         for version in data["versions"]:
-            generated = self.output / "content/en" / version["prefix"] / "docs/community.md"
-            self.assertEqual(generated.read_text(), link)
-        self.assertIn("CURRENT SLACK CHANNEL", (self.output / "content/en/community/_index.md").read_text())
+            generated = self.output / "content/en" / version["prefix"] / "docs/community/_index.md"
+            content = generated.read_text()
+            self.assertIn("CURRENT SLACK CHANNEL", content)
+            self.assertNotIn("OLD SLACK CHANNEL", content)
+            self.assertIn("github_branch: main", content)
+            self.assertIn(f'aliases: ["/{version["prefix"]}/community"]', content)
+            self.assertNotIn("manualLink", content)
         self.assertIn("BRANCH 1.0", self.page("v1.0"))
-        self.assertNotIn("/docs/community", (self.output / "static/_redirects").read_text())
+        redirects = (self.output / "static/_redirects").read_text()
+        self.assertIn("/community /stable/docs/community/ 301!", redirects)
+        self.assertIn("/docs/community/ /stable/docs/community/ 301!", redirects)
 
     def test_release_branch_updates_without_a_new_tag(self):
         before = self.generate()["versions"][0]

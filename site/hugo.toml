@@ -28,7 +28,7 @@ ignoreFiles = []
     name = "Slack"
     weight = 98
     pre = "<i class='fab fa-slack pr-2'></i>"
-    url = "/community/"
+    url = "/docs/community/"
 
   [[menu.main]]
     name = "GitHub"
@@ -161,7 +161,7 @@ ignoreFiles = []
     desc = "Practical questions and curated answers"
   [[params.links.user]]
     name = "Slack: #sig-lws-disaggregatedset (llm-d)"
-    url = "/community/"
+    url = "/docs/community/"
     icon = "fab fa-slack"
     desc = "Join LWS and DisaggregatedSet users and contributors on llm-d Slack"
 

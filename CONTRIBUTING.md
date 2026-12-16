@@ -32,6 +32,6 @@ Run `make helm-verify` to lint and render the chart, and to run the Helm chart u
 
 ## Contact Information
 
-- **Slack:** [#sig-lws-disaggregatedset](https://lws.sigs.k8s.io/community/) in the llm-d workspace
+- **Slack:** [#sig-lws-disaggregatedset](https://lws.sigs.k8s.io/docs/community/) in the llm-d workspace
   ([join llm-d Slack](https://llm-d.ai/slack)).
 - [Mailing list](https://groups.google.com/g/kubernetes-sig-apps)

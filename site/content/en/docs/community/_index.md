@@ -1,8 +1,11 @@
 ---
 title: "Community"
 linkTitle: "Community"
-type: docs
-layout: community
+weight: 110
+# Community information stays current across all documentation versions.
+github_branch: main
+aliases:
+- /community
 description: >
   Join LWS and DisaggregatedSet discussions in the llm-d Slack workspace.
 ---

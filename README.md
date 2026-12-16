@@ -80,7 +80,7 @@ You are welcome to join regardless of the serving stack you use.
 
 You can reach the maintainers and other contributors at:
 
-- **Slack:** [#sig-lws-disaggregatedset](https://lws.sigs.k8s.io/community/) in the llm-d workspace
+- **Slack:** [#sig-lws-disaggregatedset](https://lws.sigs.k8s.io/docs/community/) in the llm-d workspace
   ([join llm-d Slack](https://llm-d.ai/slack)).
 - [Mailing List](https://groups.google.com/g/kubernetes-sig-apps)
 

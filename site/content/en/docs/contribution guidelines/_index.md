@@ -44,6 +44,6 @@ from the API without failing CI.
 
 ## Contact Information
 
-- **Slack:** [#sig-lws-disaggregatedset](/community/) in the llm-d workspace
+- **Slack:** [#sig-lws-disaggregatedset](/docs/community/) in the llm-d workspace
   ([join llm-d Slack](https://llm-d.ai/slack)).
 - [Mailing List](https://groups.google.com/a/kubernetes.io/g/wg-serving)
