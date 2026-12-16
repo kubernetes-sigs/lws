@@ -2,6 +2,8 @@
 title: "Contribution Guidelines"
 linkTitle: "Contribution Guidelines"
 weight: 100
+# This page stays current across all documentation versions.
+github_branch: main
 description: >
   How to contribute to LWS
 ---

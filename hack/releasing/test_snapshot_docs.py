@@ -122,27 +122,48 @@ curl https://raw.githubusercontent.com/kubernetes-sigs/lws/main/docs/examples/de
         data = self.generate("--min-version", "1.0")
         self.assertEqual([v["key"] for v in data["versions"]], ["v1.10", "v1.9", "v1.0", "main"])
 
-    def test_shared_community_page_in_all_versions(self):
-        community = "site/content/en/docs/community/_index.md"
+    def test_shared_project_pages_in_all_versions(self):
+        sections = ("community", "contribution guidelines", "adoption")
         self.git("switch", "-q", "release-1.0")
-        self.write(community, "---\ntitle: Community\n---\nOLD SLACK CHANNEL\n")
-        self.commit("Old community information")
+        for section in sections:
+            self.write(f"site/content/en/docs/{section}/_index.md",
+                       f"---\ntitle: {section}\n---\nOLD {section} INFORMATION\n")
+        self.commit("Old project information")
         self.git("switch", "-q", "main")
-        self.write(community, "---\ntitle: Community\nweight: 110\ngithub_branch: main\naliases: [/community]\n---\nCURRENT SLACK CHANNEL\n")
-        self.commit("Current community information")
+        for section in sections:
+            self.write(f"site/content/en/docs/{section}/_index.md",
+                       f"---\ntitle: {section}\ngithub_branch: main\n"
+                       f"aliases: [/{section.replace(' ', '-')}]\n---\n"
+                       f"CURRENT {section} INFORMATION\n[Community](/docs/community/)\n")
+        self.commit("Current project information")
         data = self.generate()
         for version in data["versions"]:
-            generated = self.output / "content/en" / version["prefix"] / "docs/community/_index.md"
-            content = generated.read_text()
-            self.assertIn("CURRENT SLACK CHANNEL", content)
-            self.assertNotIn("OLD SLACK CHANNEL", content)
-            self.assertIn("github_branch: main", content)
-            self.assertIn(f'aliases: ["/{version["prefix"]}/community"]', content)
-            self.assertNotIn("manualLink", content)
+            for section in sections:
+                with self.subTest(version=version["key"], section=section):
+                    generated = self.output / "content/en" / version["prefix"] / "docs" / section / "_index.md"
+                    content = generated.read_text()
+                    self.assertIn(f"CURRENT {section} INFORMATION", content)
+                    self.assertNotIn(f"OLD {section} INFORMATION", content)
+                    self.assertIn("github_branch: main", content)
+                    self.assertIn(f'aliases: ["/{version["prefix"]}/{section.replace(" ", "-")}"]', content)
+                    self.assertIn(f'[Community](/{version["prefix"]}/docs/community/)', content)
+                    self.assertNotIn("manualLink", content)
         self.assertIn("BRANCH 1.0", self.page("v1.0"))
         redirects = (self.output / "static/_redirects").read_text()
         self.assertIn("/community /stable/docs/community/ 301!", redirects)
         self.assertIn("/docs/community/ /stable/docs/community/ 301!", redirects)
+
+        # A later main-only update must refresh the shared pages in old versions too.
+        for section in sections:
+            source = self.repo / f"site/content/en/docs/{section}/_index.md"
+            source.write_text(source.read_text().replace("CURRENT", "UPDATED"))
+        self.commit("Update project information without release backports")
+        self.generate()
+        for version in data["versions"]:
+            for section in sections:
+                generated = self.output / "content/en" / version["prefix"] / "docs" / section / "_index.md"
+                self.assertIn(f"UPDATED {section} INFORMATION", generated.read_text())
+        self.assertIn("BRANCH 1.0", self.page("v1.0"))
 
     def test_release_branch_updates_without_a_new_tag(self):
         before = self.generate()["versions"][0]

@@ -40,10 +40,10 @@ resolved commits are recorded in `_generated/data/docs_versions.json`. Raw
 GitHub example URLs are pinned to those commits, including examples under
 `docs/examples`; source/edit links point to the corresponding branch.
 
-Community contact information is refreshed from the current checkout and
-rendered as a normal page in every version, so navigation keeps the selected
-version while Slack information stays current. Its source/edit links point to
-`main`.
+Community, Contribution Guidelines, and Adopters are refreshed from the current
+checkout and rendered as normal pages in every version. Updating these pages on
+`main` updates all published versions on the next website build, while navigation
+keeps the selected version. Their source/edit links point to `main`.
 
 ## Generate and preview locally
 

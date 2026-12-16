@@ -300,12 +300,13 @@ def generate(repo, manifest, output, offline=False):
                 locale = docs.parent.name
                 destination = staging / "content" / locale / prefix / "docs"
                 shutil.copytree(docs, destination)
-                # Keep contact information current in every version, using the normal
-                # docs page and navigation rather than a separate unversioned page.
-                community = site / "content" / locale / "docs/community/_index.md"
-                if community.is_file():
-                    (destination / "community").mkdir(exist_ok=True)
-                    shutil.copy2(community, destination / "community/_index.md")
+                # These project-wide pages stay current across releases while keeping
+                # the selected version's normal documentation layout and navigation.
+                for section in ("community", "contribution guidelines", "adoption"):
+                    shared_page = site / "content" / locale / "docs" / section / "_index.md"
+                    if shared_page.is_file():
+                        (destination / section).mkdir(exist_ok=True)
+                        shutil.copy2(shared_page, destination / section / "_index.md")
                 for page in sorted(destination.rglob("*")):
                     if page.suffix not in (".md", ".html") or not page.is_file():
                         continue
