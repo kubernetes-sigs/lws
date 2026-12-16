@@ -236,9 +236,10 @@ the fourth replica would sit Pending while capacity is idle.
 **Risk**: During migration the same constraint can be written twice, in the field
 and in an annotation, with different values.
 
-**Mitigation**: Admission rejects conflicting values. See
-[Open Questions](#open-questions) for the alternative of letting the field take
-precedence.
+**Mitigation**: Admission rejects conflicting values. The one exception is a
+`scope: All`, `Preferred` field on the annotation's key, which repels the same
+groups and takes precedence. See [Validation](#validation) and
+[Open Questions](#open-questions).
 
 **Risk**: An automatic annotation-to-field migration in a mutating webhook would
 show up as drift in GitOps tools, because the live object no longer matches the
@@ -513,7 +514,7 @@ resolver:
 
 | Phase | Behavior |
 | --- | --- |
-| Alpha | The field and the annotations are both accepted. Admission returns a warning when an annotation is used. Conflicting values are rejected, and switching to `scope: Own` requires removing the same level's annotation in the same update. |
+| Alpha | The field and the annotations are both accepted. Admission returns a warning when an annotation is used. Conflicting values are rejected, except a `scope: All`, `Preferred` field on the annotation's key, and switching to `scope: Own` requires removing the same level's annotation in the same update. |
 | Later | No automatic migration is planned. Removing the annotations is left to a later update of this KEP. |
 
 Because `getPatch` hashes the effective placement rather than the raw field,
@@ -698,7 +699,11 @@ Each question has a proposed answer for reviewers to confirm.
 
 1. **Conflicting field and annotation values.** Reject them. The issue suggested
    letting the field take precedence, but a silent override is harder to debug,
-   and rejecting can be relaxed later.
+   and rejecting can be relaxed later. The exception is a `scope: All`,
+   `Preferred` field on the annotation's key. It repels the same groups and only
+   changes the enforcement, so an operator can soften a placement in the same
+   update that adds the field. The annotation still produces the deprecation
+   warning.
 2. **Feature gate.** None. KEP-848 added the DisaggregatedSet `placementPolicy`
    without one, and an absent field leaves behavior unchanged.
 3. **Automatic migration in a mutating webhook.** Not planned, because of the
@@ -840,6 +845,8 @@ matching groups in the same namespace.
   DisaggregatedSet child boundary for `scope: Own`, the rollout stall when
   switching away from `scope: All`, `Required`, and the accepted `Preferred`
   field over a same-key annotation.
+- 2026-12-16: Aligned Risks, Migration and Open Questions with the accepted
+  `Preferred` field over a same-key annotation.
 
 ## Drawbacks
 
