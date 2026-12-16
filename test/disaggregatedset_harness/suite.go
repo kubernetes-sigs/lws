@@ -29,6 +29,8 @@ var scenarios = map[string]func(*Lab){
 	"scale-up":               scaleUp,
 	"scale-down":             scaleDown,
 	"autoscaler-handoff":     autoscalerHandoff,
+	"role-split":             roleSplit,
+	"role-add":               roleAdd,
 	"rename":                 func(l *Lab) { renamedRollout(l, pair(2, 2), pair(2, 2), 1) },
 	"rename-outage":          renameOutage,
 	"restart-rollback":       restartRollback,

@@ -33,12 +33,12 @@ Pods, plus terminating and system Pods. Slots are synthetic resources, not GPUs.
 From the repository root:
 
 ```sh
-make disaggset-test-harness-small  # 42 small scenarios, real kind cluster
+make disaggset-test-harness-small  # 46 small scenarios, real kind cluster
 make disaggset-test-harness-large  # 20 large scenarios, real kind cluster
 
 ./test/disaggregatedset_harness/run.sh --list
 ./test/disaggregatedset_harness/run.sh large-all --dry-run  # no cluster access
-./test/disaggregatedset_harness/run.sh all large-all --include-large --auto  # all 64 runs
+./test/disaggregatedset_harness/run.sh all large-all --include-large --auto  # all 68 runs
 ./test/disaggregatedset_harness/run.sh canary canary-subroles --auto  # 8 canary runs
 ./test/disaggregatedset_harness/run.sh canary-chain canary-chain-subroles --auto  # 4 fixed-baseline A→B→C runs
 ./test/disaggregatedset_harness/run.sh canary-slices canary-slices-subroles --auto  # 4 whole-slice canaries
@@ -86,6 +86,8 @@ outage covers integer and percentage budgets.
 | `scale-up` | During a mixed rollout, 4→6 per role. Grow the target; retain needed Ready and loading capacity. | 2 |
 | `scale-down` | During a mixed rollout, 4→2 per role. Deferred versus Immediate with safe old drains. | 4 |
 | `autoscaler-handoff` | Static→External with 3 Prefill/2 Decode two-Pod groups; 15-second delayed scaler write, then `/scale` 3→4→2. Original Pod UIDs must survive the handoff. | 2 |
+| `role-split` | One aggregate role → Prefill/Decode; keep the old role Ready while Decode loads, then drain it completely. | 2 |
+| `role-add` | Prefill/Decode → Encode/Prefill/Decode; hold Encode, preserve A, then complete all three roles. | 2 |
 | `rename` | Rename both roles at 2/2 under tight capacity; share released slots. | 2 |
 | `rename-outage` | Rename at 2/3 with zero surge and 100% unavailable; explicit full downtime, then independent readiness release. | 2 |
 | `restart-rollback` | A→B→C interruption, controller restart/cold cache and rollback to B. | 2 |
