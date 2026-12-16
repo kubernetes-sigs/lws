@@ -61,9 +61,15 @@ Also discover adopters, integrations, and talks [here](../adoption/#talks-and-pr
 
 Learn how to engage with the Kubernetes community on the [community page](http://kubernetes.io/community/).
 
-You can reach the maintainers of this project at:
+LWS and DisaggregatedSet can both be used independently of llm-d. Much of the
+current API design and use-case discussion happens with the llm-d community, so
+we use one shared channel to keep users and contributors in the same conversation.
+You are welcome to join regardless of the serving stack you use.
 
-- [Slack](https://kubernetes.slack.com/messages/sig-apps)
+You can reach the maintainers and other contributors at:
+
+- **Slack:** [#sig-lws-disaggregatedset](/community/) in the llm-d workspace
+  ([join llm-d Slack](https://llm-d.ai/slack)).
 - [Mailing List](https://groups.google.com/g/kubernetes-sig-apps)
 
 ### Code of Conduct
