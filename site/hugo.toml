@@ -25,6 +25,12 @@ ignoreFiles = []
 [menu]
 
   [[menu.main]]
+    name = "Slack"
+    weight = 98
+    pre = "<i class='fab fa-slack pr-2'></i>"
+    url = "/docs/community/"
+
+  [[menu.main]]
     name = "GitHub"
     weight = 99
     pre = "<i class='fab fa-github pr-2'></i>"
@@ -154,10 +160,10 @@ ignoreFiles = []
     icon = "fab fa-stack-overflow"
     desc = "Practical questions and curated answers"
   [[params.links.user]]
-    name = "Slack"
-    url = "https://kubernetes.slack.com/"
+    name = "Slack: #sig-lws-disaggregatedset (llm-d)"
+    url = "/docs/community/"
     icon = "fab fa-slack"
-    desc = "Chat with other project developers"
+    desc = "Join LWS and DisaggregatedSet users and contributors on llm-d Slack"
 
 [module]
   proxy = "direct"
