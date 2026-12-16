@@ -17,7 +17,12 @@
       <div class="td-main" {{- partialCached "td/scrollspy-attr.txt" . .Section | safeHTMLAttr }}>
         <div class="row flex-xl-nowrap">
           <aside class="col-12 col-md-3 col-xl-2 td-sidebar d-print-none">
-            {{ partial "sidebar.html" . }}
+            {{ $sidebarPage := . }}
+            {{ if eq .Layout "community" }}
+              {{/* Use the shared page's sidebar entry to preserve the active state. */}}
+              {{ $sidebarPage = .Site.GetPage "/stable/docs/community" | default (.Site.GetPage "/docs/community") }}
+            {{ end }}
+            {{ partial "sidebar.html" $sidebarPage }}
           </aside>
           <aside class="d-none d-xl-block col-xl-2 td-sidebar-toc d-print-none">
             {{ partial "page-meta-links.html" . }}

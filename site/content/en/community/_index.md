@@ -1,6 +1,8 @@
 ---
 title: "Community"
 linkTitle: "Community"
+type: docs
+layout: community
 description: >
   Join LWS and DisaggregatedSet discussions in the llm-d Slack workspace.
 ---

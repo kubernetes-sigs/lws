@@ -303,6 +303,9 @@ def generate(repo, manifest, output, offline=False):
                 for page in sorted(destination.rglob("*")):
                     if page.suffix not in (".md", ".html") or not page.is_file():
                         continue
+                    # This navigation-only entry is supplied by the shared shell below.
+                    if page == destination / "community.md":
+                        continue
                     original = page.read_text()
                     try:
                         page.write_text(rewrite_page(original, version, roots))
@@ -318,6 +321,11 @@ def generate(repo, manifest, output, offline=False):
                             front, _ = split_front_matter(original)
                             for alias in original_aliases(front):
                                 latest_aliases[alias] = f"/{prefix}/{route}"
+                # Community is shared across releases; keep its sidebar link current
+                # without changing the historical documentation content.
+                community_link = site / "content" / locale / "docs/community.md"
+                if community_link.is_file():
+                    shutil.copy2(community_link, destination / "community.md")
                 # Separate parent cascade avoids overwriting existing page params
                 # or cascades in branch content. Docsy needs type: docs here.
                 params = dict(docs_version=key, docs_branch=version["branch"],

@@ -122,6 +122,19 @@ curl https://raw.githubusercontent.com/kubernetes-sigs/lws/main/docs/examples/de
         data = self.generate("--min-version", "1.0")
         self.assertEqual([v["key"] for v in data["versions"]], ["v1.10", "v1.9", "v1.0", "main"])
 
+    def test_shared_community_navigation_in_all_versions(self):
+        link = '---\ntitle: Community\nweight: 110\nmanualLink: /community/\nbuild:\n  render: link\n  list: local\n---\n'
+        self.write("site/content/en/docs/community.md", link)
+        self.write("site/content/en/community/_index.md", "---\ntitle: Community\n---\nCURRENT SLACK CHANNEL\n")
+        self.commit("Shared community navigation")
+        data = self.generate()
+        for version in data["versions"]:
+            generated = self.output / "content/en" / version["prefix"] / "docs/community.md"
+            self.assertEqual(generated.read_text(), link)
+        self.assertIn("CURRENT SLACK CHANNEL", (self.output / "content/en/community/_index.md").read_text())
+        self.assertIn("BRANCH 1.0", self.page("v1.0"))
+        self.assertNotIn("/docs/community", (self.output / "static/_redirects").read_text())
+
     def test_release_branch_updates_without_a_new_tag(self):
         before = self.generate()["versions"][0]
         main_page = self.page("main")
