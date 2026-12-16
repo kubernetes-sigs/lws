@@ -4,7 +4,7 @@
 
 These assets replay historical harness recordings, not a live cluster connection. They preserve the original Canvas renderer's observations, event explanations, readiness/limit metrics, outcomes, and inspection details. API snapshots and planner previews were captured independently; the diagrams do not invent intermediate states or make them atomic. They use the same finite drawing format as the documentation animations. Every file includes original provenance, source trace and renderer hashes, and observation/card references. No controller calculations, trace-normalization engine, videos, or duplicate source traces are shipped here.
 
-All **64 live recordings** were refreshed on November 30–December 1, 2026:
+The original **64 live recordings** were refreshed on November 30–December 1, 2026:
 
 - **28 small and 20 large non-canary cases:** refreshed on `main` at `acd3375`. This includes the optional larger rename and all large A→B/A→B→C scaling, ordinary-rollout and virtual-role cases, starting at 37 Prefill / 19 Decode. The small cases use the first 48-case run; all large cases use complete reruns after fixing Event accumulation in the recorder (details below).
 - **Four live Slices canaries:** one 4/4 passing run on the same production code. Ordinal/Hash and ordinary/virtual roles, with eight Static slices. Each slice has one Prefill/Decode pair. Promote B through 0→25→50%, replace B with C while A stays fixed, then complete at 100%. Check exact slice assignments, serving capacity and surge in each slice, A's workload specs/Pod identities/child assignments, rejected hold edits and final cleanup. Slice autoscaling is not simulated or claimed. Playback is 1:49–2:14 per case, about 7:59 total, retaining all 433 successful API views.
@@ -78,3 +78,37 @@ Packaged drawings use the shared top-level `hits` dictionary and integer frame
 references. Older inline-hit imports are normalized after validation. When
 regenerating, compact each decoded drawing with `scripts/compact-animation-hits.mjs`
 before deterministic gzip compression; timing and inspection order are unchanged.
+
+## Role-count transitions
+
+The **Role Changes** tab adds four recordings captured on December 16, 2026,
+at `43a6af3` (4/4 passing): `role-split` (Aggregate → Prefill +
+Decode) and `role-add` (Prefill + Decode → Encode + Prefill + Decode), each in
+Ordinal and Hash mode. They use two groups per role, `maxSurge=2` and
+`maxUnavailable=0`. Removed roles receive the controller's minimum one-group
+unavailability allowance, so one of the two aggregate groups can drain early.
+The remaining old capacity is checked while a required new role is held unready.
+
+The board keeps old removed roles visible while their Pods drain and introduces
+new roles as they are observed. Requested roles come from each API sample;
+missing budgets remain unknown. The final checks require all desired groups
+Ready and no old Pods. This is workload-controller evidence, not a routing or
+in-flight request-draining test.
+
+Regenerate these examples after running the harness (commit the harness changes
+first, because the launcher tests `HEAD`):
+
+```sh
+./test/disaggregatedset_harness/run.sh role-split role-add --auto
+node site/scripts/export-role-change-recordings.mjs \
+  --renderer /path/to/disaggregatedset-trace-player \
+  --run "$(cat test/disaggregatedset_harness/.state/last-run)"
+```
+
+Install the standalone renderer's dependencies first, as above. The exporter
+uses its normalizer and renderer without modifying that checkout. It excludes
+previous-test cleanup before each initial role-set checkpoint, keeps every API
+view after that point, and verifies every drawing frame in all six palettes.
+Every asset records the controller commit, raw evidence hashes, renderer hashes,
+exporter hash, and observed outcome. Playback time is compressed; unchanged
+observations remain present with a shorter dwell.

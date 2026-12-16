@@ -42,7 +42,11 @@ func TestRoleChangeHoldProtectsOriginalRoleSet(t *testing.T) {
 			}
 			for role := range tc.old {
 				bad := counts()
-				bad["A"][role] = Counts{0, 0, 0}
+				n := 0
+				if _, retained := tc.target[role]; retained {
+					n = 1
+				}
+				bad["A"][role] = Counts{n, n, n}
 				require.ErrorContains(t, check(bad), "Incomplete B drained old "+role)
 			}
 			bad := counts()
