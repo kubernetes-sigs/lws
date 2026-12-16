@@ -186,6 +186,11 @@ def original_aliases(front):
 def rewrite_page(text, version, asset_roots):
     key = version["prefix"]
     front, body = split_front_matter(text)
+    # Refresh the old inline llm-d logo without replacing versioned overview text.
+    body = body.replace(
+        '[<img src="https://raw.githubusercontent.com/llm-d/llm-d/main/docs/assets/images/llm-d-logo.png" '
+        'width="60" style="vertical-align: middle" alt="llm-d logo">](https://github.com/llm-d/llm-d)',
+        '{{< llm-d-logo >}}')
     # Menus belong to the shared site shell, not each release's copy.
     front = re.sub(r"^menu:[^\n]*(?:\n[ \t]+[^\n]*)*\n?", "", front, flags=re.MULTILINE)
     front = prefix_aliases(front, key)

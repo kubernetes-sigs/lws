@@ -165,6 +165,28 @@ curl https://raw.githubusercontent.com/kubernetes-sigs/lws/main/docs/examples/de
                 self.assertIn(f"UPDATED {section} INFORMATION", generated.read_text())
         self.assertIn("BRANCH 1.0", self.page("v1.0"))
 
+    def test_legacy_llm_d_logo_uses_shared_shortcode(self):
+        self.git("switch", "-q", "release-1.0")
+        logo = ('[<img src="https://raw.githubusercontent.com/llm-d/llm-d/main/docs/assets/images/llm-d-logo.png" '
+                'width="60" style="vertical-align: middle" alt="llm-d logo">](https://github.com/llm-d/llm-d)')
+        self.write("site/content/en/docs/overview/_index.md",
+                   "---\ntitle: Overview\n---\nRELEASE OVERVIEW before " + logo + " after.\n")
+        self.commit("Release overview with the old logo")
+        self.git("switch", "-q", "main")
+        self.write("site/content/en/docs/overview/_index.md",
+                   "---\ntitle: Overview\n---\nMAIN OVERVIEW before {{< llm-d-logo >}} after.\n")
+        self.write("site/layouts/shortcodes/llm-d-logo.html", "OFFICIAL SVG VARIANTS")
+        self.commit("Shared theme-aware logo")
+        data = self.generate()
+        for version in data["versions"]:
+            generated = self.output / "content/en" / version["prefix"] / "docs/overview/_index.md"
+            content = generated.read_text()
+            marker = "MAIN" if version["key"] == "main" else "RELEASE"
+            self.assertIn(marker + " OVERVIEW before {{< llm-d-logo >}} after.", content)
+            self.assertNotIn("llm-d-logo.png", content)
+        self.assertEqual((self.output / "layouts/shortcodes/llm-d-logo.html").read_text(),
+                         "OFFICIAL SVG VARIANTS")
+
     def test_release_branch_updates_without_a_new_tag(self):
         before = self.generate()["versions"][0]
         main_page = self.page("main")

@@ -22,7 +22,7 @@ For questions, API design discussions, and contributor coordination, join
 ## Why llm-d Slack?
 
 LWS and DisaggregatedSet are being co-designed with
-<a class="llm-d-logo" href="https://github.com/llm-d/llm-d"><img src="https://llm-d.ai/img/llm-d-logotype-and-icon.svg" width="80" class="llm-d-logo-light" alt="llm-d"><img src="https://llm-d.ai/img/llm-d-logotype-and-icon-dark.svg" width="80" class="llm-d-logo-dark" alt="llm-d"></a>,
+{{< llm-d-logo >}},
 a CNCF Sandbox project for distributed inference.
 
 Both APIs can be used independently of llm-d. Much of the current API design and

@@ -15,7 +15,7 @@ description: >
 
 **[DisaggregatedSet (DS)](../concepts/disaggregatedset/):** An API to support advanced multi-node inference. LWS forms the core API for multi-node while DisaggregatedSet builds on it to add advanced disaggregated workload deployment with support for autoscaling, rollouts, and failure handling.
 
-Both APIs are being co-designed with [<img src="https://raw.githubusercontent.com/llm-d/llm-d/main/docs/assets/images/llm-d-logo.png" width="60" style="vertical-align: middle" alt="llm-d logo">](https://github.com/llm-d/llm-d) (CNCF sandbox project). llm-d is a high-performance distributed inference serving stack optimized for production deployments. This collaboration ensures that the APIs are optimized for real-world serving frameworks and disaggregated architectures, helping achieve state-of-the-art performance across hardware accelerators.
+Both APIs are being co-designed with {{< llm-d-logo >}} (CNCF sandbox project). llm-d is a high-performance distributed inference serving stack optimized for production deployments. This collaboration ensures that the APIs are optimized for real-world serving frameworks and disaggregated architectures, helping achieve state-of-the-art performance across hardware accelerators.
 
 Read the [documentation](/docs/) or watch the [related talks & presentations](../adoption/#talks-and-presentations) to learn more.
 
