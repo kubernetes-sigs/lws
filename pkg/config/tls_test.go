@@ -54,6 +54,20 @@ func TestParseTLSOptions(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "min version TLS 1.0 is rejected",
+			config: &configapi.TLSOptions{
+				MinVersion: "VersionTLS10",
+			},
+			wantErr: true,
+		},
+		{
+			name: "min version TLS 1.1 is rejected",
+			config: &configapi.TLSOptions{
+				MinVersion: "VersionTLS11",
+			},
+			wantErr: true,
+		},
+		{
 			name: "valid cipher suites",
 			config: &configapi.TLSOptions{
 				CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}, // ← TLS 1.2 ✓
@@ -101,6 +115,66 @@ func TestParseTLSOptions(t *testing.T) {
 
 			if !tt.wantErr && !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("ParseTLSOptions() mismatch: want %v, got %v", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestBuildTLSOptions(t *testing.T) {
+	tests := []struct {
+		name             string
+		options          *TLS
+		wantMinVersion   uint16
+		wantCipherSuites []uint16
+	}{
+		{
+			name:             "nil options leave the config unchanged",
+			options:          nil,
+			wantMinVersion:   tls.VersionTLS13,
+			wantCipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+		},
+		{
+			name: "configured values are applied",
+			options: &TLS{
+				MinVersion:   tls.VersionTLS12,
+				CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+			},
+			wantMinVersion:   tls.VersionTLS12,
+			wantCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			name: "unset min version keeps the existing one",
+			options: &TLS{
+				CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+			},
+			wantMinVersion:   tls.VersionTLS13,
+			wantCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			name: "unset cipher suites keep the existing ones",
+			options: &TLS{
+				MinVersion: tls.VersionTLS12,
+			},
+			wantMinVersion:   tls.VersionTLS12,
+			wantCipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+			}
+			for _, opt := range BuildTLSOptions(tt.options) {
+				opt(c)
+			}
+
+			if c.MinVersion != tt.wantMinVersion {
+				t.Errorf("MinVersion mismatch: want %v, got %v", tt.wantMinVersion, c.MinVersion)
+			}
+			if !reflect.DeepEqual(c.CipherSuites, tt.wantCipherSuites) {
+				t.Errorf("CipherSuites mismatch: want %v, got %v", tt.wantCipherSuites, c.CipherSuites)
 			}
 		})
 	}
