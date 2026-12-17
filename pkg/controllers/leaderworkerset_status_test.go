@@ -562,7 +562,7 @@ func TestUpdateConditions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reconciler, _ := lwsStatusNewReconciler(t, tc.objs...)
 
-			gotUpdate, gotUpdateDone, err := reconciler.updateConditions(context.Background(), tc.lws, currentRevision, int(*tc.lws.Spec.Replicas))
+			gotUpdate, gotUpdateDone, err := reconciler.updateConditions(context.Background(), tc.lws, currentRevision, int(*tc.lws.Spec.Replicas), "")
 			if tc.wantErr != (err != nil) {
 				t.Fatalf("updateConditions() error = %v, wantErr %t", err, tc.wantErr)
 			}
@@ -596,7 +596,7 @@ func TestUpdateConditionsListError(t *testing.T) {
 		},
 	})
 
-	if _, _, err := reconciler.updateConditions(context.Background(), lws, "rev", int(*lws.Spec.Replicas)); err == nil {
+	if _, _, err := reconciler.updateConditions(context.Background(), lws, "rev", int(*lws.Spec.Replicas), ""); err == nil {
 		t.Fatal("updateConditions() error = nil, want an error")
 	}
 }
@@ -650,7 +650,7 @@ func TestUpdateStatus(t *testing.T) {
 			lwsStatusLeaderPod(lws, 1, revisionKey, true), lwsStatusWorkerSts(lws, 1, revisionKey, true),
 		)
 
-		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey)
+		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey, "")
 		if err != nil {
 			t.Fatalf("updateStatus() unexpected error: %v", err)
 		}
@@ -721,7 +721,7 @@ func TestUpdateStatus(t *testing.T) {
 			},
 		}, lws, leaderSts, lwsStatusLeaderPod(lws, 0, revisionKey, true))
 
-		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey)
+		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey, "")
 		if err != nil {
 			t.Fatalf("updateStatus() unexpected error: %v", err)
 		}
@@ -737,7 +737,7 @@ func TestUpdateStatus(t *testing.T) {
 		lws := wrappers.BuildLeaderWorkerSet("default").Obj()
 		reconciler, _ := lwsStatusNewReconciler(t, lws)
 
-		if _, err := reconciler.updateStatus(context.Background(), lws, revisionKey); !apierrors.IsNotFound(err) {
+		if _, err := reconciler.updateStatus(context.Background(), lws, revisionKey, ""); !apierrors.IsNotFound(err) {
 			t.Fatalf("updateStatus() error = %v, want NotFound", err)
 		}
 	})
@@ -755,7 +755,7 @@ func TestUpdateStatus(t *testing.T) {
 			},
 		}, lws, leaderSts, lwsStatusLeaderPod(lws, 0, revisionKey, true))
 
-		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey)
+		updateDone, err := reconciler.updateStatus(context.Background(), lws, revisionKey, "")
 		if !apierrors.IsConflict(err) {
 			t.Fatalf("updateStatus() error = %v, want Conflict", err)
 		}

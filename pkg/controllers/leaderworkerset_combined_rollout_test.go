@@ -834,7 +834,7 @@ func TestCombinedRolloutMixedGroupSize(t *testing.T) {
 	}
 
 	// updateConditions also honors the stamped size=1 on ordinal 0, reporting 1 ReadyReplica.
-	_, _, err = r.updateConditions(ctx, lws, "rev-2", 2)
+	_, _, err = r.updateConditions(ctx, lws, "rev-2", 2, "")
 	if err != nil {
 		t.Fatalf("updateConditions() error = %v", err)
 	}
@@ -4332,7 +4332,7 @@ func TestStatusDoesNotCountTerminatingGroupsAsReady(t *testing.T) {
 				}
 			}
 
-			if _, _, err := r.updateConditions(ctx, lws, "rev-1", 1); err != nil {
+			if _, _, err := r.updateConditions(ctx, lws, "rev-1", 1, ""); err != nil {
 				t.Fatalf("updateConditions() error = %v", err)
 			}
 			if lws.Status.ReadyReplicas != tc.wantReady {

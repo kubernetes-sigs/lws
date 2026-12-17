@@ -604,7 +604,9 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		if progressing {
 			conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws))
 		} else {
-			conditions = append(conditions, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, "ReplicaRestartBudgetExceeded", "Automatic recovery is stopped for one or more replicas"))
+			// Degraded reports the exhausted budget. Progressing reports that
+			// the rollout it blocks cannot finish, as for Ordinal groups.
+			conditions = append(conditions, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, RolloutStalled, "Rolling update cannot progress: every group is Ready or has exhausted its restart budget"))
 		}
 	} else if available {
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetAvailable, lws))
