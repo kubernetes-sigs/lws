@@ -486,13 +486,9 @@ func (manager *LeaderWorkerSetManager) Create(
 			Namespace:   disaggregatedSet.Namespace,
 			Labels:      mergeLabels(role.ObjectMeta.Labels, labels),
 			Annotations: copyAnnotations(role.ObjectMeta.Annotations),
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: disaggregatedsetv1.GroupVersion.String(),
-				Kind:       "DisaggregatedSet",
-				Name:       disaggregatedSet.Name,
-				UID:        disaggregatedSet.UID,
-				Controller: ptr.To(true),
-			}},
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(disaggregatedSet, disaggregatedsetv1.GroupVersion.WithKind("DisaggregatedSet")),
+			},
 		},
 		Spec: lwsSpec,
 	}
