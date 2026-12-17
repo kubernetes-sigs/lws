@@ -951,126 +951,95 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 		revision    string
 		terminating bool
 	}
+	leaders := func(n int, revision string) []leader {
+		out := make([]leader, n)
+		for i := range out {
+			out[i] = leader{revision: revision}
+		}
+		return out
+	}
+	oldTerminating := leader{revision: "rev-1", terminating: true}
+	twoReady := appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2}
+
 	tests := []struct {
-		name               string
-		deployRevision     string
-		observedGeneration int64
-		deployStatus       appsv1.DeploymentStatus
-		leaders            []leader
-		revisionKey        string
+		name string
+		// revision is the current revision of the set and its leader deployment.
+		revision     string
+		deployStatus appsv1.DeploymentStatus
+		// notObserved leaves the deployment one generation behind the set.
+		notObserved bool
+		leaders     []leader
 		// updateInProgress starts the set with UpdateInProgress=True.
-		updateInProgress bool
-		wantConditions   []string
+		updateInProgress     bool
+		wantUpdateInProgress bool
 	}{
 		{
-			name:               "replicas-only scale-up, the set is only Progressing",
-			deployRevision:     "rev-1",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
-			revisionKey:        "rev-1",
-			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:         "replicas-only scale-up",
+			revision:     "rev-1",
+			deployStatus: twoReady,
+			leaders:      leaders(2, "rev-1"),
 		},
 		{
-			name:               "replicas-only scale-up not observed by the deployment yet, the set is only Progressing",
-			deployRevision:     "rev-1",
-			observedGeneration: 2,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
-			revisionKey:        "rev-1",
-			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:         "replicas-only scale-up not observed by the deployment yet",
+			revision:     "rev-1",
+			deployStatus: twoReady,
+			notObserved:  true,
+			leaders:      leaders(2, "rev-1"),
 		},
 		{
-			name:               "replicas-only scale-up clears a stale UpdateInProgress while new leaders are missing",
-			deployRevision:     "rev-1",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
-			revisionKey:        "rev-1",
-			updateInProgress:   true,
-			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:             "replicas-only scale-up clears a stale UpdateInProgress",
+			revision:         "rev-1",
+			deployStatus:     twoReady,
+			leaders:          leaders(2, "rev-1"),
+			updateInProgress: true,
 		},
 		{
-			name:               "template change during a scale-up, the set is UpdateInProgress",
-			deployRevision:     "rev-2",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
-			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}, {revision: "rev-2"}},
-			revisionKey:        "rev-2",
-			wantConditions: []string{
-				string(leaderworkerset.LeaderWorkerSetProgressing),
-				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
-			},
+			name:                 "template change during a scale-up",
+			revision:             "rev-2",
+			deployStatus:         appsv1.DeploymentStatus{Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
+			leaders:              append(leaders(2, "rev-1"), leader{revision: "rev-2"}),
+			wantUpdateInProgress: true,
 		},
 		{
-			name:               "template change during a scale-up not observed by the deployment yet, the set is UpdateInProgress",
-			deployRevision:     "rev-2",
-			observedGeneration: 2,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
-			revisionKey:        "rev-2",
-			wantConditions: []string{
-				string(leaderworkerset.LeaderWorkerSetProgressing),
-				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
-			},
+			name:                 "template change during a scale-up not observed by the deployment yet",
+			revision:             "rev-2",
+			deployStatus:         twoReady,
+			notObserved:          true,
+			leaders:              leaders(2, "rev-1"),
+			wantUpdateInProgress: true,
 		},
 		{
-			name:               "old leaders terminating before new leaders exist, the set is UpdateInProgress",
-			deployRevision:     "rev-2",
-			observedGeneration: 3,
-			leaders:            []leader{{revision: "rev-1", terminating: true}, {revision: "rev-1", terminating: true}},
-			revisionKey:        "rev-2",
-			updateInProgress:   true,
-			wantConditions: []string{
-				string(leaderworkerset.LeaderWorkerSetProgressing),
-				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
-			},
+			name:                 "old leaders terminating before new leaders exist",
+			revision:             "rev-2",
+			leaders:              []leader{oldTerminating, oldTerminating},
+			updateInProgress:     true,
+			wantUpdateInProgress: true,
 		},
 		{
-			name:               "rollout finished, then replicas-only scale-up while an old leader is still terminating, the set is only Progressing",
-			deployRevision:     "rev-2",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:            []leader{{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-1", terminating: true}},
-			revisionKey:        "rev-2",
-			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:         "rollout finished, then replicas-only scale-up while an old leader is still terminating",
+			revision:     "rev-2",
+			deployStatus: twoReady,
+			leaders:      append(leaders(2, "rev-2"), oldTerminating),
 		},
 		{
-			name:               "rollout still in progress during scale-up while an old leader is terminating, the set is UpdateInProgress",
-			deployRevision:     "rev-2",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:            []leader{{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-1", terminating: true}},
-			revisionKey:        "rev-2",
-			updateInProgress:   true,
-			wantConditions: []string{
-				string(leaderworkerset.LeaderWorkerSetProgressing),
-				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
-			},
+			name:                 "rollout still in progress during scale-up while an old leader is terminating",
+			revision:             "rev-2",
+			deployStatus:         twoReady,
+			leaders:              append(leaders(2, "rev-2"), oldTerminating),
+			updateInProgress:     true,
+			wantUpdateInProgress: true,
 		},
 		{
-			name:               "old leader terminating after every new leader exists, the set is only Progressing",
-			deployRevision:     "rev-2",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 4},
-			leaders: []leader{
-				{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-2"},
-				{revision: "rev-1", terminating: true},
-			},
-			revisionKey:    "rev-2",
-			wantConditions: []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:         "old leader terminating after every new leader exists",
+			revision:     "rev-2",
+			deployStatus: appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 4},
+			leaders:      append(leaders(4, "rev-2"), oldTerminating),
 		},
 		{
-			name:               "old leader terminating after every new leader exists but none yet ready, the set is only Progressing",
-			deployRevision:     "rev-2",
-			observedGeneration: 3,
-			deployStatus:       appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 0, UpdatedReplicas: 4},
-			leaders: []leader{
-				{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-2"},
-				{revision: "rev-1", terminating: true},
-			},
-			revisionKey:    "rev-2",
-			wantConditions: []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:         "old leader terminating after every new leader exists but none yet ready",
+			revision:     "rev-2",
+			deployStatus: appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 0, UpdatedReplicas: 4},
+			leaders:      append(leaders(4, "rev-2"), oldTerminating),
 		},
 	}
 	for _, tc := range tests {
@@ -1086,12 +1055,15 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 					Name:       lws.Name,
 					Namespace:  lws.Namespace,
 					Generation: 3,
-					Labels:     map[string]string{leaderworkerset.RevisionKey: tc.deployRevision},
+					Labels:     map[string]string{leaderworkerset.RevisionKey: tc.revision},
 				},
 				Spec:   appsv1.DeploymentSpec{Replicas: ptr.To[int32](4)},
 				Status: tc.deployStatus,
 			}
-			deploy.Status.ObservedGeneration = tc.observedGeneration
+			deploy.Status.ObservedGeneration = 3
+			if tc.notObserved {
+				deploy.Status.ObservedGeneration = 2
+			}
 			objs := []client.Object{lws, deploy}
 			for i, l := range tc.leaders {
 				pod := &corev1.Pod{
@@ -1113,7 +1085,7 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			}
 
 			reconciler, k8sClient := lwsStatusNewReconciler(t, objs...)
-			available, err := reconciler.updateStatusHash(ctx, lws, tc.revisionKey)
+			available, err := reconciler.updateStatusHash(ctx, lws, tc.revision)
 			if err != nil {
 				t.Fatalf("updateStatusHash() unexpected error: %v", err)
 			}
@@ -1124,7 +1096,11 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(tc.wantConditions, lwsStatusTrueConditionTypes(&updated)); diff != "" {
+			wantConditions := []string{string(leaderworkerset.LeaderWorkerSetProgressing)}
+			if tc.wantUpdateInProgress {
+				wantConditions = append(wantConditions, string(leaderworkerset.LeaderWorkerSetUpdateInProgress))
+			}
+			if diff := cmp.Diff(wantConditions, lwsStatusTrueConditionTypes(&updated)); diff != "" {
 				t.Errorf("unexpected conditions (-want +got):\n%s", diff)
 			}
 		})
