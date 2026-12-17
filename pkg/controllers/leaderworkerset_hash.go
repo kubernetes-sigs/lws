@@ -28,6 +28,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -595,10 +596,13 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	// A rolling update is under way while the Deployment does not carry
 	// revisionKey yet or leader pods of an older revision remain. A replicas-only
 	// change keeps the revision, so missing new leader pods alone are not an update.
+	// Terminating old leaders keep a rollout that is already UpdateInProgress
+	// pending; after it has ended they are leftovers, not a new rollout.
 	rolloutPending := !deploymentCurrent
 	if deployRevision != "" {
 		rolloutPending = deployRevision != revisionKey || oldRevisionPodCount > 0 ||
-			(terminatingOldRevisionPodCount > 0 && currentRevisionPodCount < int(lwsReplicas))
+			(terminatingOldRevisionPodCount > 0 && currentRevisionPodCount < int(lwsReplicas) &&
+				apimeta.IsStatusConditionTrue(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetUpdateInProgress)))
 	}
 	updateInProgress := rolloutPending || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
 	available := deploymentCurrent && !degraded &&

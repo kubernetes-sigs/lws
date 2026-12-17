@@ -958,9 +958,9 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 		deployStatus       appsv1.DeploymentStatus
 		leaders            []leader
 		revisionKey        string
-		// staleUpdateInProgress starts the set with UpdateInProgress=True.
-		staleUpdateInProgress bool
-		wantConditions        []string
+		// updateInProgress starts the set with UpdateInProgress=True.
+		updateInProgress bool
+		wantConditions   []string
 	}{
 		{
 			name:               "replicas-only scale-up, the set is only Progressing",
@@ -981,14 +981,14 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
 		},
 		{
-			name:                  "replicas-only scale-up clears a stale UpdateInProgress while new leaders are missing",
-			deployRevision:        "rev-1",
-			observedGeneration:    3,
-			deployStatus:          appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
-			leaders:               []leader{{revision: "rev-1"}, {revision: "rev-1"}},
-			revisionKey:           "rev-1",
-			staleUpdateInProgress: true,
-			wantConditions:        []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+			name:               "replicas-only scale-up clears a stale UpdateInProgress while new leaders are missing",
+			deployRevision:     "rev-1",
+			observedGeneration: 3,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:            []leader{{revision: "rev-1"}, {revision: "rev-1"}},
+			revisionKey:        "rev-1",
+			updateInProgress:   true,
+			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
 		},
 		{
 			name:               "template change during a scale-up, the set is UpdateInProgress",
@@ -1020,6 +1020,29 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			observedGeneration: 3,
 			leaders:            []leader{{revision: "rev-1", terminating: true}, {revision: "rev-1", terminating: true}},
 			revisionKey:        "rev-2",
+			updateInProgress:   true,
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetProgressing),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+		{
+			name:               "rollout finished, then replicas-only scale-up while an old leader is still terminating, the set is only Progressing",
+			deployRevision:     "rev-2",
+			observedGeneration: 3,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:            []leader{{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-1", terminating: true}},
+			revisionKey:        "rev-2",
+			wantConditions:     []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+		{
+			name:               "rollout still in progress during scale-up while an old leader is terminating, the set is UpdateInProgress",
+			deployRevision:     "rev-2",
+			observedGeneration: 3,
+			deployStatus:       appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2},
+			leaders:            []leader{{revision: "rev-2"}, {revision: "rev-2"}, {revision: "rev-1", terminating: true}},
+			revisionKey:        "rev-2",
+			updateInProgress:   true,
 			wantConditions: []string{
 				string(leaderworkerset.LeaderWorkerSetProgressing),
 				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
@@ -1055,7 +1078,7 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			ctx := context.Background()
 			lws := lwsStatusHashLWS(4)
 			lws.Generation = 3
-			if tc.staleUpdateInProgress {
+			if tc.updateInProgress {
 				lws.Status.Conditions = []metav1.Condition{makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws)}
 			}
 			deploy := &appsv1.Deployment{
