@@ -23,6 +23,29 @@ The revision hash in the child resource name is dynamic across updates. Always s
 
 ---
 
+## Changing the Number of Roles
+
+Update `spec.roles` to add or remove roles during an ordinary rollout. The old
+and new revisions can have different role sets: each needs its own required roles
+to be Ready. The [Role Changes recordings](/disaggregated-set-trace-visualizer/#suite=role-changes)
+show two live harness examples, in both Ordinal and Hash modes:
+
+- **1 → 2:** replace 8 `aggregate` Pods with 3 `prefill` + 5 `decode` Pods. Keep Decode loading,
+  then release it and finish draining the old aggregate role.
+- **2 → 3:** add `encode` to `prefill` and `decode`. Keep Encode loading while the
+  old two-role revision continues serving.
+
+These examples use one Pod per group, `maxSurge: 2`, and `maxUnavailable: 0`.
+The 2 → 3 example uses two Pods per role. A removed role has a minimum one-group
+unavailability allowance: one of the eight old aggregate Pods can drain before
+the new roles are Ready, leaving seven Ready aggregate Pods. The retained
+Prefill/Decode roles keep their configured availability floors.
+
+The recordings test workload readiness and final Pod cleanup. Changing the role
+set does **not** configure the router or drain in-flight requests; coordinate
+those separately when migrating a serving deployment. These are ordinary
+rollouts, not partial canary holds.
+
 ## Role Configuration Fields
 
 A `DisaggregatedSet` spec defines a `roles` list where each entry represents a role (`DisaggregatedRoleSpec`):
