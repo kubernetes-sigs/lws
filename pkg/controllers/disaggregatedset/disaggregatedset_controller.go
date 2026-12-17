@@ -77,6 +77,15 @@ func NewDisaggregatedSetReconciler(c client.Client, scheme *runtime.Scheme, reco
 	}
 }
 
+// managedByExternalController returns the value of spec.managedBy when it names
+// a controller other than the built-in one, and nil otherwise.
+func managedByExternalController(ds *disaggregatedsetv1.DisaggregatedSet) *string {
+	if manager := ds.Spec.ManagedBy; manager != nil && *manager != disaggregatedsetv1.DisaggregatedSetControllerName {
+		return manager
+	}
+	return nil
+}
+
 // +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets/finalizers,verbs=update
@@ -95,6 +104,15 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err := r.Get(ctx, req.NamespacedName, disaggregatedSet)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, err
+	}
+	// A DisaggregatedSet managed by another controller, for example a
+	// MultiKueue manager cluster dispatching it to a worker cluster, gets no
+	// children or status writes from this controller.
+	if err == nil {
+		if manager := managedByExternalController(disaggregatedSet); manager != nil {
+			log.V(5).Info("Skipping DisaggregatedSet managed by a different controller", "name", disaggregatedSet.Name, "namespace", disaggregatedSet.Namespace, "managedBy", *manager)
+			return ctrl.Result{}, nil
+		}
 	}
 	if err != nil || !disaggregatedSet.DeletionTimestamp.IsZero() {
 		r.staleStatusVersions.Remove(req.NamespacedName)
