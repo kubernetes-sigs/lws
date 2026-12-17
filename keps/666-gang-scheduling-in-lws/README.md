@@ -613,6 +613,12 @@ on all three; kube-controller-manager runs PodGroup protection. Enable the
 optional 1.37 gates for topology, shared claims, preemption policy, and CPG as
 needed. API or scheduler failure is surfaced on the LWS; pods stay blocked.
 
+CompositePodGroup is `v1alpha3` and depends on
+`TopologyAwareWorkloadScheduling`. LWS reads CompositePodGroups directly from
+the API server and only for a delegated LWS that names a parent, so the
+manager starts and other objects reconcile when the API is not served. The
+manager role gets `get` on `compositepodgroups`.
+
 ## Design Details
 
 ### Compiling an LWS into a Workload
@@ -898,11 +904,28 @@ group management:
 5. The resulting root LWS group sets `parentCompositePodGroupName` when the
    parent annotation is present; LWS then owns all internal descendant links.
 
-The annotations are controller-to-controller linkage and are immutable once
-`spec.scheduling` is set. A delegated LWS's controller owner cannot be swapped
-for a different one. Reject a missing template, invalid owner chain, or
-missing parent CPG. Block pods until the delegated Workload and required parent
-instance exist.
+The annotations are controller-to-controller linkage and are immutable
+once `spec.scheduling` is set. A delegated LWS's controller owner cannot be
+swapped for a different one. Reject a missing template or an invalid owner
+chain. Block pods until the delegated Workload and required parent instance
+exist.
+
+The parent linkage is a Phase 2 behavior, behind the LWS
+`WorkloadAwareSchedulingCompositePodGroup` gate. Without the gate the
+annotation is accepted and not used, as in Phase 1. With it:
+
+- LWS reads the named CPG before it creates any pod or group. The CPG must
+  exist, must not be terminating, must reference the delegated Workload, and
+  the selected template must be a child of the template the CPG was created
+  from. A PodGroup template nested in a composite template is resolved like a
+  top-level one.
+- Until the CPG exists, `WorkloadSchedulingCreated` is False with reason
+  `ParentCompositePodGroupNotReady`, the leader StatefulSet is not created or
+  scaled up, and a gated leader pod keeps its gate. LWS does not watch
+  CompositePodGroups: the API is alpha and may not be served. It reads the CPG
+  from the API server and checks again every few seconds.
+- `parentCompositePodGroupName` is immutable. A PodGroup created before the
+  gate was enabled stays a root until its group is replaced.
 
 In Phase 2, `group-template-name` selects the LWS root composite template; LWS
 then materializes that CPG and its replica and role descendants, so delegated
@@ -994,7 +1017,12 @@ Compilation and object creation are idempotent:
 - immutable-field drift produces an event and condition instead of deleting
   and recreating live objects automatically;
 - API errors requeue with backoff and block only replicas whose scheduling
-  prerequisites are incomplete.
+  prerequisites are incomplete;
+- a missing or terminating parent CPG sets `ParentCompositePodGroupNotReady`
+  and is checked again at a fixed interval, and a missing delegated Workload
+  sets `ParentWorkloadNotReady`;
+- a parent CPG of another Workload, or a template that is not a child of the
+  parent's template, sets `InvalidSchedulingConfiguration`.
 
 LWS never silently removes `spec.schedulingGroup` or falls back to Basic when
 Gang was requested. Such fallback could create a partially running replica
@@ -1319,6 +1347,12 @@ to existing tests to make this code solid before implementation.
 - Delegated whole-LWS and replica modes with the template annotation in Phase
   1, explicit rejection of delegated role mode in Phase 1, and delegated root
   CPG plus role descendants in Phase 2.
+- Delegated parent linkage in Phase 2: pods and PodGroups stay blocked while
+  the named parent CPG does not exist, creating it resumes the reconcile, and
+  the PodGroups reference it. With the gate disabled the annotation is not
+  used.
+- An LWS without delegation annotations creates and reads no CPG with the
+  gate enabled.
 - Status conditions and events for invalid configuration, missing parent, and
   API errors.
 - Legacy Volcano behavior when `spec.scheduling` is absent.
@@ -1365,7 +1399,9 @@ to existing tests to make this code solid before implementation.
 
 **Alpha 2 (CompositePodGroup)**
 
-- Add a separate, default-off LWS gate for nested scheduling.
+- Add a separate, default-off LWS gate for nested scheduling,
+  `WorkloadAwareSchedulingCompositePodGroup`.
+- For a delegated LWS, attach its groups to the parent CPG.
 - Compile multi-level configurations into root and replica CPGs with
   leader/worker PodGroup leaves, without changing `spec.scheduling`.
 - Implement hierarchical lifecycle, status, scale, rollout, and e2e coverage.
@@ -1403,6 +1439,8 @@ to existing tests to make this code solid before implementation.
   delegation, and same-revision leader-recreation isolation.
 - 2026-09-15: Restricted `resourceClaims` to leader/worker leaves, matching
   [JobSet KEP-969][jobset-kep969].
+- 2026-12-07: Phase 2 delegation attaches the groups of a delegated LWS to
+  the parent CPG.
 
 [lws-pr-844]: https://github.com/kubernetes-sigs/lws/pull/844
 

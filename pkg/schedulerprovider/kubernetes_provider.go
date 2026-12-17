@@ -18,6 +18,7 @@ package schedulerprovider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"reflect"
@@ -26,6 +27,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -43,6 +45,7 @@ import (
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/features"
 	podutils "sigs.k8s.io/lws/pkg/utils/pod"
 )
 
@@ -199,16 +202,26 @@ func isGroupIncarnation(s string) bool {
 // KubernetesProvider manages upstream Workload and PodGroup resources.
 type KubernetesProvider struct {
 	client client.Client
+	// reader reads CompositePodGroups. They are not cached: the API is alpha
+	// and may not be served, and an informer for it would never sync.
+	reader client.Reader
 }
 
 func NewKubernetesProvider(c client.Client) *KubernetesProvider {
-	return &KubernetesProvider{client: c}
+	return &KubernetesProvider{client: c, reader: c}
+}
+
+// WithAPIReader makes the provider read CompositePodGroups through reader,
+// which must not be backed by the manager cache.
+func (p *KubernetesProvider) WithAPIReader(reader client.Reader) *KubernetesProvider {
+	p.reader = reader
+	return p
 }
 
 // ReconcileScheduling creates controller-level scheduling objects before pods:
 //   - find or create the Workload (or look up a parent-owned delegated Workload)
 //   - create or update the whole-LWS PodGroup when in whole-LWS mode
-//   - require a parent CompositePodGroup to exist when that annotation is set
+//   - require the parent CompositePodGroup named by the annotation to exist
 //   - delete unused LWS-owned PodGroups that no longer have member pods
 //
 // In replica and role modes (both Ordinal and Hash groupIdentity), per-replica
@@ -221,6 +234,12 @@ func (p *KubernetesProvider) ReconcileScheduling(ctx context.Context, lws *leade
 	}
 
 	persisted, err := p.reconcileWorkload(ctx, lws)
+	if err != nil {
+		return err
+	}
+	// Resolved in every mode, so no leader pod is created before the parent
+	// CompositePodGroup of its groups exists.
+	delegation, err := p.resolveDelegation(ctx, lws, persisted)
 	if err != nil {
 		return err
 	}
@@ -243,6 +262,9 @@ func (p *KubernetesProvider) ReconcileScheduling(ctx context.Context, lws *leade
 	for _, group := range groups {
 		desiredGroups[group.name] = struct{}{}
 	}
+	for i := range groups {
+		delegation.apply(&groups[i])
+	}
 	if err := p.ensurePodGroups(ctx, lws, persisted, groups); err != nil {
 		return err
 	}
@@ -255,24 +277,22 @@ func (p *KubernetesProvider) ReconcileScheduling(ctx context.Context, lws *leade
 
 // ensurePodGroups materializes the given PodGroups from the persisted Workload
 // templates and reconciles the mutable fields of the ones that already exist.
+// The groups of a delegated LWS already name the parent's templates, see
+// delegation.apply.
 func (p *KubernetesProvider) ensurePodGroups(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, persisted *schedulingv1beta1.Workload, groups []desiredPodGroup) error {
 	if len(groups) == 0 {
 		return nil
 	}
-	materializer := workloadbuilder.NewBuilderFromExistingWorkload(persisted, workloadbuilder.BuildOptions{
+	delegated := lws.Annotations[GroupTemplateNameAnnotation] != ""
+	templates := persisted
+	if delegated {
+		templates = withNestedPodGroupTemplates(persisted)
+	}
+	materializer := workloadbuilder.NewBuilderFromExistingWorkload(templates, workloadbuilder.BuildOptions{
 		Owner: metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet")),
 	})
-	// TODO(phase2): honor ParentCompositePodGroupAnnotation by reading the named
-	// CompositePodGroup (API reader or dedicated RBAC, not the cached client)
-	// and setting PodGroup.Spec.ParentCompositePodGroupName. A cached Get
-	// without list/watch stalls the reconciler.
-	parentTemplateName := lws.Annotations[GroupTemplateNameAnnotation]
-	delegated := parentTemplateName != ""
 	for _, group := range groups {
 		name := group.name
-		if delegated {
-			group.templateName = parentTemplateName
-		}
 		podGroup, err := materializer.NewPodGroup(name, group.templateName)
 		if err != nil {
 			return NewReconcileError(ReasonInvalidSchedulingConfiguration, fmt.Errorf("materialize PodGroup %q: %w", name, err))
@@ -303,6 +323,7 @@ func (p *KubernetesProvider) ensurePodGroups(ctx context.Context, lws *leaderwor
 			Kind:       "PodGroup",
 		}
 		podGroup.Labels = group.labels
+		podGroup.Spec.ParentCompositePodGroupName = group.parent
 		if !delegated {
 			attachWorkloadOwnerReference(podGroup, persisted)
 		}
@@ -346,6 +367,8 @@ type desiredPodGroup struct {
 	// the template minimum is used instead, and an existing per-replica
 	// PodGroup keeps its minimum.
 	gangMinCount *int32
+	// parent, when set, names the CompositePodGroup the PodGroup is attached to.
+	parent *string
 }
 
 func desiredPodGroups(lws *leaderworkerset.LeaderWorkerSet, replicas int32, _ string) ([]desiredPodGroup, error) {
@@ -504,6 +527,12 @@ func updateMutablePodGroupFields(ctx context.Context, c client.Client, current, 
 	}
 	desiredSpec.Priority = currentSpec.Priority
 	desiredSpec.PreemptionPolicy = currentSpec.PreemptionPolicy
+	if currentSpec.ParentCompositePodGroupName == nil {
+		// A PodGroup created before the parent linkage was honored has no
+		// parent, and the field is immutable. It stays a root until its group
+		// is replaced.
+		desiredSpec.ParentCompositePodGroupName = nil
+	}
 	defaultDisruptionMode := func(spec *schedulingv1beta1.PodGroupSpec) {
 		if spec.DisruptionMode == nil {
 			spec.DisruptionMode = &schedulingv1beta1.DisruptionMode{
@@ -938,7 +967,142 @@ func (p *KubernetesProvider) CreatePodGroupIfNotExists(ctx context.Context, lws 
 	if err != nil {
 		return err
 	}
+	delegation, err := p.resolveDelegation(ctx, lws, persisted)
+	if err != nil {
+		return err
+	}
+	for i := range groups {
+		delegation.apply(&groups[i])
+	}
 	return p.ensurePodGroups(ctx, lws, persisted, groups)
+}
+
+// delegation says how the groups of a delegated LWS attach to the Workload of
+// its parent. The zero value is an LWS that is not delegated.
+type delegation struct {
+	// templateName is the value of GroupTemplateNameAnnotation.
+	templateName string
+	// parent names the CompositePodGroup the groups of the LWS are attached
+	// to, or is nil.
+	parent *string
+}
+
+// apply points group at the template and the parent group of the delegation.
+func (d delegation) apply(group *desiredPodGroup) {
+	if d.templateName == "" {
+		return
+	}
+	group.templateName = d.templateName
+	group.parent = d.parent
+}
+
+// resolveDelegation reads how a delegated LWS attaches to workload, the
+// Workload of its parent. With ParentCompositePodGroupAnnotation the PodGroups
+// of the LWS are attached to that CompositePodGroup, and the selected template
+// has to be a child of the template the CompositePodGroup was created from.
+//
+// Parent CompositePodGroups are only used with the
+// WorkloadAwareSchedulingCompositePodGroup gate. Without it the parent
+// annotation is ignored, as in Phase 1.
+func (p *KubernetesProvider) resolveDelegation(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, workload *schedulingv1beta1.Workload) (delegation, error) {
+	templateName := lws.Annotations[GroupTemplateNameAnnotation]
+	if templateName == "" {
+		return delegation{}, nil
+	}
+	d := delegation{templateName: templateName}
+	if !features.Enabled(features.WorkloadAwareSchedulingCompositePodGroup) {
+		return d, nil
+	}
+	parentName, parentTemplate, err := p.parentCompositePodGroup(ctx, lws, workload)
+	if err != nil {
+		return d, err
+	}
+	if parentName == nil {
+		return d, nil
+	}
+	if !slices.ContainsFunc(parentTemplate.PodGroupTemplates, func(t schedulingv1beta1.PodGroupTemplate) bool { return t.Name == templateName }) {
+		return d, NewReconcileError(ReasonInvalidSchedulingConfiguration,
+			fmt.Errorf("template %q is not a child of %q, the template of parent CompositePodGroup %s", templateName, parentTemplate.Name, *parentName))
+	}
+	d.parent = parentName
+	return d, nil
+}
+
+// parentCompositePodGroup returns the name of the CompositePodGroup named by
+// ParentCompositePodGroupAnnotation and the Workload template it was created
+// from, or nil when the annotation is not set.
+//
+// The parent has to exist and belong to workload, the delegated Workload. Until
+// then a ReasonParentCompositePodGroupNotReady error keeps the callers from
+// creating pods and groups: a group that names a missing parent could not be
+// attached later, since the field is immutable.
+func (p *KubernetesProvider) parentCompositePodGroup(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, workload *schedulingv1beta1.Workload) (*string, *schedulingv1beta1.CompositePodGroupTemplate, error) {
+	name := lws.Annotations[ParentCompositePodGroupAnnotation]
+	if name == "" {
+		return nil, nil, nil
+	}
+	key := types.NamespacedName{Namespace: lws.Namespace, Name: name}
+	parent := &schedulingv1alpha3.CompositePodGroup{}
+	if err := p.reader.Get(ctx, key, parent); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, NewReconcileError(ReasonParentCompositePodGroupNotReady, fmt.Errorf("parent CompositePodGroup %s does not exist yet", key))
+		}
+		return nil, nil, workloadAPIError(ReasonParentCompositePodGroupNotReady, fmt.Errorf("get parent CompositePodGroup %s: %w", key, err))
+	}
+	if !parent.DeletionTimestamp.IsZero() {
+		return nil, nil, NewReconcileError(ReasonParentCompositePodGroupNotReady, fmt.Errorf("parent CompositePodGroup %s is being deleted", key))
+	}
+	ref := parent.Spec.WorkloadRef
+	if ref == nil || ref.WorkloadName != workload.Name {
+		return nil, nil, NewReconcileError(ReasonInvalidSchedulingConfiguration, fmt.Errorf("parent CompositePodGroup %s does not belong to Workload %s", key, workload.Name))
+	}
+	template := findCompositePodGroupTemplate(workload.Spec.CompositePodGroupTemplates, ref.TemplateName)
+	if template == nil {
+		return nil, nil, NewReconcileError(ReasonInvalidSchedulingConfiguration, fmt.Errorf("template %q of parent CompositePodGroup %s is not in Workload %s", ref.TemplateName, key, workload.Name))
+	}
+	return &name, template, nil
+}
+
+// IsParentNotReady reports whether err means that a delegated LWS waits for
+// its parent CompositePodGroup. Nothing notifies LWS when the parent shows up,
+// so callers poll instead of backing off.
+func IsParentNotReady(err error) bool {
+	var reconcileErr *ReconcileError
+	return errors.As(err, &reconcileErr) && reconcileErr.Reason == ReasonParentCompositePodGroupNotReady
+}
+
+// findCompositePodGroupTemplate returns the template called name anywhere in
+// the composite template tree, or nil. Template names are unique in a Workload.
+func findCompositePodGroupTemplate(templates []schedulingv1beta1.CompositePodGroupTemplate, name string) *schedulingv1beta1.CompositePodGroupTemplate {
+	for i := range templates {
+		if templates[i].Name == name {
+			return &templates[i]
+		}
+		if found := findCompositePodGroupTemplate(templates[i].CompositePodGroupTemplates, name); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// withNestedPodGroupTemplates returns a copy of workload whose top-level
+// PodGroup templates also list the ones nested in composite templates.
+// workloadbuilder resolves top-level templates only, and a parent places the
+// template it delegates below the composite template of the parent group.
+func withNestedPodGroupTemplates(workload *schedulingv1beta1.Workload) *schedulingv1beta1.Workload {
+	if len(workload.Spec.CompositePodGroupTemplates) == 0 {
+		return workload
+	}
+	flat := workload.DeepCopy()
+	var collect func([]schedulingv1beta1.CompositePodGroupTemplate)
+	collect = func(templates []schedulingv1beta1.CompositePodGroupTemplate) {
+		for i := range templates {
+			flat.Spec.PodGroupTemplates = append(flat.Spec.PodGroupTemplates, templates[i].PodGroupTemplates...)
+			collect(templates[i].CompositePodGroupTemplates)
+		}
+	}
+	collect(workload.Spec.CompositePodGroupTemplates)
+	return flat
 }
 
 // podGroupsReadyForAdmittedLeader reports whether the PodGroups of an admitted

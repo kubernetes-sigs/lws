@@ -27,6 +27,7 @@ import (
 	"github.com/onsi/gomega"
 	. "github.com/onsi/gomega"
 
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -77,8 +78,8 @@ var _ = BeforeSuite(func() {
 	testEnv = &envtest.Environment{
 		ControlPlane: envtest.ControlPlane{
 			APIServer: &envtest.APIServer{Args: []string{
-				"--feature-gates=GenericWorkload=true",
-				"--runtime-config=scheduling.k8s.io/v1beta1=true",
+				"--feature-gates=GenericWorkload=true,TopologyAwareWorkloadScheduling=true,CompositePodGroup=true",
+				"--runtime-config=scheduling.k8s.io/v1beta1=true,scheduling.k8s.io/v1alpha3=true",
 			}},
 		},
 		CRDDirectoryPaths: []string{
@@ -113,6 +114,8 @@ var _ = BeforeSuite(func() {
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	err = schedulingv1beta1.AddToScheme(scheme.Scheme)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	err = schedulingv1alpha3.AddToScheme(scheme.Scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	//+kubebuilder:scaffold:scheme
 
@@ -133,7 +136,7 @@ var _ = BeforeSuite(func() {
 		string(features.AutoComputeDomain): true,
 	})).To(Succeed())
 
-	kubernetesProvider := schedulerprovider.NewKubernetesProvider(k8sManager.GetClient())
+	kubernetesProvider := schedulerprovider.NewKubernetesProvider(k8sManager.GetClient()).WithAPIReader(k8sManager.GetAPIReader())
 	lwsController := controllers.NewLeaderWorkerSetReconciler(k8sManager.GetClient(), k8sManager.GetScheme(), k8sManager.GetEventRecorder("leaderworkerset"), kubernetesProvider)
 
 	err = controllers.SetupIndexes(k8sManager.GetFieldIndexer())

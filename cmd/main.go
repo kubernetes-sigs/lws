@@ -257,6 +257,9 @@ func setupControllers(mgr ctrl.Manager, cfg configapi.Configuration) (schedulerp
 		if err != nil {
 			return nil, "", fmt.Errorf("creating scheduler provider %q: %w", providerType, err)
 		}
+		if kubernetesProvider, ok := sp.(*schedulerprovider.KubernetesProvider); ok {
+			kubernetesProvider.WithAPIReader(mgr.GetAPIReader())
+		}
 		setupLog.Info("Gang scheduling enabled", "provider", providerType)
 	}
 	if features.Enabled(features.AutoComputeDomain) {

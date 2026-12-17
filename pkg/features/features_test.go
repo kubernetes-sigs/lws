@@ -46,5 +46,5 @@ func TestUnknownFeatureGateRejected(t *testing.T) {
 }
 
 func TestKnown(t *testing.T) {
-	assert.Equal(t, []string{string(AutoComputeDomain), string(WorkloadAwareScheduling)}, Known())
+	assert.Equal(t, []string{string(AutoComputeDomain), string(WorkloadAwareScheduling), string(WorkloadAwareSchedulingCompositePodGroup)}, Known())
 }

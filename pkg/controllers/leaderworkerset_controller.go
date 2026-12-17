@@ -168,6 +168,7 @@ func NewLeaderWorkerSetReconciler(client client.Client, scheme *runtime.Scheme, 
 //+kubebuilder:rbac:groups=apps,resources=controllerrevisions/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=apps,resources=controllerrevisions/finalizers,verbs=update
 //+kubebuilder:rbac:groups=scheduling.k8s.io,resources=workloads;podgroups,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=scheduling.k8s.io,resources=compositepodgroups,verbs=get
 
 func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	// Get leaderworkerset object
@@ -546,8 +547,16 @@ func (r *LeaderWorkerSetReconciler) handleWorkloadSchedulingError(
 			return ctrl.Result{}, errors.Join(err, statusErr)
 		}
 	}
+	if schedulerprovider.IsParentNotReady(err) {
+		return ctrl.Result{RequeueAfter: parentNotReadyRequeueDelay}, nil
+	}
 	return ctrl.Result{}, err
 }
+
+// parentNotReadyRequeueDelay is how often a delegated LWS checks for a parent
+// CompositePodGroup that does not exist yet. CompositePodGroups are not
+// watched, and the retry backoff would grow to minutes.
+const parentNotReadyRequeueDelay = 5 * time.Second
 
 func (r *LeaderWorkerSetReconciler) scaleDownLeaderStatefulSet(ctx context.Context, leaderSts *appsv1.StatefulSet, desiredReplicas, partition int32) error {
 	if leaderSts.Spec.Replicas == nil || desiredReplicas >= *leaderSts.Spec.Replicas {
