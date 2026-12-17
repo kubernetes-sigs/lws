@@ -19,6 +19,7 @@ package disaggregatedset
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -1524,6 +1525,95 @@ func TestScalingDuringRolloutAppliesTargetDrainBeforeGrowth(t *testing.T) {
 				assert.Equal(t, []string{"decode=4", "prefill=8"}, writes)
 				assertRevisionReplicas(t, c, "target", [2]int32{8, 4})
 			}
+		})
+	}
+}
+
+// TestExternalChildScaleIsOverwritten checks that a foreign write to a child
+// LWS spec.replicas (kubectl scale on the LWS, or an HPA aimed at it) is undone
+// for a role with subRoles, as it is for an ordinary role, instead of failing
+// every reconcile and status update on the issued-counts sum check.
+func TestExternalChildScaleIsOverwritten(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity leaderworkersetv1.GroupIdentityType
+		subRoles bool
+		external int32
+	}{
+		{name: "ordinary role", identity: leaderworkersetv1.GroupIdentityOrdinal, external: 3},
+		{name: "partitioned role scaled up", identity: leaderworkersetv1.GroupIdentityOrdinal, subRoles: true, external: 3},
+		{name: "partitioned role scaled down", identity: leaderworkersetv1.GroupIdentityOrdinal, subRoles: true, external: 1},
+		{name: "partitioned Hash role", identity: leaderworkersetv1.GroupIdentityHash, subRoles: true, external: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSubRoleFixtureForIdentity(t, tc.identity, 0, "a", "b")
+			role := disaggregatedsetv1.DisaggregatedRoleSpec{Name: "model"}
+			desired := map[string]int{"model": 2}
+			lws := f.observe().LWS
+			if tc.subRoles {
+				role.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{{Name: "a"}, {Name: "b"}}
+				desired["model/a"], desired["model/b"] = 1, 1
+			} else {
+				delete(lws.Annotations, subRoleReplicasAnnotation)
+				delete(lws.Annotations, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey)
+			}
+			f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{role}
+
+			lws.Spec.Replicas = ptr.To(tc.external)
+			require.NoError(t, f.manager.client.Update(t.Context(), lws))
+
+			r := newTestReconciler(f.manager.client)
+			r.LWSManager = f.manager
+			for range 2 {
+				lws = f.observe().LWS
+				revision := lws.Labels[disaggregatedsetv1.RevisionLabelKey]
+				current := &disaggregatedsetutils.RevisionRoles{Revision: revision, Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{"model": lws}}
+				_, err := r.reconcileCurrentRevision(t.Context(), f.ds, 0, revision, current, desired)
+				require.NoError(t, err)
+				require.NoError(t, r.updateStatus(t.Context(), f.ds, []string{"model"}, revision, desired, nil, ptr.To(false), ""))
+			}
+			lws = f.observe().LWS
+			require.EqualValues(t, 2, getLWSReplicas(lws), "the controller overwrites the external replica change")
+			if tc.subRoles {
+				require.JSONEq(t, `{"a":1,"b":1}`, lws.Annotations[subRoleReplicasAnnotation])
+			}
+		})
+	}
+}
+
+// TestExternalChildScaleDuringPendingPlanIsOverwritten checks that a foreign
+// write to spec.replicas while a drain plan is still pending is undone before
+// the plan resumes, so the plan does not wait for a physical count it never issued.
+func TestExternalChildScaleDuringPendingPlanIsOverwritten(t *testing.T) {
+	for _, external := range []int32{3, 1} {
+		t.Run(fmt.Sprint(external), func(t *testing.T) {
+			f := newSubRoleFixtureForIdentity(t, leaderworkersetv1.GroupIdentityHash, 0, "a", "a", "b")
+			err := f.scale(map[string]int{"a": 2})
+			require.True(t, err == nil || errors.Is(err, errReplicaGroupsPending), "%v", err)
+			var lws *leaderworkersetv1.LeaderWorkerSet
+			for range 12 {
+				f.sync()
+				if lws = f.observe().LWS; getLWSReplicas(lws) == 2 && lws.Annotations[subRolePlanAnnotation] != "" {
+					break
+				}
+				f.native()
+			}
+			require.EqualValues(t, 2, getLWSReplicas(lws))
+			plan := lws.Annotations[subRolePlanAnnotation]
+			require.NotEmpty(t, plan, "the issued drain is still pending")
+
+			lws.Spec.Replicas = ptr.To(external)
+			require.NoError(t, f.manager.client.Update(t.Context(), lws))
+			f.sync()
+			lws = f.observe().LWS
+			require.EqualValues(t, 2, getLWSReplicas(lws), "restore the issued sum before replaying the plan")
+			require.Equal(t, plan, lws.Annotations[subRolePlanAnnotation], "keep the accepted plan and Ready floor")
+
+			for range 12 {
+				f.native()
+				f.sync()
+			}
+			assertHashSubRoleCounts(t, f, map[string]int{"a": 2, "b": 0})
 		})
 	}
 }
