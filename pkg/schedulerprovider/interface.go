@@ -44,6 +44,11 @@ const (
 	// GroupTemplateNameAnnotation names a template in a parent-owned Workload.
 	// Set by the user or parent controller, not by LWS.
 	GroupTemplateNameAnnotation = "scheduling.k8s.io/group-template-name"
+	// ParentWorkloadNameAnnotation names the parent-owned Workload that holds
+	// the template. Set by the user or parent controller, not by LWS. Requires
+	// GroupTemplateNameAnnotation. Without it LWS looks the Workload up through
+	// its controller-owner chain.
+	ParentWorkloadNameAnnotation = "scheduling.k8s.io/workload-name"
 	// ParentCompositePodGroupAnnotation names a parent CompositePodGroup.
 	// Set by the user or parent controller, not by LWS. Requires GroupTemplateNameAnnotation.
 	// Phase 1 accepts the annotation and does not read or attach that CPG.

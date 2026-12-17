@@ -1103,6 +1103,98 @@ func TestKubernetesProviderDelegatedWorkload(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "a delegated LWS must not create a second Workload")
 }
 
+func TestKubernetesProviderDelegatedWorkloadName(t *testing.T) {
+	ctx := context.Background()
+	parentOwner := metav1.OwnerReference{
+		APIVersion: "example.test/v1",
+		Kind:       "ParentJob",
+		Name:       "parent",
+		UID:        types.UID("parent-uid"),
+		Controller: ptr.To(true),
+	}
+	parentWorkload := func(name string, owner metav1.OwnerReference) *schedulingv1beta1.Workload {
+		return &schedulingv1beta1.Workload{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", OwnerReferences: []metav1.OwnerReference{owner}},
+			Spec: schedulingv1beta1.WorkloadSpec{
+				ControllerRef: &schedulingv1beta1.TypedLocalObjectReference{APIGroup: "example.test", Kind: owner.Kind, Name: owner.Name},
+				PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+					Name: "child-template",
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 3},
+					},
+				}},
+			},
+		}
+	}
+	// owned is found through the controller-owner chain. named has another
+	// controller, so only the annotation leads to it.
+	owned := parentWorkload("owned-workload", parentOwner)
+	otherOwner := parentOwner
+	otherOwner.Name, otherOwner.UID = "other-parent", types.UID("other-parent-uid")
+	named := parentWorkload("named-workload", otherOwner)
+	delegatedLWS := func(annotations map[string]string) *leaderworkerset.LeaderWorkerSet {
+		lws := testScheduledLWS()
+		lws.OwnerReferences = []metav1.OwnerReference{parentOwner}
+		lws.Annotations = annotations
+		return lws
+	}
+	materialize := func(t *testing.T, lws *leaderworkerset.LeaderWorkerSet, objs ...client.Object) (string, error) {
+		t.Helper()
+		fakeClient := newKubernetesFakeClientBuilder().WithObjects(objs...).Build()
+		provider := NewKubernetesProvider(fakeClient)
+		if err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1"); err != nil {
+			return "", err
+		}
+		if err := provider.CreatePodGroupIfNotExists(ctx, lws, ordinalLeaderPod(lws, "0")); err != nil {
+			return "", err
+		}
+		groups := &schedulingv1beta1.PodGroupList{}
+		require.NoError(t, fakeClient.List(ctx, groups, client.InNamespace("default")))
+		require.Len(t, groups.Items, 1)
+		return groups.Items[0].Spec.WorkloadRef.WorkloadName, nil
+	}
+
+	t.Run("uses the Workload named by the annotation", func(t *testing.T) {
+		lws := delegatedLWS(map[string]string{
+			GroupTemplateNameAnnotation:  "child-template",
+			ParentWorkloadNameAnnotation: "named-workload",
+		})
+		got, err := materialize(t, lws, owned, named)
+		require.NoError(t, err)
+		assert.Equal(t, "named-workload", got)
+	})
+
+	t.Run("falls back to the controller-owner walk without the annotation", func(t *testing.T) {
+		lws := delegatedLWS(map[string]string{GroupTemplateNameAnnotation: "child-template"})
+		got, err := materialize(t, lws, owned, named)
+		require.NoError(t, err)
+		assert.Equal(t, "owned-workload", got)
+	})
+
+	t.Run("waits for a named Workload that does not exist yet", func(t *testing.T) {
+		lws := delegatedLWS(map[string]string{
+			GroupTemplateNameAnnotation:  "child-template",
+			ParentWorkloadNameAnnotation: "named-workload",
+		})
+		_, err := materialize(t, lws, owned)
+		require.ErrorContains(t, err, "default/named-workload")
+		assert.Equal(t, ReasonParentWorkloadNotReady, ReconcileErrorReason(err), "must not fall back to the owner walk")
+	})
+
+	t.Run("rejects the Workload of the LWS itself", func(t *testing.T) {
+		lws := testScheduledLWS()
+		fakeClient := newKubernetesFakeClientBuilder().Build()
+		provider := NewKubernetesProvider(fakeClient)
+		require.NoError(t, provider.ReconcileScheduling(ctx, lws, 2, "revision-1"))
+		lws.Annotations = map[string]string{
+			GroupTemplateNameAnnotation:  replicaWorkloadTemplateName,
+			ParentWorkloadNameAnnotation: KubernetesWorkloadName(lws),
+		}
+		err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.ErrorContains(t, err, "owned by this LeaderWorkerSet")
+	})
+}
+
 func TestKubernetesProviderDelegatedWorkloadToleratesParentMinCountChange(t *testing.T) {
 	ctx := context.Background()
 	controller := true
