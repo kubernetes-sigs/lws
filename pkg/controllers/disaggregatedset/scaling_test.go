@@ -19,6 +19,7 @@ package disaggregatedset
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -1576,6 +1577,43 @@ func TestExternalChildScaleIsOverwritten(t *testing.T) {
 			if tc.subRoles {
 				require.JSONEq(t, `{"a":1,"b":1}`, lws.Annotations[subRoleReplicasAnnotation])
 			}
+		})
+	}
+}
+
+// TestExternalChildScaleDuringPendingPlanIsOverwritten checks that a foreign
+// write to spec.replicas while a drain plan is still pending is undone before
+// the plan resumes, so the plan does not wait for a physical count it never issued.
+func TestExternalChildScaleDuringPendingPlanIsOverwritten(t *testing.T) {
+	for _, external := range []int32{3, 1} {
+		t.Run(fmt.Sprint(external), func(t *testing.T) {
+			f := newSubRoleFixtureForIdentity(t, leaderworkersetv1.GroupIdentityHash, 0, "a", "a", "b")
+			err := f.scale(map[string]int{"a": 2})
+			require.True(t, err == nil || errors.Is(err, errReplicaGroupsPending), "%v", err)
+			var lws *leaderworkersetv1.LeaderWorkerSet
+			for range 12 {
+				f.sync()
+				if lws = f.observe().LWS; getLWSReplicas(lws) == 2 && lws.Annotations[subRolePlanAnnotation] != "" {
+					break
+				}
+				f.native()
+			}
+			require.EqualValues(t, 2, getLWSReplicas(lws))
+			plan := lws.Annotations[subRolePlanAnnotation]
+			require.NotEmpty(t, plan, "the issued drain is still pending")
+
+			lws.Spec.Replicas = ptr.To(external)
+			require.NoError(t, f.manager.client.Update(t.Context(), lws))
+			f.sync()
+			lws = f.observe().LWS
+			require.EqualValues(t, 2, getLWSReplicas(lws), "restore the issued sum before replaying the plan")
+			require.Equal(t, plan, lws.Annotations[subRolePlanAnnotation], "keep the accepted plan and Ready floor")
+
+			for range 12 {
+				f.native()
+				f.sync()
+			}
+			assertHashSubRoleCounts(t, f, map[string]int{"a": 2, "b": 0})
 		})
 	}
 }

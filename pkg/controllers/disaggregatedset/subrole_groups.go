@@ -327,6 +327,11 @@ func (m *LeaderWorkerSetManager) syncSubRoles(ctx context.Context, ds *disaggv1.
 	}
 	// Accepted assignments finish even if baseline metadata or new requests are invalid.
 	if state.pending != nil {
+		// Assignments wait for the issued physical count, so undo a foreign
+		// spec.replicas write first. saveSubRoles keeps the plan and Ready floor.
+		if state.issued != nil && countSubRoles(state.issued) != int(getLWSReplicas(lws)) {
+			return state, m.saveSubRoles(ctx, state)
+		}
 		return state, m.syncSubRoleAssignments(ctx, state)
 	}
 	if state.initial, err = subRoleCounts(lws, disaggv1.InitialSubRoleReplicasAnnotationKey); err != nil {
