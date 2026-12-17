@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -937,6 +938,169 @@ func TestUpdateStatusHashStaleDeploymentObject(t *testing.T) {
 				t.Fatal(err)
 			}
 			if diff := cmp.Diff(tc.wantConditions, lwsStatusTrueConditionTypes(&updated)); diff != "" {
+				t.Errorf("unexpected conditions (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Scaling up creates leader pods that are not in the cache yet. Only a
+// template change makes that an update; a replicas-only change does not.
+func TestUpdateStatusHashScaleUp(t *testing.T) {
+	type leader struct {
+		revision    string
+		terminating bool
+	}
+	leaders := func(n int, revision string) []leader {
+		out := make([]leader, n)
+		for i := range out {
+			out[i] = leader{revision: revision}
+		}
+		return out
+	}
+	oldTerminating := leader{revision: "rev-1", terminating: true}
+	twoReady := appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2}
+
+	tests := []struct {
+		name string
+		// revision is the current revision of the set and its leader deployment.
+		revision     string
+		deployStatus appsv1.DeploymentStatus
+		// notObserved leaves the deployment one generation behind the set.
+		notObserved bool
+		leaders     []leader
+		// updateInProgress starts the set with UpdateInProgress=True.
+		updateInProgress     bool
+		wantUpdateInProgress bool
+	}{
+		{
+			name:         "replicas-only scale-up",
+			revision:     "rev-1",
+			deployStatus: twoReady,
+			leaders:      leaders(2, "rev-1"),
+		},
+		{
+			name:         "replicas-only scale-up not observed by the deployment yet",
+			revision:     "rev-1",
+			deployStatus: twoReady,
+			notObserved:  true,
+			leaders:      leaders(2, "rev-1"),
+		},
+		{
+			name:             "replicas-only scale-up clears a stale UpdateInProgress",
+			revision:         "rev-1",
+			deployStatus:     twoReady,
+			leaders:          leaders(2, "rev-1"),
+			updateInProgress: true,
+		},
+		{
+			name:                 "template change during a scale-up",
+			revision:             "rev-2",
+			deployStatus:         appsv1.DeploymentStatus{Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
+			leaders:              append(leaders(2, "rev-1"), leader{revision: "rev-2"}),
+			wantUpdateInProgress: true,
+		},
+		{
+			name:                 "template change during a scale-up not observed by the deployment yet",
+			revision:             "rev-2",
+			deployStatus:         twoReady,
+			notObserved:          true,
+			leaders:              leaders(2, "rev-1"),
+			wantUpdateInProgress: true,
+		},
+		{
+			name:                 "old leaders terminating before new leaders exist",
+			revision:             "rev-2",
+			leaders:              []leader{oldTerminating, oldTerminating},
+			updateInProgress:     true,
+			wantUpdateInProgress: true,
+		},
+		{
+			name:         "rollout finished, then replicas-only scale-up while an old leader is still terminating",
+			revision:     "rev-2",
+			deployStatus: twoReady,
+			leaders:      append(leaders(2, "rev-2"), oldTerminating),
+		},
+		{
+			name:                 "rollout still in progress during scale-up while an old leader is terminating",
+			revision:             "rev-2",
+			deployStatus:         twoReady,
+			leaders:              append(leaders(2, "rev-2"), oldTerminating),
+			updateInProgress:     true,
+			wantUpdateInProgress: true,
+		},
+		{
+			name:         "old leader terminating after every new leader exists",
+			revision:     "rev-2",
+			deployStatus: appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 4},
+			leaders:      append(leaders(4, "rev-2"), oldTerminating),
+		},
+		{
+			name:         "old leader terminating after every new leader exists but none yet ready",
+			revision:     "rev-2",
+			deployStatus: appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 0, UpdatedReplicas: 4},
+			leaders:      append(leaders(4, "rev-2"), oldTerminating),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			lws := lwsStatusHashLWS(4)
+			lws.Generation = 3
+			if tc.updateInProgress {
+				lws.Status.Conditions = []metav1.Condition{makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws)}
+			}
+			deploy := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       lws.Name,
+					Namespace:  lws.Namespace,
+					Generation: 3,
+					Labels:     map[string]string{leaderworkerset.RevisionKey: tc.revision},
+				},
+				Spec:   appsv1.DeploymentSpec{Replicas: ptr.To[int32](4)},
+				Status: tc.deployStatus,
+			}
+			deploy.Status.ObservedGeneration = 3
+			if tc.notObserved {
+				deploy.Status.ObservedGeneration = 2
+			}
+			objs := []client.Object{lws, deploy}
+			for i, l := range tc.leaders {
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      fmt.Sprintf("leader-%d", i),
+						Namespace: lws.Namespace,
+						Labels: map[string]string{
+							leaderworkerset.SetNameLabelKey:     lws.Name,
+							leaderworkerset.WorkerIndexLabelKey: "0",
+							leaderworkerset.RevisionKey:         l.revision,
+						},
+					},
+				}
+				if l.terminating {
+					pod.DeletionTimestamp = ptr.To(metav1.Now())
+					pod.Finalizers = []string{"leaderworkerset.sigs.k8s.io/test"}
+				}
+				objs = append(objs, pod)
+			}
+
+			reconciler, k8sClient := lwsStatusNewReconciler(t, objs...)
+			available, err := reconciler.updateStatusHash(ctx, lws, tc.revision)
+			if err != nil {
+				t.Fatalf("updateStatusHash() unexpected error: %v", err)
+			}
+			if available {
+				t.Error("updateStatusHash() = true, want false while scaling up")
+			}
+			var updated leaderworkerset.LeaderWorkerSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
+				t.Fatal(err)
+			}
+			wantConditions := []string{string(leaderworkerset.LeaderWorkerSetProgressing)}
+			if tc.wantUpdateInProgress {
+				wantConditions = append(wantConditions, string(leaderworkerset.LeaderWorkerSetUpdateInProgress))
+			}
+			if diff := cmp.Diff(wantConditions, lwsStatusTrueConditionTypes(&updated)); diff != "" {
 				t.Errorf("unexpected conditions (-want +got):\n%s", diff)
 			}
 		})
