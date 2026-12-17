@@ -2103,7 +2103,7 @@ func TestUpdateConditionsKeepsProgressingForAnotherReplica(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, degraded, progressing).Build()
 	r := &LeaderWorkerSetReconciler{Client: fakeClient, Record: fakeEventRecorder{}}
-	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas)); err != nil {
+	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas), false); err != nil {
 		t.Fatal(err)
 	}
 	var progressingCondition, degradedCondition *metav1.Condition
@@ -2175,7 +2175,7 @@ func TestUpdateConditionsReportsUnschedulableGroups(t *testing.T) {
 			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 			r := &LeaderWorkerSetReconciler{Client: fakeClient, Record: fakeEventRecorder{}}
-			if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas)); err != nil {
+			if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas), false); err != nil {
 				t.Fatal(err)
 			}
 			progressing := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing))
@@ -2216,7 +2216,7 @@ func TestUpdateConditionsReportsUnschedulableSurgeGroups(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, desired, surge, scaledDown).Build()
 	r := &LeaderWorkerSetReconciler{Client: fakeClient, Record: fakeEventRecorder{}}
-	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", 2); err != nil {
+	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", 2, false); err != nil {
 		t.Fatal(err)
 	}
 	progressing := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing))
@@ -2326,7 +2326,7 @@ func TestUpdateConditionsReportsDegradedWithoutWorkerStatefulSet(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, leader).Build()
 	r := &LeaderWorkerSetReconciler{Client: fakeClient, Record: fakeEventRecorder{}}
-	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas)); err != nil {
+	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas), false); err != nil {
 		t.Fatal(err)
 	}
 	condition := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetDegraded))
@@ -2355,7 +2355,7 @@ func TestUpdateConditionsDoesNotReportDegradedReplicaAvailable(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, leader).Build()
 	r := &LeaderWorkerSetReconciler{Client: fakeClient, Record: fakeEventRecorder{}}
-	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas)); err != nil {
+	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas), false); err != nil {
 		t.Fatal(err)
 	}
 	available := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetAvailable))
@@ -2387,7 +2387,7 @@ func TestUpdateConditionsReportsActiveSurgeReplicaDegraded(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, desired, surge).Build()
 	r := &LeaderWorkerSetReconciler{Client: fakeClient, Record: fakeEventRecorder{}}
-	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas)); err != nil {
+	if _, _, err := r.updateConditions(context.Background(), lws, "revision-a", int(*lws.Spec.Replicas), false); err != nil {
 		t.Fatal(err)
 	}
 	degraded := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetDegraded))
