@@ -25,3 +25,13 @@ Containers in `leaderTemplate` and `workerTemplate` can then reference the claim
 3. **Common Use Cases:**
    - **Local Model Weights Caching:** Caching large model weights, checkpoints, or tokenizer assets on high-performance block storage (e.g. SSDs) attached to each pod.
    - **Scratch Space:** Providing scratch space for distributed tensor serialization or intermediate KV cache storage.
+
+## Copied Fields and Upgrades
+
+LWS copies each claim template's `name`, `labels`, `annotations`, `accessModes`, `storageClassName`, `volumeMode`, `resources`, `selector`, `dataSource`, `dataSourceRef` and `volumeAttributesClassName` to the leader and worker StatefulSets. Like on a StatefulSet, these fields cannot be changed on an existing LeaderWorkerSet.
+
+Earlier releases copied only `name`, `accessModes`, `storageClassName`, `volumeMode` and `resources`. `volumeClaimTemplates` are immutable on a StatefulSet, so a leader StatefulSet created by an earlier release keeps those templates for its whole life, while worker StatefulSets created after the upgrade (a new group, or a recreated one) get every field. Within one group, leader PVCs can then lack the labels, annotations, `selector`, `dataSource`, `dataSourceRef` or `volumeAttributesClassName` that worker PVCs carry.
+
+Recreating the LeaderWorkerSet refreshes the StatefulSet templates, but it does not refresh existing claims: PVCs from `volumeClaimTemplates` are retained by default, and a recreated LeaderWorkerSet with the same name reuses them as they are, without restoring them from the newly copied data source. To get fresh claims, create the LeaderWorkerSet under a new name, or back up the data and replace the PVCs yourself. Deleting a PVC can delete its storage, depending on the reclaim policy of its PersistentVolume.
+
+When a claim template sets both `dataSource` and `dataSourceRef`, they must point at the same object, as on a PersistentVolumeClaim; the LeaderWorkerSet is rejected on create otherwise.
