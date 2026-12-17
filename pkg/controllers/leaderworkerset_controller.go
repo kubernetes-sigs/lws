@@ -1719,12 +1719,13 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		}
 		// An exhausted group is unready until it is recovered, and keeps its
 		// terminated leader under the cleanup finalizer, so it is recorded as
-		// Degraded before the terminating and worker checks. A leader that is
-		// not terminating yet keeps its revision as on the other paths.
+		// Degraded before the terminating and worker checks. The retained leader
+		// still shows the group's revision, so a finished rollout does not wait
+		// for it.
 		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
 			states[idx] = replicaState{
 				degraded: true,
-				updated:  leaderPod.DeletionTimestamp == nil && leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+				updated:  leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
 			}
 			continue
 		}
