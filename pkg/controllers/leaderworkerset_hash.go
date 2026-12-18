@@ -163,7 +163,15 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		}
 	}
 
-	if err := r.applyLeaderDeployment(ctx, lws, rolloutBaseline, targetRevisionKey); err != nil {
+	// Render the leader workload from the revision it is stamped with, for the
+	// reason described at the matching call in the Ordinal path.
+	leaderLws, err := revisionutils.ApplyRevision(lws, revision)
+	if err != nil {
+		log.Error(err, "Applying revision to the leader workload spec")
+		return ctrl.Result{}, err
+	}
+
+	if err := r.applyLeaderDeployment(ctx, leaderLws, rolloutBaseline, targetRevisionKey); err != nil {
 		if deploy == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader deployment %s: %v", lws.Name, err)
 		} else {

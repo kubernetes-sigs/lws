@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"hash"
 	"hash/fnv"
+	"sort"
+	"strconv"
 
 	"github.com/davecgh/go-spew/spew"
 	appsv1 "k8s.io/api/apps/v1"
@@ -351,11 +353,99 @@ type revisionEqualityCacheKey struct {
 	autoComputeDomainEnabled bool
 }
 
+// unorderedListKeys lists the Pod template lists that Kubernetes itself models
+// as keyed sets, mapped to the field that identifies an entry. The core API
+// declares these with a patchMergeKey, so reordering them yields the same Pods
+// and must not be treated as a template change.
+//
+// Deliberately absent: env, whose $(VAR) references resolve against earlier
+// entries so reordering it is not always a no-op, and tolerations, which is an
+// atomic list with no merge key.
+var unorderedListKeys = map[string]string{
+	"volumes": "name",
+	"ports":   "containerPort",
+}
+
+// normalizeUnorderedLists rewrites raw so that every list declared in
+// unorderedListKeys is sorted by its key, at any depth. Elements that cannot be
+// identified unambiguously are left in place, so a normalization can only ever
+// erase a difference that reordering caused, never introduce one.
+func normalizeUnorderedLists(raw []byte) ([]byte, error) {
+	var obj map[string]interface{}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	sortUnorderedLists(obj)
+	// Re-marshalling sorts map keys, so both sides of a comparison go through
+	// the same canonical form.
+	return json.Marshal(obj)
+}
+
+func sortUnorderedLists(node interface{}) {
+	switch typed := node.(type) {
+	case map[string]interface{}:
+		for key, value := range typed {
+			keyField, isUnordered := unorderedListKeys[key]
+			list, isList := value.([]interface{})
+			if !isUnordered || !isList {
+				sortUnorderedLists(value)
+				continue
+			}
+			if sortableByKey(list, keyField) {
+				sort.SliceStable(list, func(i, j int) bool {
+					return keyOf(list[i], keyField) < keyOf(list[j], keyField)
+				})
+			}
+			for _, item := range list {
+				sortUnorderedLists(item)
+			}
+		}
+	case []interface{}:
+		for _, item := range typed {
+			sortUnorderedLists(item)
+		}
+	}
+}
+
+// sortableByKey reports whether every element carries a unique string form of
+// keyField, which is what makes sorting by it a stable canonical order.
+func sortableByKey(list []interface{}, keyField string) bool {
+	seen := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		key := keyOf(item, keyField)
+		if key == "" {
+			return false
+		}
+		if _, duplicated := seen[key]; duplicated {
+			return false
+		}
+		seen[key] = struct{}{}
+	}
+	return true
+}
+
+func keyOf(item interface{}, keyField string) string {
+	element, ok := item.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	// JSON numbers round-trip as floats, so format containerPort rather than
+	// asserting an integer type.
+	switch value := element[keyField].(type) {
+	case string:
+		return value
+	case float64:
+		return strconv.FormatFloat(value, 'f', -1, 64)
+	}
+	return ""
+}
+
 // SetMatchesRevision returns true if the proposedRevision (generated from the current LWS spec)
 // semantically matches the existingRevision, even when their raw bytes differ due to serialization
-// changes across LWS or client-go versions (e.g., "creationTimestamp": null vs omitted).
+// changes across LWS or client-go versions (e.g., "creationTimestamp": null vs omitted), or due to
+// the reordering of a Pod template list that Kubernetes models as a keyed set (e.g. volumes).
 // It works by applying the existing revision back to the LWS, re-generating a patch with the
-// current serialization format, and comparing the raw bytes.
+// current serialization format, and comparing the two after normalizing unordered lists.
 // Results are cached in the provided LRU cache to avoid expensive reconstruction on every reconcile.
 // This function adapts the approach in https://github.com/kubernetes/kubernetes/pull/135017.
 func SetMatchesRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision *appsv1.ControllerRevision, existingRevision *appsv1.ControllerRevision, cache *lru.Cache) bool {
@@ -378,7 +468,17 @@ func SetMatchesRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision *
 	if err != nil {
 		return false
 	}
-	if bytes.Equal(proposedRevision.Data.Raw, reconstructedPatch) {
+	// Normalizing only for the comparison keeps revision generation, and the
+	// revision keys of existing objects, unchanged.
+	proposed, err := normalizeUnorderedLists(proposedRevision.Data.Raw)
+	if err != nil {
+		return false
+	}
+	reconstructed, err := normalizeUnorderedLists(reconstructedPatch)
+	if err != nil {
+		return false
+	}
+	if bytes.Equal(proposed, reconstructed) {
 		cache.Add(cacheKey, struct{}{})
 		return true
 	}
