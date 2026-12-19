@@ -83,6 +83,12 @@ subRoles:
 
 Omitted settings still inherit the parent; explicit zero is not omission. Percentages
 use the child's own replica target (surge rounds up, unavailability rounds down).
+When all groups of a role or sub-role move to a peer that has no surge, the controller first
+creates one bootstrap group for the peer and keeps the retiring groups. If the scheduler keeps
+rejecting that group for one minute, a role whose target is 0 releases one group beyond
+`maxUnavailable`, and the controller records a `ZeroTargetRelease` Warning event.
+A group that stays Pending without a scheduler rejection, for example behind a scheduling
+gate, keeps the retiring groups and records a `ReplacementPending` Warning event.
 Changing these settings adjusts rollout pacing without creating a new revision.
 
 `status.roleStatuses` lists parent aggregates, with current children nested in
