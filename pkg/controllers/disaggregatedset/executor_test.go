@@ -5834,6 +5834,8 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	executor := newTestExecutor(fakeClient)
 	recorder := executor.Record.(*events.FakeRecorder)
 	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+	releases := metrics.DisaggregatedSetRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	releasesBefore := testutil.ToFloat64(releases)
 
 	_, complete := reconcileExistingForTest(t, executor, ds, "new")
 	require.False(t, complete)
@@ -5849,6 +5851,7 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	emitted := drainZeroTargetEvents(recorder)
 	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
 	assert.Contains(t, emitted, testRoleNames()[0])
+	assert.Equal(t, 1.0, testutil.ToFloat64(releases)-releasesBefore, "recovery steps ZeroTargetRelease")
 
 	for tick := 0; tick < 12 && !complete; tick++ {
 		simulateAllReady(fakeClient)
@@ -5944,6 +5947,8 @@ func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
 		makeRoleSpec("y", 2, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1)),
 	)
 	markTargetRoleUnschedulable(t, fakeClient, "test-0-new-y", "")
+	releases := metrics.DisaggregatedSetRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	releasesBefore := testutil.ToFloat64(releases)
 
 	old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "new")
 	require.NoError(t, err)
@@ -5954,6 +5959,7 @@ func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
 	emitted := drainZeroTargetEvents(recorder)
 	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
 	assert.Contains(t, emitted, "[x w]")
+	assert.Equal(t, 0.0, testutil.ToFloat64(releases)-releasesBefore, "recovery steps ZeroTargetRelease after a failed drain")
 }
 
 func TestPendingReplacementIsReportedWithoutDraining(t *testing.T) {

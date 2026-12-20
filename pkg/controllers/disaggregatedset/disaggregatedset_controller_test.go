@@ -875,6 +875,7 @@ func TestDisaggregatedSetReconcilerInitializesMetrics(t *testing.T) {
 		"rollouts_completed_total":                  metrics.DisaggregatedSetRolloutsCompletedTotal.DeleteLabelValues(ds.Namespace, ds.Name),
 		"recovery_steps_total BootstrapSurge":       metrics.DisaggregatedSetRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonBootstrapSurge),
 		"recovery_steps_total AvailabilityFallback": metrics.DisaggregatedSetRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback),
+		"recovery_steps_total ZeroTargetRelease":    metrics.DisaggregatedSetRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease),
 	} {
 		assert.True(t, existed, "the DisaggregatedSet has no %s series", name)
 	}

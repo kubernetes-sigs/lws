@@ -557,6 +557,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		return executor.scaleRevision(ctx, disaggregatedSet, selectedRevision, inputs.allRoleNames, selectedStep.Past, scaleDown)
 	}
 	growFirst := slices.ContainsFunc(inputs.allRoleNames, func(name string) bool { return strings.Contains(name, "/") })
+	zeroTargetRelease := false
 	// Record the release before any drain write. A drain that fails after
 	// releasing an earlier role is retried without that role in the step.
 	// Record a zero-target release before any drain write. A drain that fails
@@ -565,6 +566,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		if roles := zeroTargetReleaseRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {
 			log.Info("Releasing a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
 			executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Releasing one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and a scheduler-unschedulable peer cannot otherwise progress", roles, selectedRevision.Revision, slice)
+			zeroTargetRelease = true
 		}
 	}
 	if !growFirst {
@@ -590,6 +592,11 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		if err := drain(); err != nil {
 			return err
 		}
+	}
+	// Unlike its Warning, count the release only after the step's writes,
+	// which a reconcile on a stale cache cannot repeat.
+	if zeroTargetRelease {
+		metrics.DisaggregatedSetRecoveryStep(disaggregatedSet.Namespace, disaggregatedSet.Name, metrics.RecoveryStepReasonZeroTargetRelease)
 	}
 	if selectedStep.Kind == UnavailableFallbackStep {
 		if roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {

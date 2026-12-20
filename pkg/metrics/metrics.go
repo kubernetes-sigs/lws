@@ -47,6 +47,10 @@ const (
 	// RecoveryStepReasonAvailabilityFallback is a step that retired old replicas
 	// past maxUnavailable to free capacity for unschedulable target Pods.
 	RecoveryStepReasonAvailabilityFallback = "AvailabilityFallback"
+	// RecoveryStepReasonZeroTargetRelease is a step that released a group of a
+	// role whose target is 0 past maxUnavailable, because the scheduler keeps
+	// rejecting the replacement of a peer role.
+	RecoveryStepReasonZeroTargetRelease = "ZeroTargetRelease"
 )
 
 var (
@@ -110,8 +114,9 @@ var (
 			Subsystem: subsystem,
 			Name:      "disaggregatedset_recovery_steps_total",
 			Help: "The number of DisaggregatedSet rollout steps that went past maxSurge or maxUnavailable to unblock the rollout, by reason: " +
-				"BootstrapSurge (a target replica created without a free maxSurge slot) " +
-				"or AvailabilityFallback (old replicas retired past maxUnavailable to release capacity for unschedulable target Pods).",
+				"BootstrapSurge (a target replica created without a free maxSurge slot), " +
+				"AvailabilityFallback (old replicas retired past maxUnavailable to release capacity for unschedulable target Pods) " +
+				"or ZeroTargetRelease (a group of a zero-target role released past maxUnavailable for an unschedulable peer).",
 		}, []string{"namespace", "name", "reason"},
 	)
 )
@@ -179,6 +184,7 @@ func InitDisaggregatedSet(namespace, name string) {
 	DisaggregatedSetRolloutsCompletedTotal.WithLabelValues(namespace, name)
 	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonBootstrapSurge)
 	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonAvailabilityFallback)
+	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonZeroTargetRelease)
 }
 
 // ClearDisaggregatedSet removes the series of the DisaggregatedSet namespace/name,

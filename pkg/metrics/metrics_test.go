@@ -148,7 +148,7 @@ func TestDisaggregatedSetCounters(t *testing.T) {
 	}{
 		{"disaggregatedset_rollouts_started_total", testutil.CollectAndCount(DisaggregatedSetRolloutsStartedTotal), 1},
 		{"disaggregatedset_rollouts_completed_total", testutil.CollectAndCount(DisaggregatedSetRolloutsCompletedTotal), 1},
-		{"disaggregatedset_recovery_steps_total", testutil.CollectAndCount(DisaggregatedSetRecoveryStepsTotal), 2},
+		{"disaggregatedset_recovery_steps_total", testutil.CollectAndCount(DisaggregatedSetRecoveryStepsTotal), 3},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s has %d series, want %d", tc.name, tc.got, tc.want)
@@ -163,6 +163,7 @@ func TestDisaggregatedSetCounters(t *testing.T) {
 		{"rollouts completed ns/kept", testutil.ToFloat64(DisaggregatedSetRolloutsCompletedTotal.WithLabelValues("ns", "kept")), 0},
 		{"recovery steps ns/kept BootstrapSurge", testutil.ToFloat64(DisaggregatedSetRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonBootstrapSurge)), 0},
 		{"recovery steps ns/kept AvailabilityFallback", testutil.ToFloat64(DisaggregatedSetRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonAvailabilityFallback)), 2},
+		{"recovery steps ns/kept ZeroTargetRelease", testutil.ToFloat64(DisaggregatedSetRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonZeroTargetRelease)), 0},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
