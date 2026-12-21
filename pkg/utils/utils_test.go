@@ -368,6 +368,7 @@ func Test_ExclusiveEnforcement(t *testing.T) {
 				lws.Spec.PlacementPolicy = tc.policy
 			}
 			if tc.subGroup != nil {
+				lws.Spec.PlacementPolicy.SubGroup = tc.subGroup
 				lws.Spec.LeaderWorkerTemplate.SubGroupPolicy = &leaderworkerset.SubGroupPolicy{SubGroupSize: ptr.To[int32](2)}
 			}
 			if got := ExclusiveEnforcement(lws); got != tc.want {
