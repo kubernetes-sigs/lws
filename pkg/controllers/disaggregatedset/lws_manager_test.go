@@ -560,13 +560,7 @@ func testManagerDSWithRole(name string) (*disaggregatedsetv1.DisaggregatedSet, *
 // ownerRefFor builds the controller OwnerReference this package's own
 // LeaderWorkerSetManager.Create sets, so fixtures match real objects.
 func ownerRefFor(ds *disaggregatedsetv1.DisaggregatedSet) metav1.OwnerReference {
-	return metav1.OwnerReference{
-		APIVersion: disaggregatedsetv1.GroupVersion.String(),
-		Kind:       "DisaggregatedSet",
-		Name:       ds.Name,
-		UID:        ds.UID,
-		Controller: ptr.To(true),
-	}
+	return *metav1.NewControllerRef(ds, disaggregatedsetv1.GroupVersion.WithKind("DisaggregatedSet"))
 }
 
 // buildOwnedManagerTestLWS is buildManagerTestLWS plus a controller
@@ -2467,6 +2461,23 @@ func TestDeletionReceiptDoesNotWaitForPhysicalRemoval(t *testing.T) {
 	require.NoError(t, o.observed(t.Context(), owner, "0"))
 	current := readTestLWS(t, cached, lws)
 	require.False(t, current.DeletionTimestamp.IsZero())
+}
+
+// Foreground deletion removes the owner once every dependent with
+// blockOwnerDeletion=true is gone, so child LWS must block it like scalers do.
+func TestCreatedLWSOwnerReferenceBlocksOwnerDeletion(t *testing.T) {
+	ds, role := testManagerDSWithRole("block-owner-deletion")
+	ds.UID = "ds-uid"
+	manager := NewLeaderWorkerSetManager(admittingLWSClient())
+	revision := disaggregatedsetutils.ComputeRevision(ds.Spec.Roles)
+	require.NoError(t, manager.Create(t.Context(), ds, role, 0, revision, 1, nil))
+	got, err := manager.GetForRole(t.Context(), ds, 0, revision, role.Name)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	ref := metav1.GetControllerOf(got)
+	require.NotNil(t, ref)
+	require.Equal(t, ds.UID, ref.UID)
+	require.Equal(t, ptr.To(true), ref.BlockOwnerDeletion, "foreground deletion of the DisaggregatedSet must wait for its LWS")
 }
 
 func TestCreateDefersGrowthUntilObserved(t *testing.T) {
