@@ -315,6 +315,22 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		log.V(2).Info("skip creating worker sts and headless service since the leader pod is being deleted")
 		return ctrl.Result{}, nil
 	}
+	if podutils.PodTerminal(pod) {
+		// Never provision group resources for a terminal leader. In Hash mode,
+		// the Deployment's ReplicaSet treats Failed/Succeeded leaders as inactive
+		// and spawns a gated replacement without deleting the terminal Pod.
+		// Unless restartBackoff is deferring recreation, delete the terminal Hash
+		// leader so its workers are torn down and the replacement can be admitted
+		// (matching how a StatefulSet deletes a terminal Ordinal leader when
+		// handleRestartPolicy does not act, e.g., under None or before a
+		// RecreateGroupAfterStart group has started).
+		if leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash && backoffResult.IsZero() {
+			if err := r.deleteTerminalHashLeader(ctx, &leaderWorkerSet, &pod); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return backoffResult, nil
+	}
 
 	// Existing groups can record their workers even if the leader is
 	// currently unready. Worker creation and startup events enqueue this
@@ -641,9 +657,15 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	}
 
 	isRecreatePending := leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] != ""
+	// A non-gated Hash leader in PodFailed has already been abandoned by its
+	// ReplicaSet, which spawns a gated replacement waiting on this slot.
+	hashFailedLeader := isLeader &&
+		leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash &&
+		podutils.PodFailed(leader) &&
+		!podutils.HasSchedulingGate(&leader, leaderworkerset.GroupReplacementSchedulingGate)
 
 	var workerLoss *workerUIDLoss
-	if !isRecreatePending && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
+	if !isRecreatePending && !hashFailedLeader && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
 		if !isLeader {
 			return false, ctrl.Result{}, nil
 		}
@@ -803,7 +825,10 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		failedPodName = workerLoss.missingWorkerName(&leader)
 	}
 	groupIndex := leader.Labels[leaderworkerset.GroupIndexLabelKey]
-	if failedPodName != "" {
+	if hashFailedLeader {
+		r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
+			"Leader pod %s entered terminal phase %s, deleted leader pod to recreate group %s", leader.Name, leader.Status.Phase, groupIndex)
+	} else if failedPodName != "" {
 		r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
 			"Worker pod %s failed, deleted leader pod %s to recreate group %s", failedPodName, leader.Name, groupIndex)
 	} else {
@@ -814,6 +839,26 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		metrics.GroupRecreated(leaderWorkerSet.Namespace, leaderWorkerSet.Name, metrics.GroupRecreateReasonPodRestart)
 	}
 	return true, ctrl.Result{}, nil
+}
+
+// deleteTerminalHashLeader deletes a non-deleting terminal Hash leader Pod so
+// its worker StatefulSet is torn down and the ReplicaSet's gated replacement
+// leader can be admitted.
+func (r *PodReconciler) deleteTerminalHashLeader(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) error {
+	propagation := metav1.DeletePropagationForeground
+	if err := r.Delete(ctx, leader, &client.DeleteOptions{
+		PropagationPolicy: &propagation,
+		Preconditions:     &metav1.Preconditions{UID: &leader.UID},
+	}); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			return nil
+		}
+		return err
+	}
+	r.Record.Eventf(lws, leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
+		"Leader pod %s entered terminal phase %s, deleted leader pod to clean up group %s",
+		leader.Name, leader.Status.Phase, leader.Labels[leaderworkerset.GroupIndexLabelKey])
+	return nil
 }
 
 // maxBackoffExponent prevents bit-shift overflow when computing base * (1 << count).
