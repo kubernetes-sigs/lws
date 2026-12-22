@@ -324,6 +324,18 @@ func observeSubRoleReadiness(state *subRoleState, observed rolloutReadiness) {
 	view.Groups = slices.Clone(s.Groups)
 	raw := 0
 	for child := range children {
+		// Draining a removed child leaves a zero in the issued counts. It is
+		// no longer part of this revision's layout once it has left the
+		// baseline and no Pod (including unready or partially relabeled
+		// workers) still carries its label. An explicit baseline zero stays.
+		if _, member := initial[child]; !member && len(initial) > 0 && counts[child] == 0 && s.LWS.Annotations[subRolePlanAnnotation] == "" {
+			labeled := slices.ContainsFunc(s.Groups, func(g replicagroups.Group) bool {
+				return slices.ContainsFunc(g.Pods, func(p *corev1.Pod) bool { return p.Labels[disaggregatedsetv1.SubRoleLabelKey] == child })
+			})
+			if !labeled {
+				continue
+			}
+		}
 		var groups []replicagroups.Group
 		for i, group := range s.Groups {
 			assigned, coherent := groupSubRole(group)
