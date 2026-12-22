@@ -56,6 +56,10 @@ const (
 	ReasonPodGroupCreateFailed           = "PodGroupCreateFailed"
 	ReasonParentWorkloadNotReady         = "ParentWorkloadNotReady"
 	ReasonPodGroupCleanupBlocked         = "PodGroupCleanupBlocked"
+	// ReasonSchedulingConstraintsDropped reports a Workload that the API
+	// server stored without the schedulingConstraints LWS sent, which it does
+	// while the TopologyAwareWorkloadScheduling feature gate is disabled.
+	ReasonSchedulingConstraintsDropped = "SchedulingConstraintsDropped"
 )
 
 // ReconcileError carries a stable LWS condition reason without hiding the
