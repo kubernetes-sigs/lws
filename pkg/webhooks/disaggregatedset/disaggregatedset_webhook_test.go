@@ -482,6 +482,29 @@ func TestRoleSchedulingChildAdmission(t *testing.T) {
 		resized.Spec.Roles[0].Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
 		_, err = hook.ValidateUpdate(t.Context(), added, resized)
 		require.ErrorContains(t, err, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")
+
+		// The revision is set-wide, so a change to a role without scheduling
+		// also creates a new child for the scheduled one.
+		pair := added.DeepCopy()
+		pair.Spec.Roles = append(pair.Spec.Roles, *old.Spec.Roles[0].DeepCopy())
+		pair.Spec.Roles[1].Name = "decode"
+		sibling := pair.DeepCopy()
+		sibling.Spec.Roles[1].Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
+		_, err = hook.ValidateUpdate(t.Context(), pair, sibling)
+		require.ErrorContains(t, err, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")
+
+		siblingScaled := pair.DeepCopy()
+		siblingScaled.Spec.Roles[1].Spec.Replicas = ptr.To[int32](3)
+		_, err = hook.ValidateUpdate(t.Context(), pair, siblingScaled)
+		require.NoError(t, err)
+
+		// A new slice gets its own children, while removing one creates none.
+		sliced := added.DeepCopy()
+		sliced.Spec.Slices = ptr.To[int32](2)
+		_, err = hook.ValidateUpdate(t.Context(), added, sliced)
+		require.ErrorContains(t, err, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")
+		_, err = hook.ValidateUpdate(t.Context(), sliced, added)
+		require.NoError(t, err)
 	})
 }
 
