@@ -216,6 +216,19 @@ runtimeConfig:
   scheduling.k8s.io/v1beta1: true
 ```
 
+To use [topology constraints](../concepts/leaderworkerset/gang-scheduling/#topology-constraints)
+(`schedulingConstraints.topology`), also enable the
+`TopologyAwareWorkloadScheduling` feature gate on the same three components.
+It is alpha and disabled by default in Kubernetes 1.37. Keep it consistent
+across components, as with `GenericWorkload`. In a Kind cluster
+configuration, add it next to `GenericWorkload`:
+
+```yaml
+featureGates:
+  GenericWorkload: true
+  TopologyAwareWorkloadScheduling: true
+```
+
 ### Configure LeaderWorkerSet
 
 Enable the LWS `WorkloadAwareScheduling` feature gate and select the native
