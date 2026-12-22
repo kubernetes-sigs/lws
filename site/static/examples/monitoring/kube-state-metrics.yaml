@@ -1,0 +1,175 @@
+# Custom resource state configuration for kube-state-metrics. Create the
+# ConfigMap in the namespace kube-state-metrics runs in.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lws-kube-state-metrics-config
+data:
+  config.yaml: |
+    kind: CustomResourceStateMetrics
+    spec:
+      resources:
+        - groupVersionKind:
+            group: leaderworkerset.x-k8s.io
+            version: v1
+            kind: LeaderWorkerSet
+          metricNamePrefix: kube_leaderworkerset
+          labelsFromPath:
+            namespace: [metadata, namespace]
+            name: [metadata, name]
+          metrics:
+            - name: spec_replicas
+              help: Desired number of groups.
+              each:
+                type: Gauge
+                gauge:
+                  path: [spec, replicas]
+            - name: status_replicas
+              help: Number of groups created, ready or not.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, replicas]
+                  nilIsZero: true
+            - name: status_ready_replicas
+              help: Number of ready groups, updated or not.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, readyReplicas]
+                  nilIsZero: true
+            - name: status_updated_replicas
+              help: Number of groups on the current revision, ready or not.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, updatedReplicas]
+                  nilIsZero: true
+            - name: status_condition
+              help: Status of each condition, with its reason.
+              each:
+                type: StateSet
+                stateSet:
+                  path: [status, conditions]
+                  labelName: status
+                  labelsFromPath:
+                    condition: [type]
+                    reason: [reason]
+                  valueFrom: [status]
+                  list: ["True", "False", "Unknown"]
+        - groupVersionKind:
+            group: disaggregatedset.x-k8s.io
+            version: v1
+            kind: DisaggregatedSet
+          metricNamePrefix: kube_disaggregatedset
+          labelsFromPath:
+            namespace: [metadata, namespace]
+            name: [metadata, name]
+          metrics:
+            - name: spec_slices
+              help: Desired number of slices.
+              each:
+                type: Gauge
+                gauge:
+                  path: [spec, slices]
+            - name: status_updated_slices
+              help: Number of slices on the target revision with no active old revision.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, updatedSlices]
+                  nilIsZero: true
+            - name: status_updating_slices
+              help: Number of slices mid-rollout.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, updatingSlices]
+                  nilIsZero: true
+            - name: role_desired_replicas
+              help: Replicas the controller drives the role toward, across slices. Absent while a target is unknown.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, roleStatuses]
+                  labelsFromPath:
+                    role: [name]
+                  valueFrom: [desiredReplicas]
+            - name: role_min_available_replicas
+              help: Availability floor of the role across slices. Absent while a target is unknown.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, roleStatuses]
+                  labelsFromPath:
+                    role: [name]
+                  valueFrom: [minAvailableReplicas]
+            - name: role_replicas
+              help: Number of replicas of the role.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, roleStatuses]
+                  labelsFromPath:
+                    role: [name]
+                  valueFrom: [replicas]
+                  nilIsZero: true
+            - name: role_ready_replicas
+              help: Number of ready replicas of the role.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, roleStatuses]
+                  labelsFromPath:
+                    role: [name]
+                  valueFrom: [readyReplicas]
+                  nilIsZero: true
+            - name: role_available_replicas
+              help: Number of ready replicas of the role that can serve requests.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, roleStatuses]
+                  labelsFromPath:
+                    role: [name]
+                  valueFrom: [availableReplicas]
+                  nilIsZero: true
+            - name: role_updated_replicas
+              help: Number of replicas of the role on the target revision.
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, roleStatuses]
+                  labelsFromPath:
+                    role: [name]
+                  valueFrom: [updatedReplicas]
+                  nilIsZero: true
+            - name: status_condition
+              help: Status of each condition, with its reason.
+              each:
+                type: StateSet
+                stateSet:
+                  path: [status, conditions]
+                  labelName: status
+                  labelsFromPath:
+                    condition: [type]
+                    reason: [reason]
+                  valueFrom: [status]
+                  list: ["True", "False", "Unknown"]
+---
+# Without the kube-state-metrics Helm chart, bind this ClusterRole to the
+# kube-state-metrics service account.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: lws-kube-state-metrics
+rules:
+  - apiGroups: ["leaderworkerset.x-k8s.io"]
+    resources: ["leaderworkersets"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["disaggregatedset.x-k8s.io"]
+    resources: ["disaggregatedsets"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["list", "watch"]
