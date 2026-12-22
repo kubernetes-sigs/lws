@@ -1165,7 +1165,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 				revision.Roles[parent] = state.lws
 				log.Info(action, "lws", lws.Name, "subrole_targets", current)
 				if executor.Record != nil {
-					executor.Record.Eventf(ds, nil, corev1.EventTypeNormal, eventReason,
+					executor.Record.Eventf(ds, lws, corev1.EventTypeNormal, eventReason,
 						"Update", "Accepted scaling %s for subroles of LWS %s: %v; physical scale-down waits for group assignment", direction, lws.Name, current)
 				}
 			}
@@ -1184,7 +1184,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 		if err := executor.LWSManager.scaleForRollout(ctx, ds, lws, desiredSpec, strategy); err != nil {
 			return fmt.Errorf("failed to scale %s: %w", lws.Name, err)
 		}
-		executor.Record.Eventf(ds, nil, corev1.EventTypeNormal, eventReason,
+		executor.Record.Eventf(ds, lws, corev1.EventTypeNormal, eventReason,
 			"Update", "%s %s LWS %s from %d to %d replicas", action, name, lws.Name, currentSpec, desiredSpec)
 	}
 	return nil
@@ -1359,7 +1359,7 @@ func (executor *RollingUpdateExecutor) ensureOldInitialReplicas(
 				continue
 			}
 			initial := int(getLWSReplicas(lws))
-			executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonInitialReplicasMissing,
+			executor.Record.Eventf(ds, lws, corev1.EventTypeWarning, EventReasonInitialReplicasMissing,
 				"Recover", "LWS %s has no valid %s annotation; restoring it from current spec.replicas (%d)",
 				lws.Name, disaggregatedsetv1.InitialReplicasAnnotationKey, initial)
 			if err := executor.LWSManager.UpdateInitialReplicas(ctx, ds, lws, initial); err != nil {
