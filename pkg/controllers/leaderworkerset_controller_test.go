@@ -2509,6 +2509,25 @@ func TestCalculateLWSUnreadyReplicas(t *testing.T) {
 		want          int32
 	}{
 		{
+			name:          "Degraded replicas count as unready during a rollout",
+			states:        []replicaState{{degraded: true, updated: true}, {ready: true, updated: true}},
+			lwsReplicas:   2,
+			rolloutActive: true,
+			want:          1,
+		},
+		{
+			name:        "Degraded replicas are left out without a rollout",
+			states:      []replicaState{{degraded: true, updated: true}, {ready: true, updated: true}},
+			lwsReplicas: 2,
+			want:        0,
+		},
+		{
+			name:        "other unready replicas still count without a rollout",
+			states:      []replicaState{{degraded: true, updated: true}, {ready: false, updated: true}},
+			lwsReplicas: 3,
+			want:        2,
+		},
+		{
 			name:        "all desired replicas ready and updated",
 			states:      []replicaState{{ready: true, updated: true}, {ready: true, updated: true}},
 			lwsReplicas: 2,
