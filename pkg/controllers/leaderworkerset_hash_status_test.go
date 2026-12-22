@@ -258,7 +258,7 @@ func TestUpdateStatusHash(t *testing.T) {
 			}
 			reconciler, k8sClient := lwsStatusNewReconciler(t, lws, deploy)
 
-			available, err := reconciler.updateStatusHash(context.Background(), lws, "")
+			available, err := reconciler.updateStatusHash(context.Background(), lws, "", false)
 			if err != nil {
 				t.Fatalf("updateStatusHash() unexpected error: %v", err)
 			}
@@ -296,7 +296,7 @@ func TestUpdateStatusHashDeploymentMissing(t *testing.T) {
 	lws := lwsStatusHashLWS(2)
 	reconciler, _ := lwsStatusNewReconciler(t, lws)
 
-	if _, err := reconciler.updateStatusHash(context.Background(), lws, ""); !apierrors.IsNotFound(err) {
+	if _, err := reconciler.updateStatusHash(context.Background(), lws, "", false); !apierrors.IsNotFound(err) {
 		t.Fatalf("updateStatusHash() error = %v, want NotFound", err)
 	}
 }
@@ -340,7 +340,7 @@ func TestUpdateStatusHashNoWriteWhenUnchanged(t *testing.T) {
 		},
 	}, lws, deploy)
 
-	available, err := reconciler.updateStatusHash(context.Background(), lws, "")
+	available, err := reconciler.updateStatusHash(context.Background(), lws, "", false)
 	if err != nil {
 		t.Fatalf("updateStatusHash() unexpected error: %v", err)
 	}
@@ -591,6 +591,96 @@ func TestReconcileHash(t *testing.T) {
 		}
 	})
 
+	// UpdateInProgress follows the recorded rollout baseline, not the last
+	// written condition, which is missing after a failed status write and stale
+	// when a scale-up arrives before the finished rollout is reported.
+	for _, tc := range []struct {
+		name           string
+		newLeaders     int
+		replicas       int32
+		conditions     []leaderworkerset.LeaderWorkerSetConditionType
+		wantConditions []string
+	}{
+		{
+			name:     "lost UpdateInProgress is restored while the last old leader terminates",
+			replicas: 2,
+			wantConditions: []string{
+				string(leaderworkerset.LeaderWorkerSetProgressing),
+				string(leaderworkerset.LeaderWorkerSetUpdateInProgress),
+			},
+		},
+		{
+			name:           "stale UpdateInProgress is cleared by a scale-up after the rollout converged",
+			newLeaders:     2,
+			replicas:       4,
+			conditions:     []leaderworkerset.LeaderWorkerSetConditionType{leaderworkerset.LeaderWorkerSetUpdateInProgress},
+			wantConditions: []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := lwsStatusHashLWS(2)
+			reconciler, k8sClient := lwsStatusNewReconciler(t, lws)
+			key := client.ObjectKeyFromObject(lws)
+
+			var deploy appsv1.Deployment
+			var revisionKeys []string
+			for _, image := range []string{"nginx:old", "nginx:updated"} {
+				lws.Spec.LeaderWorkerTemplate.LeaderTemplate.Spec.Containers[0].Image = image
+				if _, err := reconciler.reconcileHash(ctx, lws); err != nil {
+					t.Fatalf("reconcileHash() with image %s unexpected error: %v", image, err)
+				}
+				if err := k8sClient.Get(ctx, key, &deploy); err != nil {
+					t.Fatalf("reading back the leader deployment: %v", err)
+				}
+				revisionKeys = append(revisionKeys, revisionutils.GetRevisionKey(&deploy))
+			}
+
+			newLeaders := int32(tc.newLeaders)
+			deploy.Status = appsv1.DeploymentStatus{Replicas: newLeaders, ReadyReplicas: newLeaders, UpdatedReplicas: newLeaders}
+			if err := k8sClient.Status().Update(ctx, &deploy); err != nil {
+				t.Fatalf("updating the leader deployment status: %v", err)
+			}
+			for i := range tc.newLeaders + 1 {
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      fmt.Sprintf("leader-%d", i),
+						Namespace: lws.Namespace,
+						Labels: map[string]string{
+							leaderworkerset.SetNameLabelKey:     lws.Name,
+							leaderworkerset.WorkerIndexLabelKey: "0",
+							leaderworkerset.RevisionKey:         revisionKeys[1],
+						},
+					},
+				}
+				terminating := i == tc.newLeaders
+				if terminating {
+					pod.Labels[leaderworkerset.RevisionKey] = revisionKeys[0]
+					pod.Finalizers = []string{"leaderworkerset.sigs.k8s.io/test"}
+				}
+				if err := k8sClient.Create(ctx, pod); err != nil {
+					t.Fatalf("creating leader pod: %v", err)
+				}
+				if terminating {
+					if err := k8sClient.Delete(ctx, pod); err != nil {
+						t.Fatalf("deleting the old leader pod: %v", err)
+					}
+				}
+			}
+
+			lws.Spec.Replicas = ptr.To(tc.replicas)
+			lws.Status.Conditions = nil
+			for _, conditionType := range tc.conditions {
+				lws.Status.Conditions = append(lws.Status.Conditions, makeCondition(conditionType, lws))
+			}
+			if _, err := reconciler.reconcileHash(ctx, lws); err != nil {
+				t.Fatalf("reconcileHash() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantConditions, lwsStatusTrueConditionTypes(lws)); diff != "" {
+				t.Errorf("unexpected conditions (-want +got):\n%s", diff)
+			}
+		})
+	}
+
 	t.Run("template change read through a stale cache keeps the old revision", func(t *testing.T) {
 		lws := lwsStatusHashLWS(2)
 		key := types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}
@@ -717,7 +807,7 @@ func TestUpdateStatusHashDegraded(t *testing.T) {
 	}
 
 	reconciler, k8sClient := lwsStatusNewReconciler(t, lws, deploy, exhaustedLeader)
-	available, err := reconciler.updateStatusHash(ctx, lws, "")
+	available, err := reconciler.updateStatusHash(ctx, lws, "", false)
 	if err != nil {
 		t.Fatalf("updateStatusHash() unexpected error: %v", err)
 	}
@@ -779,7 +869,7 @@ func TestUpdateStatusHashReportsUnschedulableGroups(t *testing.T) {
 		leader("test-sample-gated", corev1.PodReasonSchedulingGated),
 		terminating,
 	)
-	if _, err := reconciler.updateStatusHash(ctx, lws, ""); err != nil {
+	if _, err := reconciler.updateStatusHash(ctx, lws, "", false); err != nil {
 		t.Fatalf("updateStatusHash() unexpected error: %v", err)
 	}
 
@@ -846,7 +936,7 @@ func TestUpdateStatusHashStaleDeploymentStatusDuringRollout(t *testing.T) {
 	}
 
 	reconciler, k8sClient := lwsStatusNewReconciler(t, lws, deploy, rev1PodA, rev1PodB)
-	available, err := reconciler.updateStatusHash(ctx, lws, "rev-2")
+	available, err := reconciler.updateStatusHash(ctx, lws, "rev-2", false)
 	if err != nil {
 		t.Fatalf("updateStatusHash() unexpected error: %v", err)
 	}
@@ -926,7 +1016,7 @@ func TestUpdateStatusHashStaleDeploymentObject(t *testing.T) {
 			}
 
 			reconciler, k8sClient := lwsStatusNewReconciler(t, objs...)
-			available, err := reconciler.updateStatusHash(ctx, lws, tc.revisionKey)
+			available, err := reconciler.updateStatusHash(ctx, lws, tc.revisionKey, false)
 			if err != nil {
 				t.Fatalf("updateStatusHash() unexpected error: %v", err)
 			}
@@ -970,7 +1060,9 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 		notObserved bool
 		leaders     []leader
 		// updateInProgress starts the set with UpdateInProgress=True.
-		updateInProgress     bool
+		updateInProgress bool
+		// rolloutActive is set while the rollout of revision has not converged.
+		rolloutActive        bool
 		wantUpdateInProgress bool
 	}{
 		{
@@ -998,6 +1090,7 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			revision:             "rev-2",
 			deployStatus:         appsv1.DeploymentStatus{Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
 			leaders:              append(leaders(2, "rev-1"), leader{revision: "rev-2"}),
+			rolloutActive:        true,
 			wantUpdateInProgress: true,
 		},
 		{
@@ -1006,13 +1099,14 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			deployStatus:         twoReady,
 			notObserved:          true,
 			leaders:              leaders(2, "rev-1"),
+			rolloutActive:        true,
 			wantUpdateInProgress: true,
 		},
 		{
 			name:                 "old leaders terminating before new leaders exist",
 			revision:             "rev-2",
 			leaders:              []leader{oldTerminating, oldTerminating},
-			updateInProgress:     true,
+			rolloutActive:        true,
 			wantUpdateInProgress: true,
 		},
 		{
@@ -1022,24 +1116,33 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			leaders:      append(leaders(2, "rev-2"), oldTerminating),
 		},
 		{
+			name:             "rollout finished with a stale UpdateInProgress, then replicas-only scale-up while an old leader is still terminating",
+			revision:         "rev-2",
+			deployStatus:     twoReady,
+			leaders:          append(leaders(2, "rev-2"), oldTerminating),
+			updateInProgress: true,
+		},
+		{
 			name:                 "rollout still in progress during scale-up while an old leader is terminating",
 			revision:             "rev-2",
 			deployStatus:         twoReady,
 			leaders:              append(leaders(2, "rev-2"), oldTerminating),
-			updateInProgress:     true,
+			rolloutActive:        true,
 			wantUpdateInProgress: true,
 		},
 		{
-			name:         "old leader terminating after every new leader exists",
-			revision:     "rev-2",
-			deployStatus: appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 4},
-			leaders:      append(leaders(4, "rev-2"), oldTerminating),
+			name:          "old leader terminating after every new leader exists",
+			revision:      "rev-2",
+			deployStatus:  appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 4},
+			leaders:       append(leaders(4, "rev-2"), oldTerminating),
+			rolloutActive: true,
 		},
 		{
-			name:         "old leader terminating after every new leader exists but none yet ready",
-			revision:     "rev-2",
-			deployStatus: appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 0, UpdatedReplicas: 4},
-			leaders:      append(leaders(4, "rev-2"), oldTerminating),
+			name:          "old leader terminating after every new leader exists but none yet ready",
+			revision:      "rev-2",
+			deployStatus:  appsv1.DeploymentStatus{Replicas: 4, ReadyReplicas: 0, UpdatedReplicas: 4},
+			leaders:       append(leaders(4, "rev-2"), oldTerminating),
+			rolloutActive: true,
 		},
 	}
 	for _, tc := range tests {
@@ -1085,7 +1188,7 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 			}
 
 			reconciler, k8sClient := lwsStatusNewReconciler(t, objs...)
-			available, err := reconciler.updateStatusHash(ctx, lws, tc.revision)
+			available, err := reconciler.updateStatusHash(ctx, lws, tc.revision, tc.rolloutActive)
 			if err != nil {
 				t.Fatalf("updateStatusHash() unexpected error: %v", err)
 			}
@@ -1145,7 +1248,7 @@ func TestUpdateStatusHashDegradedRolloutHalted(t *testing.T) {
 	}
 
 	reconciler, k8sClient := lwsStatusNewReconciler(t, lws, deploy, exhaustedSurgeLeader)
-	available, err := reconciler.updateStatusHash(ctx, lws, "rev-2")
+	available, err := reconciler.updateStatusHash(ctx, lws, "rev-2", false)
 	if err != nil {
 		t.Fatalf("updateStatusHash() unexpected error: %v", err)
 	}
