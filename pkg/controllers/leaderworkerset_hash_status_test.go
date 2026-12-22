@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1367,5 +1368,47 @@ func TestConstructLeaderDeploymentNilTemplateSize(t *testing.T) {
 	}
 	if len(deployConfig.Spec.Template.Spec.ReadinessGates) != 0 {
 		t.Errorf("expected no readiness gates when size defaults to 1, got %+v", deployConfig.Spec.Template.Spec.ReadinessGates)
+	}
+}
+
+func TestConstructLeaderDeploymentNilRollingUpdateConfig(t *testing.T) {
+	tests := []struct {
+		name               string
+		replicas           int
+		rolloutBaseline    *int32
+		wantMaxUnavailable intstr.IntOrString
+		wantMaxSurge       intstr.IntOrString
+	}{
+		{
+			name:               "without rollout baseline",
+			replicas:           2,
+			wantMaxUnavailable: intstr.FromInt32(1),
+			wantMaxSurge:       intstr.FromInt32(0),
+		},
+		{
+			name:               "with active scale-up baseline",
+			replicas:           6,
+			rolloutBaseline:    ptr.To[int32](4),
+			wantMaxUnavailable: intstr.FromInt32(3),
+			wantMaxSurge:       intstr.FromInt32(0),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := lwsStatusHashLWS(tc.replicas)
+			lws.Spec.RolloutStrategy.RollingUpdateConfiguration = nil
+
+			deployConfig, err := constructLeaderDeploymentApplyConfiguration(lws, tc.rolloutBaseline, "rev-1")
+			if err != nil {
+				t.Fatalf("constructLeaderDeploymentApplyConfiguration() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(ptr.To(tc.wantMaxUnavailable), deployConfig.Spec.Strategy.RollingUpdate.MaxUnavailable); diff != "" {
+				t.Errorf("unexpected MaxUnavailable (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(ptr.To(tc.wantMaxSurge), deployConfig.Spec.Strategy.RollingUpdate.MaxSurge); diff != "" {
+				t.Errorf("unexpected MaxSurge (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
