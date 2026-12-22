@@ -457,10 +457,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 	if err != nil {
 		return nil, err
 	}
-	maxSurge := intstr.FromInt32(0)
-	if rollingUpdate := lws.Spec.RolloutStrategy.RollingUpdateConfiguration; rollingUpdate != nil {
-		maxSurge = rollingUpdate.MaxSurge
-	}
+	maxSurge := rollingUpdateConfigOrDefault(lws).MaxSurge
 
 	deploymentConfig := appsapplyv1.Deployment(lws.Name, lws.Namespace).
 		WithSpec(appsapplyv1.DeploymentSpec().
@@ -483,10 +480,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 }
 
 func leaderDeploymentMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, rolloutBaseline *int32) (intstr.IntOrString, error) {
-	rollingUpdate := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
-	if rollingUpdate == nil {
-		return intstr.FromInt32(1), nil
-	}
+	rollingUpdate := rollingUpdateConfigOrDefault(lws)
 	maxUnavailable := rollingUpdate.MaxUnavailable
 	if *lws.Spec.Replicas == 0 {
 		// LWS permits two zero budgets at zero replicas; Deployments do not.

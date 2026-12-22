@@ -1105,17 +1105,43 @@ func TestConstructLeaderDeploymentNilTemplateSize(t *testing.T) {
 }
 
 func TestConstructLeaderDeploymentNilRollingUpdateConfig(t *testing.T) {
-	lws := lwsStatusHashLWS(2)
-	lws.Spec.RolloutStrategy.RollingUpdateConfiguration = nil
+	tests := []struct {
+		name               string
+		replicas           int
+		rolloutBaseline    *int32
+		wantMaxUnavailable intstr.IntOrString
+		wantMaxSurge       intstr.IntOrString
+	}{
+		{
+			name:               "without rollout baseline",
+			replicas:           2,
+			wantMaxUnavailable: intstr.FromInt32(1),
+			wantMaxSurge:       intstr.FromInt32(0),
+		},
+		{
+			name:               "with active scale-up baseline",
+			replicas:           6,
+			rolloutBaseline:    ptr.To[int32](4),
+			wantMaxUnavailable: intstr.FromInt32(3),
+			wantMaxSurge:       intstr.FromInt32(0),
+		},
+	}
 
-	deployConfig, err := constructLeaderDeploymentApplyConfiguration(lws, nil, "rev-1")
-	if err != nil {
-		t.Fatalf("constructLeaderDeploymentApplyConfiguration() unexpected error: %v", err)
-	}
-	if diff := cmp.Diff(ptr.To(intstr.FromInt32(1)), deployConfig.Spec.Strategy.RollingUpdate.MaxUnavailable); diff != "" {
-		t.Errorf("unexpected MaxUnavailable (-want +got):\n%s", diff)
-	}
-	if diff := cmp.Diff(ptr.To(intstr.FromInt32(0)), deployConfig.Spec.Strategy.RollingUpdate.MaxSurge); diff != "" {
-		t.Errorf("unexpected MaxSurge (-want +got):\n%s", diff)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := lwsStatusHashLWS(tc.replicas)
+			lws.Spec.RolloutStrategy.RollingUpdateConfiguration = nil
+
+			deployConfig, err := constructLeaderDeploymentApplyConfiguration(lws, tc.rolloutBaseline, "rev-1")
+			if err != nil {
+				t.Fatalf("constructLeaderDeploymentApplyConfiguration() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(ptr.To(tc.wantMaxUnavailable), deployConfig.Spec.Strategy.RollingUpdate.MaxUnavailable); diff != "" {
+				t.Errorf("unexpected MaxUnavailable (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(ptr.To(tc.wantMaxSurge), deployConfig.Spec.Strategy.RollingUpdate.MaxSurge); diff != "" {
+				t.Errorf("unexpected MaxSurge (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
