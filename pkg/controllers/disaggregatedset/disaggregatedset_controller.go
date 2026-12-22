@@ -361,7 +361,7 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 		for _, lws := range all {
 			role := lws.Labels[disaggregatedsetv1.RoleLabelKey]
 			replicas := getLWSReplicas(lws)
-			counts, err := subRoleCounts(lws, subRoleReplicasAnnotation)
+			counts, err := readSubRoleCounts(lws, subRoleReplicasAnnotation)
 			if err != nil {
 				return nil, err
 			}

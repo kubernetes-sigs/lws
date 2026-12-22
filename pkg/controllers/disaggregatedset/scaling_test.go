@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
@@ -1538,39 +1539,50 @@ func TestExternalChildScaleIsOverwritten(t *testing.T) {
 		name     string
 		identity leaderworkersetv1.GroupIdentityType
 		subRoles bool
+		scaler   bool
 		external int32
 	}{
 		{name: "ordinary role", identity: leaderworkersetv1.GroupIdentityOrdinal, external: 3},
 		{name: "partitioned role scaled up", identity: leaderworkersetv1.GroupIdentityOrdinal, subRoles: true, external: 3},
 		{name: "partitioned role scaled down", identity: leaderworkersetv1.GroupIdentityOrdinal, subRoles: true, external: 1},
 		{name: "partitioned Hash role", identity: leaderworkersetv1.GroupIdentityHash, subRoles: true, external: 3},
+		{name: "partitioned role before its scalers exist", identity: leaderworkersetv1.GroupIdentityOrdinal, subRoles: true, scaler: true, external: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newSubRoleFixtureForIdentity(t, tc.identity, 0, "a", "b")
+			ds := newDSWithRoles("ds")
+			ds.Annotations = map[string]string{disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion}
 			role := disaggregatedsetv1.DisaggregatedRoleSpec{Name: "model"}
-			desired := map[string]int{"model": 2}
-			lws := f.observe().LWS
+			role.Spec.GroupIdentity = tc.identity
+			role.Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
 			if tc.subRoles {
-				role.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{{Name: "a"}, {Name: "b"}}
-				desired["model/a"], desired["model/b"] = 1, 1
+				role.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{{Name: "a", Replicas: ptr.To[int32](1)}, {Name: "b", Replicas: ptr.To[int32](1)}}
 			} else {
+				role.Spec.Replicas = ptr.To[int32](2)
+			}
+			if tc.scaler {
+				for i := range role.SubRoles {
+					role.SubRoles[i].Replicas = nil
+					role.SubRoles[i].Scaling = &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}
+				}
+			}
+			ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{role}
+			manager := NewLeaderWorkerSetManager(newTestClient(ds))
+			f := (&subRoleFixture{t: t, ds: ds, manager: manager, nativeClient: manager.client, identity: tc.identity}).
+				withRevision(disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds), "a", "b")
+
+			lws := f.observe().LWS
+			if !tc.subRoles {
 				delete(lws.Annotations, subRoleReplicasAnnotation)
 				delete(lws.Annotations, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey)
 			}
-			f.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{role}
-
 			lws.Spec.Replicas = ptr.To(tc.external)
 			require.NoError(t, f.manager.client.Update(t.Context(), lws))
 
 			r := newTestReconciler(f.manager.client)
 			r.LWSManager = f.manager
 			for range 2 {
-				lws = f.observe().LWS
-				revision := lws.Labels[disaggregatedsetv1.RevisionLabelKey]
-				current := &disaggregatedsetutils.RevisionRoles{Revision: revision, Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{"model": lws}}
-				_, err := r.reconcileCurrentRevision(t.Context(), f.ds, 0, revision, current, desired)
+				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
 				require.NoError(t, err)
-				require.NoError(t, r.updateStatus(t.Context(), f.ds, []string{"model"}, revision, desired, nil, ptr.To(false), ""))
 			}
 			lws = f.observe().LWS
 			require.EqualValues(t, 2, getLWSReplicas(lws), "the controller overwrites the external replica change")

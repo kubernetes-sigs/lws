@@ -639,7 +639,7 @@ func waitingRoleLayoutMatches(
 	if !hasSubRoleAnnotations {
 		return false, nil, nil
 	}
-	issued, err := subRoleCounts(lws, subRoleReplicasAnnotation)
+	issued, err := readSubRoleCounts(lws, subRoleReplicasAnnotation)
 	if err != nil {
 		return false, nil, err
 	}
@@ -677,6 +677,9 @@ func waitingRoleNeedsScale(
 	}
 	if lws.Annotations[subRolePlanAnnotation] != "" {
 		return true, nil
+	}
+	if countSubRoles(issued) != int(getLWSReplicas(lws)) {
+		return true, nil // syncSubRoles restores the issued sum.
 	}
 	for _, child := range role.SubRoles {
 		current := issued[child.Name]
@@ -732,7 +735,8 @@ func (r *DisaggregatedSetReconciler) scaleWaitingRole(
 	}
 
 	nextCounts := maps.Clone(issued)
-	changed := false
+	// Undo a foreign spec.replicas write even when no child target changed.
+	changed := countSubRoles(issued) != int(getLWSReplicas(lws))
 	for _, child := range role.SubRoles {
 		current := issued[child.Name]
 		want := desired[childRoleKey(role.Name, child.Name)]

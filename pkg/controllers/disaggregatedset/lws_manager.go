@@ -882,7 +882,7 @@ func (m *LeaderWorkerSetManager) retainedRolloutRoleNames(ctx context.Context, d
 			continue
 		}
 		for _, key := range []string{subRoleReplicasAnnotation, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey} {
-			counts, err := subRoleCounts(lws, key)
+			counts, err := readSubRoleCounts(lws, key)
 			if err != nil {
 				return nil, err
 			}
