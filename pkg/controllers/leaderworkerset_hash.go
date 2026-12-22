@@ -141,7 +141,7 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		if deploy != nil {
 			// The Deployment controller adds the surge pods of a rollout itself.
 			scaleDown = func() error { return r.scaleDownLeaderDeployment(ctx, lws, deploy, converged) }
-			updateStatus = func() (bool, error) { return r.updateStatusHash(ctx, lws, targetRevisionKey) }
+			updateStatus = func() (bool, error) { return r.updateStatusHash(ctx, lws, targetRevisionKey, rolloutBaseline != nil) }
 		}
 		return r.handleWorkloadSchedulingError(ctx, err, scaleDown, updateStatus)
 	}
@@ -185,7 +185,7 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		return ctrl.Result{}, err
 	}
 
-	updateDone, err := r.updateStatusHash(ctx, lws, targetRevisionKey)
+	updateDone, err := r.updateStatusHash(ctx, lws, targetRevisionKey, rolloutBaseline != nil)
 	if err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
@@ -513,7 +513,8 @@ func leaderDeploymentMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, rollou
 // Deployment carries revisionKey and observed the current generation, all old-revision
 // pods have terminated, and all desired replicas are ready and non-degraded. Returns
 // true (updateDone) once the desired revision is fully rolled out and Available.
-func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (bool, error) {
+// rolloutActive reports whether a rollout of revisionKey has not converged yet.
+func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, rolloutActive bool) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	updateStatus := false
 
@@ -537,6 +538,7 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	degradedReadyCount := int32(0)
 	currentRevisionPodCount := 0
 	oldRevisionPodCount := 0
+	terminatingOldRevisionPodCount := 0
 	unschedulableGroupCount := 0
 	for i := range leaderPodList.Items {
 		pod := &leaderPodList.Items[i]
@@ -548,6 +550,8 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 				currentRevisionPodCount++
 			} else if pod.DeletionTimestamp == nil {
 				oldRevisionPodCount++
+			} else {
+				terminatingOldRevisionPodCount++
 			}
 		}
 		if pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
@@ -589,7 +593,17 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	// before this reconcile applied revisionKey, with a status that looks done.
 	deploymentCurrent := deploy.Status.ObservedGeneration >= deploy.Generation &&
 		(deployRevision == "" || (deployRevision == revisionKey && oldRevisionPodCount == 0 && (len(leaderPodList.Items) == 0 || currentRevisionPodCount >= int(lwsReplicas))))
-	updateInProgress := !deploymentCurrent || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
+	// A rolling update is under way while the Deployment does not carry
+	// revisionKey yet or leader pods of an older revision remain. A replicas-only
+	// change keeps the revision, so missing new leader pods alone are not an update.
+	// Terminating old leaders keep an active rollout pending; after it has
+	// converged they are leftovers, not a new rollout.
+	rolloutPending := !deploymentCurrent
+	if deployRevision != "" {
+		rolloutPending = deployRevision != revisionKey || oldRevisionPodCount > 0 ||
+			(rolloutActive && terminatingOldRevisionPodCount > 0 && currentRevisionPodCount < int(lwsReplicas))
+	}
+	updateInProgress := rolloutPending || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
 	available := deploymentCurrent && !degraded &&
 		deploy.Status.Replicas == lwsReplicas &&
 		readyNonDegradedCount == lwsReplicas &&
