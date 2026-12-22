@@ -272,7 +272,7 @@ func setupControllers(mgr ctrl.Manager, cfg configapi.Configuration) (schedulerp
 	lwsController := controllers.NewLeaderWorkerSetReconciler(
 		mgr.GetClient(),
 		mgr.GetScheme(),
-		mgr.GetEventRecorder("leaderworkerset"),
+		utils.NewTruncatingEventRecorder(mgr.GetEventRecorder("leaderworkerset")),
 		sp,
 	)
 	if err := lwsController.SetupWithManager(mgr); err != nil {
@@ -280,13 +280,13 @@ func setupControllers(mgr ctrl.Manager, cfg configapi.Configuration) (schedulerp
 	}
 	// Set up DisaggregatedSet controller
 	disaggregatedSetController := disaggregatedsetcontroller.NewDisaggregatedSetReconciler(
-		mgr.GetClient(), mgr.GetScheme(), mgr.GetEventRecorder("disaggregatedset"),
+		mgr.GetClient(), mgr.GetScheme(), utils.NewTruncatingEventRecorder(mgr.GetEventRecorder("disaggregatedset")),
 	)
 	if err := disaggregatedSetController.SetupWithManager(mgr); err != nil {
 		return nil, "", fmt.Errorf("creating DisaggregatedSet controller: %w", err)
 	}
 	// Set up pod reconciler.
-	podController := controllers.NewPodReconciler(mgr.GetClient(), mgr.GetScheme(), mgr.GetEventRecorder("leaderworkerset"), sp)
+	podController := controllers.NewPodReconciler(mgr.GetClient(), mgr.GetScheme(), utils.NewTruncatingEventRecorder(mgr.GetEventRecorder("leaderworkerset")), sp)
 	if err := podController.SetupWithManager(mgr); err != nil {
 		return nil, "", fmt.Errorf("creating Pod controller: %w", err)
 	}
