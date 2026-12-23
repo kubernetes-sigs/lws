@@ -141,6 +141,17 @@ func TestStatefulsetReady(t *testing.T) {
 			},
 			wantBool: false,
 		},
+		{
+			name: "statefulset is not ready when Spec.Replicas is nil",
+			sts: appsv1.StatefulSet{
+				Status: appsv1.StatefulSetStatus{
+					AvailableReplicas: 1,
+					CurrentRevision:   "rev-1",
+					UpdateRevision:    "rev-1",
+				},
+			},
+			wantBool: false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
