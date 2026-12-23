@@ -241,8 +241,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if leaderSts != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -298,18 +299,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	// Render the leader workload from the revision it is stamped with, not from
-	// the live spec. Since SetMatchesRevision compares normalized data, a
-	// reordered unordered list keeps the existing revision while the live
-	// templates still carry the new order. Rendering from the live spec would
-	// then change the StatefulSet pod template under an unchanged revision key,
-	// and the StatefulSet controller would replace every leader pod on its own,
-	// outside the LWS rollout.
-	leaderLws, err := revisionutils.ApplyRevision(lws, revision)
-	if err != nil {
-		log.Error(err, "Applying revision to the leader workload spec")
-		return ctrl.Result{}, err
-	}
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
 
 	if err := r.applyLeaderStatefulSet(ctx, leaderLws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
@@ -2508,21 +2498,29 @@ func (r *LeaderWorkerSetReconciler) recordPlacementInRevision(ctx context.Contex
 	return migrated, nil
 }
 
-func (r *LeaderWorkerSetReconciler) getUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, error) {
+func (r *LeaderWorkerSetReconciler) getUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, *leaderworkerset.LeaderWorkerTemplate, error) {
 	currentRevision, err := revisionutils.NewRevision(ctx, r.Client, lws, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	if !revisionutils.EqualRevision(currentRevision, revision) {
-		// If raw bytes differ but the revision is semantically equivalent, avoid triggering a spurious rolling update.
-		if revisionutils.SetMatchesRevision(lws, currentRevision, revision, r.revisionEqualityCache) {
-			return nil, nil
-		}
-		return currentRevision, nil
+	if revisionutils.EqualRevision(currentRevision, revision) {
+		return nil, nil, nil
 	}
+	if match, template := revisionutils.MatchRevision(lws, currentRevision, revision, r.revisionEqualityCache); match {
+		return nil, template, nil
+	}
+	return currentRevision, nil, nil
+}
 
-	return nil, nil
+// Preserve the recorded pod order without rolling back live metadata or recovery settings.
+func withRevisionPodTemplates(lws *leaderworkerset.LeaderWorkerSet, template *leaderworkerset.LeaderWorkerTemplate) *leaderworkerset.LeaderWorkerSet {
+	if template == nil {
+		return lws
+	}
+	copied := *lws
+	copied.Spec.LeaderWorkerTemplate.LeaderTemplate = template.LeaderTemplate
+	copied.Spec.LeaderWorkerTemplate.WorkerTemplate = template.WorkerTemplate
+	return &copied
 }
 
 // buildLeaderPodTemplateApplyConfiguration constructs the leader pod template

@@ -80,8 +80,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if deploy != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -163,13 +164,7 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		}
 	}
 
-	// Render the leader workload from the revision it is stamped with, for the
-	// reason described at the matching call in the Ordinal path.
-	leaderLws, err := revisionutils.ApplyRevision(lws, revision)
-	if err != nil {
-		log.Error(err, "Applying revision to the leader workload spec")
-		return ctrl.Result{}, err
-	}
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
 
 	if err := r.applyLeaderDeployment(ctx, leaderLws, rolloutBaseline, targetRevisionKey); err != nil {
 		if deploy == nil {

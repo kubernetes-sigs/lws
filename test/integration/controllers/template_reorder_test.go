@@ -17,13 +17,13 @@ limitations under the License.
 package controllers
 
 import (
+	"time"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -36,6 +36,24 @@ import (
 // the same Pods, so it must not start a rolling update of every group.
 
 var _ = ginkgo.Describe("Reordering unordered template lists", func() {
+	reorderVolumesAndWait := func(lws *leaderworkerset.LeaderWorkerSet) {
+		ginkgo.GinkgoHelper()
+		var generation int64
+		gomega.Eventually(func(g gomega.Gomega) {
+			var current leaderworkerset.LeaderWorkerSet
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current)).To(gomega.Succeed())
+			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
+			v[0], v[1] = v[1], v[0]
+			g.Expect(k8sClient.Update(ctx, &current)).To(gomega.Succeed())
+			generation = current.Generation
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var current leaderworkerset.LeaderWorkerSet
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current)).To(gomega.Succeed())
+			g.Expect(current.Status.ObservedGeneration).To(gomega.BeNumerically(">=", generation))
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+	}
+
 	ginkgo.It("does not roll the groups", func() {
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "reorder-repro-"}}
 		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
@@ -65,15 +83,7 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 		gomega.Expect(revisionBefore).NotTo(gomega.BeEmpty())
 
 		// Swap the two volumes. Nothing about the desired Pods changes.
-		gomega.Eventually(func() error {
-			var current leaderworkerset.LeaderWorkerSet
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
-				return err
-			}
-			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
-			v[0], v[1] = v[1], v[0]
-			return k8sClient.Update(ctx, &current)
-		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		reorderVolumesAndWait(lws)
 
 		// The revision the leader StatefulSet tracks should stay the same, and
 		// the rollout should stay finished (partition 0, still Available).
@@ -89,7 +99,7 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 					g.Expect(c.Status).NotTo(gomega.Equal(metav1.ConditionTrue), "reordering volumes started a rolling update")
 				}
 			}
-		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
+		}, 3*time.Second, testing.Interval).Should(gomega.Succeed())
 	})
 
 	// Without a dedicated leader template the leader workload is rendered from
@@ -127,15 +137,7 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 			volumesBefore = append(volumesBefore, v.Name)
 		}
 
-		gomega.Eventually(func() error {
-			var current leaderworkerset.LeaderWorkerSet
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
-				return err
-			}
-			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
-			v[0], v[1] = v[1], v[0]
-			return k8sClient.Update(ctx, &current)
-		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		reorderVolumesAndWait(lws)
 
 		// The leader StatefulSet must not be rewritten at all: an unchanged
 		// generation means its pod template never moved, so the StatefulSet
@@ -151,7 +153,7 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 			}
 			g.Expect(volumesAfter).To(gomega.Equal(volumesBefore), "the leader statefulset template was re-rendered from the live spec")
 			g.Expect(after.Generation).To(gomega.Equal(generationBefore), "the leader statefulset was updated under an unchanged revision")
-		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
+		}, 3*time.Second, testing.Interval).Should(gomega.Succeed())
 	})
 
 	// Hash mode renders the leader Deployment through a separate call, so it
@@ -181,15 +183,7 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 			volumesBefore = append(volumesBefore, v.Name)
 		}
 
-		gomega.Eventually(func() error {
-			var current leaderworkerset.LeaderWorkerSet
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &current); err != nil {
-				return err
-			}
-			v := current.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
-			v[0], v[1] = v[1], v[0]
-			return k8sClient.Update(ctx, &current)
-		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		reorderVolumesAndWait(lws)
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var after appsv1.Deployment
@@ -202,6 +196,6 @@ var _ = ginkgo.Describe("Reordering unordered template lists", func() {
 			}
 			g.Expect(volumesAfter).To(gomega.Equal(volumesBefore), "the leader deployment template was re-rendered from the live spec")
 			g.Expect(after.Generation).To(gomega.Equal(generationBefore), "the leader deployment was updated under an unchanged revision")
-		}, 30*time.Second, testing.Interval).Should(gomega.Succeed())
+		}, 3*time.Second, testing.Interval).Should(gomega.Succeed())
 	})
 })

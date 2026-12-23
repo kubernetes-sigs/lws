@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"hash"
 	"hash/fnv"
+	"reflect"
 	"sort"
 	"strconv"
 
@@ -35,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	jsonutil "k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/klog/v2"
@@ -353,32 +355,19 @@ type revisionEqualityCacheKey struct {
 	autoComputeDomainEnabled bool
 }
 
-// unorderedListKeys lists the Pod template lists that Kubernetes itself models
-// as keyed sets, mapped to the field that identifies an entry. The core API
-// declares these with a patchMergeKey, so reordering them yields the same Pods
-// and must not be treated as a template change.
-//
-// Deliberately absent: env, whose $(VAR) references resolve against earlier
-// entries so reordering it is not always a no-op, and tolerations, which is an
-// atomic list with no merge key.
+// env is order-sensitive ($(VAR) can refer to earlier entries); tolerations is atomic.
 var unorderedListKeys = map[string]string{
 	"volumes": "name",
 	"ports":   "containerPort",
 }
 
-// normalizeUnorderedLists rewrites raw so that every list declared in
-// unorderedListKeys is sorted by its key, at any depth. Elements that cannot be
-// identified unambiguously are left in place, so a normalization can only ever
-// erase a difference that reordering caused, never introduce one.
-func normalizeUnorderedLists(raw []byte) ([]byte, error) {
+func normalizeUnorderedLists(raw []byte) (map[string]interface{}, error) {
 	var obj map[string]interface{}
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := jsonutil.Unmarshal(raw, &obj); err != nil {
 		return nil, err
 	}
 	sortUnorderedLists(obj)
-	// Re-marshalling sorts map keys, so both sides of a comparison go through
-	// the same canonical form.
-	return json.Marshal(obj)
+	return obj, nil
 }
 
 func sortUnorderedLists(node interface{}) {
@@ -391,7 +380,7 @@ func sortUnorderedLists(node interface{}) {
 				sortUnorderedLists(value)
 				continue
 			}
-			if sortableByKey(list, keyField) {
+			if len(list) > 1 && sortableByKey(list, keyField) {
 				sort.SliceStable(list, func(i, j int) bool {
 					return keyOf(list[i], keyField) < keyOf(list[j], keyField)
 				})
@@ -429,15 +418,19 @@ func keyOf(item interface{}, keyField string) string {
 	if !ok {
 		return ""
 	}
-	// JSON numbers round-trip as floats, so format containerPort rather than
-	// asserting an integer type.
-	switch value := element[keyField].(type) {
-	case string:
-		return value
-	case float64:
-		return strconv.FormatFloat(value, 'f', -1, 64)
+	if keyField == "containerPort" {
+		port, ok := element[keyField].(int64)
+		if !ok {
+			return ""
+		}
+		protocol, _ := element["protocol"].(string)
+		if protocol == "" {
+			protocol = "TCP"
+		}
+		return strconv.FormatInt(port, 10) + "/" + protocol
 	}
-	return ""
+	value, _ := element[keyField].(string)
+	return value
 }
 
 // SetMatchesRevision returns true if the proposedRevision (generated from the current LWS spec)
@@ -449,6 +442,13 @@ func keyOf(item interface{}, keyField string) string {
 // Results are cached in the provided LRU cache to avoid expensive reconstruction on every reconcile.
 // This function adapts the approach in https://github.com/kubernetes/kubernetes/pull/135017.
 func SetMatchesRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision *appsv1.ControllerRevision, existingRevision *appsv1.ControllerRevision, cache *lru.Cache) bool {
+	match, _ := MatchRevision(lws, proposedRevision, existingRevision, cache)
+	return match
+}
+
+// MatchRevision also returns the read-only recorded template when rendering from
+// the live order would change the leader workload under an unchanged revision.
+func MatchRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision, existingRevision *appsv1.ControllerRevision, cache *lru.Cache) (bool, *leaderworkerset.LeaderWorkerTemplate) {
 	cacheKey := revisionEqualityCacheKey{
 		lwsUID:                   lws.UID,
 		lwsGeneration:            lws.Generation,
@@ -456,33 +456,32 @@ func SetMatchesRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision *
 		revisionResourceVersion:  existingRevision.ResourceVersion,
 		autoComputeDomainEnabled: lws.Annotations[leaderworkerset.AutoComputeDomainAnnotationKey] == leaderworkerset.AutoComputeDomainEnabled,
 	}
-	if _, ok := cache.Get(cacheKey); ok {
-		return true
+	if cached, ok := cache.Get(cacheKey); ok {
+		return true, cached.(*leaderworkerset.LeaderWorkerTemplate)
 	}
 
 	latestLws, err := ApplyRevision(lws, existingRevision)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	reconstructedPatch, err := getPatch(latestLws)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	// Normalizing only for the comparison keeps revision generation, and the
-	// revision keys of existing objects, unchanged.
-	proposed, err := normalizeUnorderedLists(proposedRevision.Data.Raw)
-	if err != nil {
-		return false
+	var template *leaderworkerset.LeaderWorkerTemplate
+	if !bytes.Equal(proposedRevision.Data.Raw, reconstructedPatch) {
+		proposed, err := normalizeUnorderedLists(proposedRevision.Data.Raw)
+		if err != nil {
+			return false, nil
+		}
+		reconstructed, err := normalizeUnorderedLists(reconstructedPatch)
+		if err != nil || !reflect.DeepEqual(proposed, reconstructed) {
+			return false, nil
+		}
+		template = &latestLws.Spec.LeaderWorkerTemplate
 	}
-	reconstructed, err := normalizeUnorderedLists(reconstructedPatch)
-	if err != nil {
-		return false
-	}
-	if bytes.Equal(proposed, reconstructed) {
-		cache.Add(cacheKey, struct{}{})
-		return true
-	}
-	return false
+	cache.Add(cacheKey, template)
+	return true, template
 }
 
 // TruncateRevisions cleans up all other controller revisions except the currentRevision.

@@ -1545,7 +1545,7 @@ func TestGetUpdatedRevision(t *testing.T) {
 				tc.modifyRevision(revision)
 			}
 
-			updatedRevision, err := reconciler.getUpdatedRevision(context.TODO(), tc.lws, revision)
+			updatedRevision, _, err := reconciler.getUpdatedRevision(context.TODO(), tc.lws, revision)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1680,14 +1680,14 @@ func TestGetUpdatedRevisionRecordsPlacementInLegacyRevision(t *testing.T) {
 			}
 
 			// A later reconcile of the unchanged object keeps the revision.
-			if updated, err := reconciler.getUpdatedRevision(ctx, tc.live, migrated); err != nil || updated != nil {
+			if updated, _, err := reconciler.getUpdatedRevision(ctx, tc.live, migrated); err != nil || updated != nil {
 				t.Errorf("unchanged object after re-recording: update = %v, err = %v; want no update", updated != nil, err)
 			}
 
 			// A placement change now creates a new revision, so it rolls out.
 			next := tc.next.DeepCopy()
 			next.Generation = tc.live.Generation
-			updated, err := reconciler.getUpdatedRevision(ctx, next, migrated)
+			updated, _, err := reconciler.getUpdatedRevision(ctx, next, migrated)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1775,7 +1775,7 @@ func TestRecordPlacementInLegacyRevisionBeforeComparing(t *testing.T) {
 			if got, want := revisionutils.GetRevisionKey(migrated), revisionutils.GetRevisionKey(legacy); got != want {
 				t.Fatalf("re-recorded revision key = %q, want %q", got, want)
 			}
-			updated, err := reconciler.getUpdatedRevision(ctx, live, migrated)
+			updated, _, err := reconciler.getUpdatedRevision(ctx, live, migrated)
 			if err != nil {
 				t.Fatal(err)
 			}

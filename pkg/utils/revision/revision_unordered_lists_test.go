@@ -131,6 +131,48 @@ func TestSetMatchesRevisionToleratesReorderingKeyedLists(t *testing.T) {
 	}
 }
 
+func TestMatchRevisionCachesRecordedOrder(t *testing.T) {
+	original := buildLwsWithUnorderedLists()
+	existing := mustNewRevision(t, original)
+	live := original.DeepCopy()
+	volumes := live.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Volumes
+	volumes[0], volumes[1] = volumes[1], volumes[0]
+	proposed := mustNewRevision(t, live)
+	cache := lru.New(1)
+	match, recorded := MatchRevision(live, proposed, existing, cache)
+	if !match || recorded == nil || recorded.WorkerTemplate.Spec.Volumes[0].Name != "a-vol" || volumes[0].Name != "b-vol" {
+		t.Fatal("expected the recorded order without changing the live template")
+	}
+	// A hit must not try to restore the revision a second time.
+	existing.Data.Raw = nil
+	if match, cached := MatchRevision(live, proposed, existing, cache); !match || cached != recorded {
+		t.Fatal("cache hit did not return the already restored template")
+	}
+}
+
+func TestSetMatchesRevisionPortProtocols(t *testing.T) {
+	for _, tcp := range []corev1.Protocol{corev1.ProtocolTCP, ""} {
+		t.Run("TCP="+string(tcp), func(t *testing.T) {
+			original := buildLwsWithUnorderedLists()
+			ports := original.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Ports
+			ports[0].Protocol = tcp
+			ports[1].ContainerPort = ports[0].ContainerPort
+			ports[1].Protocol = corev1.ProtocolUDP
+			existing := mustNewRevision(t, original)
+			reordered := original.DeepCopy()
+			ports = reordered.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Ports
+			ports[0], ports[1] = ports[1], ports[0]
+			if !SetMatchesRevision(reordered, mustNewRevision(t, reordered), existing, lru.New(1)) {
+				t.Error("reordering TCP and UDP on the same port should match")
+			}
+			ports[0].Protocol = corev1.ProtocolSCTP
+			if SetMatchesRevision(reordered, mustNewRevision(t, reordered), existing, lru.New(1)) {
+				t.Error("changing UDP to SCTP should not match")
+			}
+		})
+	}
+}
+
 // TestSetMatchesRevisionKeepsOrderedListsSignificant makes sure the fix does not
 // over-reach: env ordering carries meaning through $(VAR) references, and
 // tolerations is an atomic list, so both must still be reported as a change.
@@ -222,17 +264,12 @@ func TestNormalizeUnorderedListsLeavesAmbiguousListsAlone(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var output struct {
-				Volumes []map[string]interface{} `json:"volumes"`
-			}
-			if err := json.Unmarshal(normalized, &output); err != nil {
-				t.Fatal(err)
-			}
-			if len(output.Volumes) != len(list) {
-				t.Fatalf("normalization changed the number of entries: got %d want %d", len(output.Volumes), len(list))
+			volumes := normalized["volumes"].([]interface{})
+			if len(volumes) != len(list) {
+				t.Fatalf("normalization changed the number of entries: got %d want %d", len(volumes), len(list))
 			}
 			for i := range list {
-				got, _ := output.Volumes[i]["name"].(string)
+				got, _ := volumes[i].(map[string]interface{})["name"].(string)
 				want, _ := list[i]["name"].(string)
 				if got != want {
 					t.Errorf("ambiguous list entry %d was reordered: got %q want %q", i, got, want)
