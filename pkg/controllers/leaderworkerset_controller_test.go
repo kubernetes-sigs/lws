@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -3109,4 +3110,166 @@ func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPruneScaledDownGroupRestartCountsRefreshesCallerLWS(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, leaderworkerset.AddToScheme(scheme))
+
+	t.Run("same generation refreshes annotations and resourceVersion", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&leaderworkerset.LeaderWorkerSet{}).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		require.NoError(t, r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1))
+
+		_, leaderAnnotations := leaderMetadata(lws, "revision-a")
+		counts, err := parseGroupRestartCounts(leaderAnnotations[leaderworkerset.GroupRestartCountsAnnotationKey])
+		require.NoError(t, err)
+		require.Equal(t, map[string]int32{"revision-a/0": 1}, counts)
+
+		// Subsequent status update on the caller's lws must not fail with 409 Conflict.
+		lws.Status.Replicas = 1
+		require.NoError(t, fakeClient.Status().Update(t.Context(), lws))
+	})
+
+	t.Run("concurrent generation change returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws.DeepCopy()).Build()
+		bumped := false
+		cli := interceptor.NewClient(baseClient, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if got, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok && !bumped {
+					bumped = true
+					got.Generation = 3
+				}
+				return nil
+			},
+		})
+		r := &LeaderWorkerSetReconciler{Client: cli}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.Generation != 2 {
+			t.Fatalf("lws.Generation = %d, want 2 (must not overwrite caller on generation mismatch)", lws.Generation)
+		}
+	})
+
+	t.Run("concurrent metadata change with same generation returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		origRV := lws.ResourceVersion
+
+		concurrent := lws.DeepCopy()
+		concurrent.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] = "kubernetes.io/hostname"
+		require.NoError(t, fakeClient.Update(t.Context(), concurrent))
+
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.ResourceVersion != origRV {
+			t.Fatalf("lws.ResourceVersion = %q, want %q (must not overwrite caller on resourceVersion mismatch)", lws.ResourceVersion, origRV)
+		}
+		if _, found := lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; found {
+			t.Fatalf("caller lws picked up concurrent annotation %q", leaderworkerset.ExclusiveKeyAnnotationKey)
+		}
+
+		stored := &leaderworkerset.LeaderWorkerSet{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), stored))
+		counts, err := parseGroupRestartCounts(stored.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey])
+		require.NoError(t, err)
+		require.Equal(t, map[string]int32{"revision-a/0": 1}, counts)
+	})
+
+	t.Run("concurrent deletion with finalizer returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Finalizers = []string{"test.lws.x-k8s.io/keep"}
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		origRV := lws.ResourceVersion
+
+		require.NoError(t, fakeClient.Delete(t.Context(), lws.DeepCopy()))
+
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.ResourceVersion != origRV || lws.DeletionTimestamp != nil {
+			t.Fatalf("caller lws was overwritten during concurrent deletion")
+		}
+	})
+
+	t.Run("concurrently pruned restart counts on same generation returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		origRV := lws.ResourceVersion
+
+		concurrent := lws.DeepCopy()
+		concurrent.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey] = `{"revision-a/0":1}`
+		require.NoError(t, fakeClient.Update(t.Context(), concurrent))
+
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.ResourceVersion != origRV {
+			t.Fatalf("lws.ResourceVersion = %q, want %q (must not overwrite caller on resourceVersion mismatch)", lws.ResourceVersion, origRV)
+		}
+
+		stored := &leaderworkerset.LeaderWorkerSet{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), stored))
+		require.Equal(t, concurrent.ResourceVersion, stored.ResourceVersion)
+	})
 }

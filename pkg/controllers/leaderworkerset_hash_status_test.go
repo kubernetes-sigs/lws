@@ -1438,3 +1438,46 @@ func TestConstructLeaderDeploymentNilRollingUpdateConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestPruneHashGroupRestartCountsRefreshesCallerLWS(t *testing.T) {
+	ctx := t.Context()
+	lws := lwsStatusHashLWS(1)
+	lws.Generation = 1
+	lws.Annotations = map[string]string{
+		leaderworkerset.GroupRestartCountsAnnotationKey: `{"rev-a/hash-active":1,"rev-a/hash-stale":2}`,
+	}
+	activeLeader := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "leader-active",
+			Namespace: lws.Namespace,
+			Labels: map[string]string{
+				leaderworkerset.SetNameLabelKey:     lws.Name,
+				leaderworkerset.WorkerIndexLabelKey: "0",
+				leaderworkerset.GroupIndexLabelKey:  "hash-active",
+				leaderworkerset.RevisionKey:         "rev-a",
+			},
+		},
+	}
+
+	reconciler, k8sClient := lwsStatusNewReconciler(t, lws, activeLeader)
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), lws); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconciler.pruneHashGroupRestartCounts(ctx, lws, "rev-a"); err != nil {
+		t.Fatalf("pruneHashGroupRestartCounts() unexpected error: %v", err)
+	}
+
+	_, leaderAnnotations := leaderMetadata(lws, "rev-a")
+	counts, err := parseGroupRestartCounts(leaderAnnotations[leaderworkerset.GroupRestartCountsAnnotationKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(map[string]int32{"rev-a/hash-active": 1}, counts); diff != "" {
+		t.Errorf("leaderMetadata restart counts (-want +got):\n%s", diff)
+	}
+
+	lws.Status.Replicas = 1
+	if err := k8sClient.Status().Update(ctx, lws); err != nil {
+		t.Fatalf("Status().Update() after pruneHashGroupRestartCounts failed: %v", err)
+	}
+}
