@@ -31,7 +31,7 @@ import (
 
 var (
 	internalCertManagementPath = field.NewPath("internalCertManagement")
-	schedulerProviderPath      = field.NewPath("schedulerProvider")
+	schedulerProviderPath      = field.NewPath("gangSchedulingManagement", "schedulerProvider")
 )
 
 func validate(c *configapi.Configuration) field.ErrorList {
@@ -60,7 +60,7 @@ func validateSchedulerProvider(c *configapi.Configuration) field.ErrorList {
 		}
 		// Validate that the scheduler provider is in the supported list
 		if !schedulerprovider.SupportedSchedulerProviders.Has(*c.GangSchedulingManagement.SchedulerProvider) {
-			allErrs = append(allErrs, field.NotSupported(schedulerProviderPath, c.GangSchedulingManagement.SchedulerProvider, schedulerprovider.SupportedSchedulerProviders.UnsortedList()))
+			allErrs = append(allErrs, field.NotSupported(schedulerProviderPath, *c.GangSchedulingManagement.SchedulerProvider, schedulerprovider.SupportedSchedulerProviders.UnsortedList()))
 		}
 	}
 	return allErrs
