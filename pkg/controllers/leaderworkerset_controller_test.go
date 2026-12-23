@@ -3110,3 +3110,15 @@ func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildLeaderPodTemplateNilSubGroupSize(t *testing.T) {
+	lws := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").Size(2).Replica(1).Obj()
+	lws.Spec.LeaderWorkerTemplate.SubGroupPolicy = &leaderworkerset.SubGroupPolicy{SubGroupSize: nil}
+
+	podTemplate, err := buildLeaderPodTemplateApplyConfiguration(lws, "rev-1")
+	require.NoError(t, err)
+	require.Equal(t, string(leaderworkerset.SubGroupPolicyTypeLeaderWorker), podTemplate.Annotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey])
+	if _, ok := podTemplate.Annotations[leaderworkerset.SubGroupSizeAnnotationKey]; ok {
+		t.Fatalf("unexpected %q annotation when SubGroupSize is nil", leaderworkerset.SubGroupSizeAnnotationKey)
+	}
+}

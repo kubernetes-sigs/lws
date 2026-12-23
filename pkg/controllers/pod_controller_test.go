@@ -4339,3 +4339,38 @@ func TestNilTemplateSizeInPodReconciler(t *testing.T) {
 		t.Fatalf("reconcilePod() unexpected error: %v", err)
 	}
 }
+
+func TestConstructWorkerStatefulSetNilSubGroupSize(t *testing.T) {
+	lws := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		WorkerTemplateSpec(wrappers.MakeWorkerPodSpec()).
+		Size(2).
+		Replica(1).
+		Obj()
+	lws.Spec.LeaderWorkerTemplate.SubGroupPolicy = &leaderworkerset.SubGroupPolicy{SubGroupSize: nil}
+
+	leaderPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sample-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				leaderworkerset.SetNameLabelKey:         "test-sample",
+				leaderworkerset.WorkerIndexLabelKey:     "0",
+				leaderworkerset.GroupIndexLabelKey:      "0",
+				leaderworkerset.GroupUniqueHashLabelKey: "test-key",
+				leaderworkerset.RevisionKey:             "rev-1",
+			},
+		},
+	}
+
+	stsConfig, err := constructWorkerStatefulSetApplyConfiguration(leaderPod, *lws)
+	if err != nil {
+		t.Fatalf("constructWorkerStatefulSetApplyConfiguration() unexpected error: %v", err)
+	}
+	annotations := stsConfig.Spec.Template.Annotations
+	if got := annotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey]; got != string(leaderworkerset.SubGroupPolicyTypeLeaderWorker) {
+		t.Errorf("subgroup-policy-type annotation = %q, want %q", got, string(leaderworkerset.SubGroupPolicyTypeLeaderWorker))
+	}
+	if _, ok := annotations[leaderworkerset.SubGroupSizeAnnotationKey]; ok {
+		t.Errorf("unexpected %q annotation when SubGroupSize is nil", leaderworkerset.SubGroupSizeAnnotationKey)
+	}
+}
