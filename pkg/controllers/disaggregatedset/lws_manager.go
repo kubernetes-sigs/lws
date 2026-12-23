@@ -99,11 +99,12 @@ func (c *countedRollouts) retarget(ds *disaggregatedsetv1.DisaggregatedSet, slic
 	set := client.ObjectKeyFromObject(ds)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	last := c.sets[set][slice]
-	if last.uid != ds.UID || last.revision == revision {
+	slices := c.sets[set]
+	last, found := slices[slice]
+	if !found || last.uid != ds.UID || last.revision == revision {
 		return false
 	}
-	c.sets[set][slice] = countedRolloutEvent{uid: ds.UID, reason: EventReasonRollingUpdateStarted, revision: revision}
+	slices[slice] = countedRolloutEvent{uid: ds.UID, reason: EventReasonRollingUpdateStarted, revision: revision}
 	return true
 }
 

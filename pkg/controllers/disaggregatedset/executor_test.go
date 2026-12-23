@@ -1611,7 +1611,7 @@ func TestCanaryRestorationCountsZeroTargetRelease(t *testing.T) {
 	objects = append(objects, revisionLWSObjects("previous", [2]int32{1, 0}, [2]int32{1, 0}, initial, time.Unix(1, 0))...)
 	objects = append(objects, revisionLWSObjects("current", [2]int32{}, [2]int32{}, initial, time.Unix(2, 0))...)
 	fakeClient := newTestClient(objects...)
-	markTargetRoleUnschedulable(t, fakeClient, "test-0-stable-decode", "")
+	markTargetRoleUnschedulable(t, fakeClient, "test-0-stable-decode")
 	executor := newTestExecutor(fakeClient)
 	releases := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
 	fallbacks := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback)
@@ -5810,17 +5810,14 @@ func drainZeroTargetEvents(recorder *events.FakeRecorder) string {
 
 // markTargetRoleUnschedulable creates a persistently unschedulable Pending Pod
 // for a target-role LWS so targetUnschedulableRoles reports the role after the
-// grace period. A child selects one sub-role.
-func markTargetRoleUnschedulable(t *testing.T, c client.Client, lwsName, child string) {
+// grace period.
+func markTargetRoleUnschedulable(t *testing.T, c client.Client, lwsName string) {
 	t.Helper()
 	pod := podWithSchedulingCondition(corev1.PodPending, corev1.ConditionFalse,
 		corev1.PodReasonUnschedulable, metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)))
 	pod.Name = lwsName + "-unschedulable"
 	pod.Namespace = testNamespace
 	pod.Labels = map[string]string{leaderworkersetv1.SetNameLabelKey: lwsName}
-	if child != "" {
-		pod.Labels[disaggregatedsetv1.SubRoleLabelKey] = child
-	}
 	require.NoError(t, c.Create(context.Background(), pod))
 }
 
@@ -5906,7 +5903,7 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease,
 		"the first step bootstraps the peer without releasing the zero-target role")
 
-	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]))
 	_, complete = reconcileExistingForTest(t, executor, ds, "new")
 	require.False(t, complete)
 	assertRevisionReplicas(t, fakeClient, "old", [2]int32{})
@@ -5941,7 +5938,7 @@ func TestZeroTargetReleaseAtFloorOfOne(t *testing.T) {
 	}
 	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
 
-	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]))
 	reconcileExistingForTest(t, executor, ds, "new")
 	assertRevisionReplicas(t, fakeClient, "old", [2]int32{0, 0})
 	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
@@ -6008,7 +6005,7 @@ func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
 		makeRoleSpec("w", 0, corev1.PodSpec{}, intstr.FromInt(1), intstr.FromInt(0)),
 		makeRoleSpec("y", 2, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1)),
 	)
-	markTargetRoleUnschedulable(t, fakeClient, "test-0-new-y", "")
+	markTargetRoleUnschedulable(t, fakeClient, "test-0-new-y")
 	releases := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
 	releasesBefore := testutil.ToFloat64(releases)
 

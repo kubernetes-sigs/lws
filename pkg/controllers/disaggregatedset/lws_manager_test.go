@@ -902,6 +902,17 @@ func TestCountedRolloutsSkipOnlyRepeats(t *testing.T) {
 	assert.Empty(t, counted.sets, "a set without entries is dropped")
 }
 
+func TestRetargetNeedsACountedEvent(t *testing.T) {
+	var counted countedRollouts
+	ds := testManagerDS("test")
+	ds.UID = ""
+	assert.False(t, counted.retarget(ds, 0, "B"), "nothing was counted for the set")
+	require.True(t, counted.first(ds, 0, EventReasonRollingUpdateStarted, "A"))
+	assert.False(t, counted.retarget(ds, 1, "B"), "nothing was counted for slice 1")
+	assert.True(t, counted.retarget(ds, 0, "B"))
+	assert.False(t, counted.retarget(ds, 0, "B"), "a repeated start is not counted")
+}
+
 func TestCleanupDrainedLWSRetainsAtMostOneMarker(t *testing.T) {
 	scheme := testSchemeForUnit()
 	ds := testManagerDS("test")
