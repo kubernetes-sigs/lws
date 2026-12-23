@@ -281,6 +281,27 @@ func TestValidateSchedulingUpdate(t *testing.T) {
 		assert.Contains(t, errs.ToAggregate().Error(), "supports only whole-LWS or replica mode")
 	})
 
+	t.Run("workload-name requires group-template-name and a value", func(t *testing.T) {
+		controller := true
+		lws := validScheduledLWS()
+		lws.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "example.test/v1", Kind: "Parent", Name: "parent", Controller: &controller,
+		}}
+		lws.Annotations = map[string]string{schedulerprovider.ParentWorkloadNameAnnotation: "parent-workload"}
+		errs := hook.validateScheduling(context.Background(), nil, lws)
+		assert.Contains(t, errs.ToAggregate().Error(), "requires the group-template-name delegation annotation")
+
+		lws.Annotations = map[string]string{
+			schedulerprovider.GroupTemplateNameAnnotation:  "template",
+			schedulerprovider.ParentWorkloadNameAnnotation: "",
+		}
+		errs = hook.validateScheduling(context.Background(), nil, lws)
+		assert.Contains(t, errs.ToAggregate().Error(), "must name the parent Workload")
+
+		lws.Annotations[schedulerprovider.ParentWorkloadNameAnnotation] = "parent-workload"
+		assert.Empty(t, hook.validateScheduling(context.Background(), nil, lws))
+	})
+
 	t.Run("delegation annotations are immutable once spec.scheduling is set", func(t *testing.T) {
 		controller := true
 		ownerRef := []metav1.OwnerReference{{
@@ -303,6 +324,14 @@ func TestValidateSchedulingUpdate(t *testing.T) {
 			mutate    func(*leaderworkerset.LeaderWorkerSet)
 			wantError string
 		}{
+			{
+				name:   "changing workload-name on update fails",
+				oldLWS: delegatedLWS,
+				mutate: func(l *leaderworkerset.LeaderWorkerSet) {
+					l.Annotations[schedulerprovider.ParentWorkloadNameAnnotation] = "other-workload"
+				},
+				wantError: schedulerprovider.ParentWorkloadNameAnnotation,
+			},
 			{
 				name:   "adding group-template-name on update fails",
 				oldLWS: standaloneLWS,

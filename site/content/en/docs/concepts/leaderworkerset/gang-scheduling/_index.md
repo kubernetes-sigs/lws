@@ -67,6 +67,10 @@ PodGroups keep the minimum they were created with, and new ones take the
 template's current minimum, including the PodGroups of a replica of the
 previous size that is recreated before the rollout replaces it.
 
+The parent names its `Workload` with the `scheduling.k8s.io/workload-name`
+annotation. LWS waits for that `Workload` and uses no other one. Without the
+annotation LWS finds the `Workload` through its controller owners.
+
 LWS creates the `Workload` before creating member pods. Runtime `PodGroup`
 creation depends on the scheduling level:
 
