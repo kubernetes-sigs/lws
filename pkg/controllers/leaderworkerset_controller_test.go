@@ -3173,4 +3173,70 @@ func TestPruneScaledDownGroupRestartCountsRefreshesCallerLWS(t *testing.T) {
 			t.Fatalf("lws.Generation = %d, want 2 (must not overwrite caller on generation mismatch)", lws.Generation)
 		}
 	})
+
+	t.Run("concurrent metadata change with same generation returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		origRV := lws.ResourceVersion
+
+		concurrent := lws.DeepCopy()
+		concurrent.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] = "kubernetes.io/hostname"
+		require.NoError(t, fakeClient.Update(t.Context(), concurrent))
+
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.ResourceVersion != origRV {
+			t.Fatalf("lws.ResourceVersion = %q, want %q (must not overwrite caller on resourceVersion mismatch)", lws.ResourceVersion, origRV)
+		}
+		if _, found := lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; found {
+			t.Fatalf("caller lws picked up concurrent annotation %q", leaderworkerset.ExclusiveKeyAnnotationKey)
+		}
+
+		stored := &leaderworkerset.LeaderWorkerSet{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), stored))
+		counts, err := parseGroupRestartCounts(stored.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey])
+		require.NoError(t, err)
+		require.Equal(t, map[string]int32{"revision-a/0": 1}, counts)
+	})
+
+	t.Run("concurrent deletion with finalizer returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Finalizers = []string{"test.lws.x-k8s.io/keep"}
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		origRV := lws.ResourceVersion
+
+		require.NoError(t, fakeClient.Delete(t.Context(), lws.DeepCopy()))
+
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.ResourceVersion != origRV || lws.DeletionTimestamp != nil {
+			t.Fatalf("caller lws was overwritten during concurrent deletion")
+		}
+	})
 }

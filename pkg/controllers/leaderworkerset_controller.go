@@ -381,17 +381,22 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 // mutateAndSyncGroupRestartCounts updates the restart-count annotations and
 // refreshes lws in place so later steps in the same reconcile see the pruned
-// annotations and updated resourceVersion. If the UID or generation changed
-// concurrently, it returns errLeaderWorkerSetChanged so Reconcile requeues.
+// annotations and updated resourceVersion. If the object changed concurrently
+// (resourceVersion before update, UID, or generation) or is being deleted, it
+// returns errLeaderWorkerSetChanged so Reconcile requeues.
 func (r *LeaderWorkerSetReconciler) mutateAndSyncGroupRestartCounts(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (bool, error)) error {
-	updated, err := mutateGroupRestartCountsWithReader(ctx, r.Client, r.Client, client.ObjectKeyFromObject(lws), mutate)
+	var baseRV string
+	updated, err := mutateGroupRestartCountsWithReader(ctx, r.Client, r.Client, client.ObjectKeyFromObject(lws), func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
+		baseRV = latest.ResourceVersion
+		return mutate(latest, counts, charged)
+	})
 	if err != nil {
 		return err
 	}
 	if updated == nil {
 		return nil
 	}
-	if updated.UID != lws.UID || updated.Generation != lws.Generation {
+	if (lws.ResourceVersion != "" && baseRV != lws.ResourceVersion) || updated.UID != lws.UID || updated.Generation != lws.Generation || updated.DeletionTimestamp != nil {
 		return errLeaderWorkerSetChanged
 	}
 	*lws = *updated
@@ -426,7 +431,7 @@ func (r *LeaderWorkerSetReconciler) pruneScaledDownGroupRestartCounts(ctx contex
 }
 
 func (r *LeaderWorkerSetReconciler) cleanupObsoleteGroupRestartCounts(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string) error {
-	updated, err := mutateGroupRestartCountsWithReader(ctx, r.Client, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
+	err := r.mutateAndSyncGroupRestartCounts(ctx, lws, func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
 		changed := false
 		for key := range counts {
 			separator := strings.LastIndexByte(key, '/')
@@ -440,13 +445,10 @@ func (r *LeaderWorkerSetReconciler) cleanupObsoleteGroupRestartCounts(ctx contex
 		}
 		return changed, nil
 	})
-	if err != nil {
-		return err
+	if errors.Is(err, errLeaderWorkerSetChanged) {
+		return nil
 	}
-	if updated != nil && updated.UID == lws.UID && updated.Generation == lws.Generation {
-		*lws = *updated
-	}
-	return nil
+	return err
 }
 
 func (r *LeaderWorkerSetReconciler) reconcileHeadlessServices(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet) error {
