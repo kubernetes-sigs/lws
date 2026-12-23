@@ -84,7 +84,7 @@ func TestValidate(t *testing.T) {
 			wantErr: field.ErrorList{
 				&field.Error{
 					Type:  field.ErrorTypeRequired,
-					Field: "schedulerProvider",
+					Field: "gangSchedulingManagement.schedulerProvider",
 				},
 			},
 		},
@@ -97,7 +97,7 @@ func TestValidate(t *testing.T) {
 			wantErr: field.ErrorList{
 				&field.Error{
 					Type:  field.ErrorTypeNotSupported,
-					Field: "schedulerProvider",
+					Field: "gangSchedulingManagement.schedulerProvider",
 				},
 			},
 		},
@@ -139,5 +139,22 @@ func TestValidate(t *testing.T) {
 				t.Errorf("Unexpected returned error (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestValidateSchedulerProviderBadValue(t *testing.T) {
+	errs := validate(&configapi.Configuration{
+		GangSchedulingManagement: &configapi.GangSchedulingManagement{
+			SchedulerProvider: ptr.To("unsupported-scheduler"),
+		},
+	})
+	if len(errs) != 1 {
+		t.Fatalf("expected 1 error, got %d: %v", len(errs), errs)
+	}
+	if errs[0].Field != "gangSchedulingManagement.schedulerProvider" {
+		t.Fatalf("Field = %q, want %q", errs[0].Field, "gangSchedulingManagement.schedulerProvider")
+	}
+	if errs[0].BadValue != "unsupported-scheduler" {
+		t.Fatalf("BadValue = %#v, want %q", errs[0].BadValue, "unsupported-scheduler")
 	}
 }
