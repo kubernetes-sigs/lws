@@ -82,7 +82,7 @@ func NewRevision(ctx context.Context, k8sClient client.Client, lws *leaderworker
 				leaderworkerset.SetNameLabelKey: lws.Name,
 			},
 			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind(lws.Kind)),
+				*metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet")),
 			},
 			Annotations: map[string]string{
 				placementRecordedAnnotationKey: "true",
