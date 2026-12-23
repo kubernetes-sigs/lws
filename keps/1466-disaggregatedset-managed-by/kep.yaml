@@ -1,0 +1,23 @@
+title: ManagedBy for DisaggregatedSet
+kep-number: 1466
+authors:
+  - "dundysm"
+status: implementable
+creation-date: 2026-12-16
+reviewers:
+  - hasB4K
+  - ahg-g
+  - Edwinhr716
+approvers:
+  - ahg-g
+  - Edwinhr716
+
+see-also:
+  - "/keps/766-DisaggregatedSet"
+  - "/keps/849-DisaggregatedSet-HPA"
+  - "https://github.com/kubernetes-sigs/lws/issues/1465"
+  - "https://github.com/kubernetes/enhancements/tree/master/keps/sig-apps/4368-support-managed-by-for-batch-jobs"
+  - "https://github.com/kubernetes-sigs/kueue/tree/main/keps/693-multikueue"
+
+# The target maturity stage in the current dev cycle for this KEP.
+stage: alpha

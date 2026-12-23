@@ -566,6 +566,25 @@ LeaderWorkerSet pod templates. Placement is applied when a LeaderWorkerSet is
 created, so changing it takes effect on the next rollout.</p>
 </td>
 </tr>
+<tr><td><code>managedBy</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>managedBy is used to indicate the controller or entity that manages a
+DisaggregatedSet. The built-in DisaggregatedSet controller reconciles
+DisaggregatedSets which don't have this field at all or the field value
+is the reserved string <code>disaggregatedset.sigs.k8s.io/disaggregatedset-controller</code>,
+but skips reconciling DisaggregatedSets with a custom value for this
+field. A skipped DisaggregatedSet gets no LeaderWorkerSets, Services,
+DisaggregatedSetRoleScalers or ComputeDomains, and its status is left to
+the managing controller.</p>
+<p>The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+all characters before the first &quot;/&quot; must be a valid subdomain as defined
+by RFC 1123. All characters trailing the first &quot;/&quot; must be valid HTTP Path
+characters as defined by RFC 3986. The value cannot exceed 63 characters.
+This field is immutable.</p>
+</td>
+</tr>
 </tbody>
 </table>
 
