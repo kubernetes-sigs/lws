@@ -1,0 +1,27 @@
+title: Suspend Support for LeaderWorkerSet and DisaggregatedSet
+kep-number: 1493
+authors:
+  - "@Dasmat13"
+status: provisional
+creation-date: 2026-12-24
+reviewers:
+  - "@ahg-g"
+  - "@Edwinhr716"
+approvers:
+  - "@ahg-g"
+  - "@Edwinhr716"
+
+see-also:
+  - "/keps/238-controller-revision"
+  - "/keps/666-gang-scheduling-in-lws"
+  - "/keps/766-DisaggregatedSet"
+  - "/keps/849-DisaggregatedSet-HPA"
+  - "/keps/898-group-identity"
+
+# The target maturity stage in the current dev cycle for this KEP.
+stage: alpha
+
+latest-milestone: "v0.12.0"
+
+milestone:
+  alpha: "v0.12.0"
