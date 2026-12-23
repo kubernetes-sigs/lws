@@ -195,11 +195,12 @@ func TestMatrixParity(t *testing.T) {
 		s    Selection
 		want int
 	}{
-		{Selection{}, 42},
-		{Selection{IncludeLarge: true}, 44},
+		{Selection{}, 46},
+		{Selection{IncludeLarge: true}, 48},
 		{Selection{Names: []string{"large-all"}}, 20},
-		{Selection{Names: []string{"all", "large-all"}}, 62},
-		{Selection{Names: []string{"all", "all"}}, 42},
+		{Selection{Names: []string{"all", "large-all"}}, 66},
+		{Selection{Names: []string{"all", "all"}}, 46},
+		{Selection{Names: []string{"role-split", "role-add"}}, 4},
 		{Selection{Names: []string{"canary", "canary-subroles"}}, 8},
 		{Selection{Names: []string{"canary-chain", "canary-chain-subroles"}}, 4},
 		{Selection{Names: []string{"canary-slices", "canary-slices-subroles"}}, 4},

@@ -338,6 +338,32 @@
     ]
   },
   {
+    "id": "role-changes",
+    "title": "Role Changes",
+    "scenarios": [
+      {
+        "id": "role-split--Ordinal--Deferred",
+        "title": "1 → 2 roles: 8 Aggregate → 3 Prefill + 5 Decode · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/role-changes/role-split--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "role-split--Hash--Deferred",
+        "title": "1 → 2 roles: 8 Aggregate → 3 Prefill + 5 Decode · Hash · Deferred",
+        "source": "/trace-player/scenarios/role-changes/role-split--Hash--Deferred.json.gz"
+      },
+      {
+        "id": "role-add--Ordinal--Deferred",
+        "title": "2 → 3 roles: Add Encode to Prefill + Decode · Ordinal · Deferred",
+        "source": "/trace-player/scenarios/role-changes/role-add--Ordinal--Deferred.json.gz"
+      },
+      {
+        "id": "role-add--Hash--Deferred",
+        "title": "2 → 3 roles: Add Encode to Prefill + Decode · Hash · Deferred",
+        "source": "/trace-player/scenarios/role-changes/role-add--Hash--Deferred.json.gz"
+      }
+    ]
+  },
+  {
     "id": "docs",
     "title": "Documentation",
     "scenarios": [

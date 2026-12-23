@@ -257,7 +257,9 @@ async function assertStableScenarioSwitch(group) {
     })),
   }));
   const before=await geometry(),drawing=await surface.innerHTML();
-  assert.ok(before.sidebarScroll>0,`${group.id}: switching regression exercises a scrolled scenario list`);
+  const scrollable = await page.locator('#td-section-nav').evaluate(nav => nav.scrollHeight > nav.clientHeight);
+  if (scrollable) assert.ok(before.sidebarScroll>0,`${group.id}: switching regression exercises a scrolled scenario list`);
+  else assert.equal(before.sidebarScroll,0,`${group.id}: a short library needs no sidebar scrolling`);
   const unchanged=async phase=>{
     const current=await geometry();
     assert.equal(current.sidebarScroll,before.sidebarScroll,`${group.id}: ${phase} preserves the list position`);
