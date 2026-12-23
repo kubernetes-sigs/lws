@@ -21,10 +21,6 @@ see-also:
 # The target maturity stage in the current dev cycle for this KEP.
 stage: alpha
 
-# The most recent milestone for which work toward delivery of this KEP has been
-# done. Update once the target release is agreed.
-latest-milestone: "v1.1.0"
-
 # The following PRR answers are required at alpha release
 feature-gates:
   - name: GroupFreeze
