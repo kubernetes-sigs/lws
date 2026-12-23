@@ -92,6 +92,20 @@ type LeaderWorkerSetSpecApplyConfiguration struct {
 	// recreated, or when the LeaderWorkerSet is deleted.
 	// This field is immutable.
 	PodTerminationPolicy *leaderworkersetv1.PodTerminationPolicyType `json:"podTerminationPolicy,omitempty"`
+	// managedBy is used to indicate the controller or entity that manages a
+	// LeaderWorkerSet. The built-in LeaderWorkerSet controller reconciles
+	// LeaderWorkerSets which don't have this field at all or the field value
+	// is the reserved string `leaderworkerset.sigs.k8s.io/lws-controller`,
+	// but skips reconciling LeaderWorkerSets with a custom value for this
+	// field. A skipped LeaderWorkerSet gets no StatefulSets, Deployments,
+	// Services or pods, and its status is left to the managing controller.
+	//
+	// The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+	// all characters before the first "/" must be a valid subdomain as defined
+	// by RFC 1123. All characters trailing the first "/" must be valid HTTP Path
+	// characters as defined by RFC 3986. The value cannot exceed 63 characters.
+	// This field is immutable.
+	ManagedBy *string `json:"managedBy,omitempty"`
 }
 
 // LeaderWorkerSetSpecApplyConfiguration constructs a declarative configuration of the LeaderWorkerSetSpec type for use with
@@ -177,5 +191,13 @@ func (b *LeaderWorkerSetSpecApplyConfiguration) WithGroupReplacementPolicy(value
 // If called multiple times, the PodTerminationPolicy field is set to the value of the last call.
 func (b *LeaderWorkerSetSpecApplyConfiguration) WithPodTerminationPolicy(value leaderworkersetv1.PodTerminationPolicyType) *LeaderWorkerSetSpecApplyConfiguration {
 	b.PodTerminationPolicy = &value
+	return b
+}
+
+// WithManagedBy sets the ManagedBy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ManagedBy field is set to the value of the last call.
+func (b *LeaderWorkerSetSpecApplyConfiguration) WithManagedBy(value string) *LeaderWorkerSetSpecApplyConfiguration {
+	b.ManagedBy = &value
 	return b
 }

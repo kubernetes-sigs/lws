@@ -187,6 +187,13 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
+	// A LeaderWorkerSet managed by another controller, for example a
+	// MultiKueue manager cluster dispatching it to a worker cluster, gets no
+	// children, status writes or metric series from this controller.
+	if manager := managedByExternalController(lws); manager != nil {
+		ctrl.LoggerFrom(ctx).V(5).Info("Skipping LeaderWorkerSet managed by a different controller", "leaderworkerset", klog.KObj(lws), "managedBy", *manager)
+		return ctrl.Result{}, nil
+	}
 	metrics.InitLeaderWorkerSet(lws.Namespace, lws.Name)
 
 	if lws.DeletionTimestamp != nil {
@@ -566,6 +573,15 @@ func (r *LeaderWorkerSetReconciler) scaleDownLeaderStatefulSet(ctx context.Conte
 		leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition = ptr.To(partition)
 	}
 	return r.Update(ctx, leaderSts)
+}
+
+// managedByExternalController returns the value of spec.managedBy when it names
+// a controller other than the built-in one, and nil otherwise.
+func managedByExternalController(lws *leaderworkerset.LeaderWorkerSet) *string {
+	if manager := lws.Spec.ManagedBy; manager != nil && *manager != leaderworkerset.LeaderWorkerSetControllerName {
+		return manager
+	}
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

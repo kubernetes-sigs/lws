@@ -31,6 +31,10 @@ const (
 	DefaultRestartBackoffCapSeconds int32 = 300
 )
 
+// LeaderWorkerSetControllerName is the reserved value for the managedBy field
+// for the built-in LeaderWorkerSet controller.
+const LeaderWorkerSetControllerName = "leaderworkerset.sigs.k8s.io/lws-controller"
+
 const (
 	// Exclusive topology annotation is used to specify the topology which
 	// be used for 1:1 exclusive scheduling.
@@ -304,6 +308,22 @@ type LeaderWorkerSetSpec struct {
 	// +kubebuilder:validation:Enum={Sequential,Parallel}
 	// +optional
 	PodTerminationPolicy PodTerminationPolicyType `json:"podTerminationPolicy,omitempty"`
+
+	// managedBy is used to indicate the controller or entity that manages a
+	// LeaderWorkerSet. The built-in LeaderWorkerSet controller reconciles
+	// LeaderWorkerSets which don't have this field at all or the field value
+	// is the reserved string `leaderworkerset.sigs.k8s.io/lws-controller`,
+	// but skips reconciling LeaderWorkerSets with a custom value for this
+	// field. A skipped LeaderWorkerSet gets no StatefulSets, Deployments,
+	// Services or pods, and its status is left to the managing controller.
+	//
+	// The value must be a valid domain-prefixed path (e.g. acme.io/foo) -
+	// all characters before the first "/" must be a valid subdomain as defined
+	// by RFC 1123. All characters trailing the first "/" must be valid HTTP Path
+	// characters as defined by RFC 3986. The value cannot exceed 63 characters.
+	// This field is immutable.
+	// +optional
+	ManagedBy *string `json:"managedBy,omitempty"`
 }
 
 // LeaderWorkerSetScheduling defines scheduling for all replicas.

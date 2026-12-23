@@ -196,6 +196,8 @@ func (r *LeaderWorkerSetWebhook) ValidateUpdate(ctx context.Context, oldLws, new
 		allErrs = append(allErrs, field.Invalid(specPath.Child("podTerminationPolicy"), newLws.Spec.PodTerminationPolicy, "podTerminationPolicy is immutable"))
 	}
 
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(newLws.Spec.ManagedBy, oldLws.Spec.ManagedBy, specPath.Child("managedBy"))...)
+
 	return append(warnings, placementPolicyWarnings(newLws)...), allErrs.ToAggregate()
 }
 
@@ -444,6 +446,26 @@ func (r *LeaderWorkerSetWebhook) generalValidate(lws *v1.LeaderWorkerSet) field.
 		if maxLen := utilvalidation.DNS1035LabelMaxLength - HashNameSuffixLen(&lws.Spec); len(lws.Name) > maxLen {
 			allErrs = append(allErrs, field.Invalid(metadataPath.Child("name"), lws.Name, fmt.Sprintf("must be no more than %d characters with groupIdentity Hash", maxLen)))
 		}
+	}
+	allErrs = append(allErrs, ValidateManagedBy(specPath, &lws.Spec)...)
+	return allErrs
+}
+
+// maxManagedByLength is the maximum length of spec.managedBy, matching
+// batch/v1 Job and JobSet.
+const maxManagedByLength = 63
+
+// ValidateManagedBy validates that managedBy, when set, is a domain-prefixed
+// path of at most maxManagedByLength characters.
+func ValidateManagedBy(specPath *field.Path, spec *v1.LeaderWorkerSetSpec) field.ErrorList {
+	if spec.ManagedBy == nil {
+		return nil
+	}
+	fldPath := specPath.Child("managedBy")
+	manager := *spec.ManagedBy
+	allErrs := utilvalidation.IsDomainPrefixedPath(fldPath, manager)
+	if len(manager) > maxManagedByLength {
+		allErrs = append(allErrs, field.TooLong(fldPath, manager, maxManagedByLength))
 	}
 	return allErrs
 }
