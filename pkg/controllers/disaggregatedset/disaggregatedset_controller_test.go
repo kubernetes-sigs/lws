@@ -871,11 +871,11 @@ func TestDisaggregatedSetReconcilerInitializesMetrics(t *testing.T) {
 
 	// DeleteLabelValues reports whether the series existed.
 	for name, existed := range map[string]bool{
-		"rollouts_started_total":                    metrics.DisaggregatedSetRolloutsStartedTotal.DeleteLabelValues(ds.Namespace, ds.Name),
-		"rollouts_completed_total":                  metrics.DisaggregatedSetRolloutsCompletedTotal.DeleteLabelValues(ds.Namespace, ds.Name),
-		"recovery_steps_total BootstrapSurge":       metrics.DisaggregatedSetRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonBootstrapSurge),
-		"recovery_steps_total AvailabilityFallback": metrics.DisaggregatedSetRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback),
-		"recovery_steps_total ZeroTargetRelease":    metrics.DisaggregatedSetRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease),
+		"slice_rollouts_started_total":                      metrics.DisaggregatedSetSliceRolloutsStartedTotal.DeleteLabelValues(ds.Namespace, ds.Name),
+		"slice_rollouts_completed_total":                    metrics.DisaggregatedSetSliceRolloutsCompletedTotal.DeleteLabelValues(ds.Namespace, ds.Name),
+		"rollout_recovery_steps_total BootstrapSurge":       metrics.DisaggregatedSetRolloutRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonBootstrapSurge),
+		"rollout_recovery_steps_total AvailabilityFallback": metrics.DisaggregatedSetRolloutRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback),
+		"rollout_recovery_steps_total ZeroTargetRelease":    metrics.DisaggregatedSetRolloutRecoveryStepsTotal.DeleteLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease),
 	} {
 		assert.True(t, existed, "the DisaggregatedSet has no %s series", name)
 	}

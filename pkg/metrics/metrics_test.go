@@ -28,16 +28,16 @@ func resetAll(t *testing.T) {
 	GroupRecreationsTotal.Reset()
 	GroupRestartBudgetExhaustedTotal.Reset()
 	GroupRestartBackoffsTotal.Reset()
-	DisaggregatedSetRolloutsStartedTotal.Reset()
-	DisaggregatedSetRolloutsCompletedTotal.Reset()
-	DisaggregatedSetRecoveryStepsTotal.Reset()
+	DisaggregatedSetSliceRolloutsStartedTotal.Reset()
+	DisaggregatedSetSliceRolloutsCompletedTotal.Reset()
+	DisaggregatedSetRolloutRecoveryStepsTotal.Reset()
 	t.Cleanup(func() {
 		GroupRecreationsTotal.Reset()
 		GroupRestartBudgetExhaustedTotal.Reset()
 		GroupRestartBackoffsTotal.Reset()
-		DisaggregatedSetRolloutsStartedTotal.Reset()
-		DisaggregatedSetRolloutsCompletedTotal.Reset()
-		DisaggregatedSetRecoveryStepsTotal.Reset()
+		DisaggregatedSetSliceRolloutsStartedTotal.Reset()
+		DisaggregatedSetSliceRolloutsCompletedTotal.Reset()
+		DisaggregatedSetRolloutRecoveryStepsTotal.Reset()
 	})
 }
 
@@ -132,12 +132,12 @@ func TestDisaggregatedSetCounters(t *testing.T) {
 
 	InitDisaggregatedSet("ns", "gone")
 	InitDisaggregatedSet("ns", "kept")
-	DisaggregatedSetRolloutStarted("ns", "gone")
-	DisaggregatedSetRolloutCompleted("ns", "gone")
-	DisaggregatedSetRecoveryStep("ns", "gone", RecoveryStepReasonBootstrapSurge)
-	DisaggregatedSetRolloutStarted("ns", "kept")
-	DisaggregatedSetRecoveryStep("ns", "kept", RecoveryStepReasonAvailabilityFallback)
-	DisaggregatedSetRecoveryStep("ns", "kept", RecoveryStepReasonAvailabilityFallback)
+	DisaggregatedSetSliceRolloutStarted("ns", "gone")
+	DisaggregatedSetSliceRolloutCompleted("ns", "gone")
+	DisaggregatedSetRolloutRecoveryStep("ns", "gone", RecoveryStepReasonBootstrapSurge)
+	DisaggregatedSetSliceRolloutStarted("ns", "kept")
+	DisaggregatedSetRolloutRecoveryStep("ns", "kept", RecoveryStepReasonAvailabilityFallback)
+	DisaggregatedSetRolloutRecoveryStep("ns", "kept", RecoveryStepReasonAvailabilityFallback)
 
 	ClearDisaggregatedSet("ns", "gone")
 
@@ -146,9 +146,9 @@ func TestDisaggregatedSetCounters(t *testing.T) {
 		got  int
 		want int
 	}{
-		{"disaggregatedset_rollouts_started_total", testutil.CollectAndCount(DisaggregatedSetRolloutsStartedTotal), 1},
-		{"disaggregatedset_rollouts_completed_total", testutil.CollectAndCount(DisaggregatedSetRolloutsCompletedTotal), 1},
-		{"disaggregatedset_recovery_steps_total", testutil.CollectAndCount(DisaggregatedSetRecoveryStepsTotal), 3},
+		{"disaggregatedset_slice_rollouts_started_total", testutil.CollectAndCount(DisaggregatedSetSliceRolloutsStartedTotal), 1},
+		{"disaggregatedset_slice_rollouts_completed_total", testutil.CollectAndCount(DisaggregatedSetSliceRolloutsCompletedTotal), 1},
+		{"disaggregatedset_rollout_recovery_steps_total", testutil.CollectAndCount(DisaggregatedSetRolloutRecoveryStepsTotal), 3},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s has %d series, want %d", tc.name, tc.got, tc.want)
@@ -159,11 +159,11 @@ func TestDisaggregatedSetCounters(t *testing.T) {
 		got  float64
 		want float64
 	}{
-		{"rollouts started ns/kept", testutil.ToFloat64(DisaggregatedSetRolloutsStartedTotal.WithLabelValues("ns", "kept")), 1},
-		{"rollouts completed ns/kept", testutil.ToFloat64(DisaggregatedSetRolloutsCompletedTotal.WithLabelValues("ns", "kept")), 0},
-		{"recovery steps ns/kept BootstrapSurge", testutil.ToFloat64(DisaggregatedSetRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonBootstrapSurge)), 0},
-		{"recovery steps ns/kept AvailabilityFallback", testutil.ToFloat64(DisaggregatedSetRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonAvailabilityFallback)), 2},
-		{"recovery steps ns/kept ZeroTargetRelease", testutil.ToFloat64(DisaggregatedSetRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonZeroTargetRelease)), 0},
+		{"rollouts started ns/kept", testutil.ToFloat64(DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues("ns", "kept")), 1},
+		{"rollouts completed ns/kept", testutil.ToFloat64(DisaggregatedSetSliceRolloutsCompletedTotal.WithLabelValues("ns", "kept")), 0},
+		{"recovery steps ns/kept BootstrapSurge", testutil.ToFloat64(DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonBootstrapSurge)), 0},
+		{"recovery steps ns/kept AvailabilityFallback", testutil.ToFloat64(DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonAvailabilityFallback)), 2},
+		{"recovery steps ns/kept ZeroTargetRelease", testutil.ToFloat64(DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues("ns", "kept", RecoveryStepReasonZeroTargetRelease)), 0},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
@@ -178,25 +178,25 @@ func TestRegister(t *testing.T) {
 		metrics.Registry.Unregister(GroupRecreationsTotal)
 		metrics.Registry.Unregister(GroupRestartBudgetExhaustedTotal)
 		metrics.Registry.Unregister(GroupRestartBackoffsTotal)
-		metrics.Registry.Unregister(DisaggregatedSetRolloutsStartedTotal)
-		metrics.Registry.Unregister(DisaggregatedSetRolloutsCompletedTotal)
-		metrics.Registry.Unregister(DisaggregatedSetRecoveryStepsTotal)
+		metrics.Registry.Unregister(DisaggregatedSetSliceRolloutsStartedTotal)
+		metrics.Registry.Unregister(DisaggregatedSetSliceRolloutsCompletedTotal)
+		metrics.Registry.Unregister(DisaggregatedSetRolloutRecoveryStepsTotal)
 	})
 
 	GroupRecreated("ns", "lws", GroupRecreateReasonPodRestart)
 	GroupRestartBudgetExhausted("ns", "lws")
 	GroupRestartBackedOff("ns", "lws")
-	DisaggregatedSetRolloutStarted("ns", "ds")
-	DisaggregatedSetRolloutCompleted("ns", "ds")
-	DisaggregatedSetRecoveryStep("ns", "ds", RecoveryStepReasonBootstrapSurge)
+	DisaggregatedSetSliceRolloutStarted("ns", "ds")
+	DisaggregatedSetSliceRolloutCompleted("ns", "ds")
+	DisaggregatedSetRolloutRecoveryStep("ns", "ds", RecoveryStepReasonBootstrapSurge)
 
 	names := []string{
 		"lws_group_recreations_total",
 		"lws_group_restart_budget_exhausted_total",
 		"lws_group_restart_backoffs_total",
-		"lws_disaggregatedset_rollouts_started_total",
-		"lws_disaggregatedset_rollouts_completed_total",
-		"lws_disaggregatedset_recovery_steps_total",
+		"lws_disaggregatedset_slice_rollouts_started_total",
+		"lws_disaggregatedset_slice_rollouts_completed_total",
+		"lws_disaggregatedset_rollout_recovery_steps_total",
 	}
 	count, err := testutil.GatherAndCount(metrics.Registry, names...)
 	if err != nil {

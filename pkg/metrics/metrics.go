@@ -39,7 +39,7 @@ const (
 )
 
 // Reasons for a DisaggregatedSet rollout step past maxSurge or maxUnavailable,
-// the values of the reason label of DisaggregatedSetRecoveryStepsTotal.
+// the values of the reason label of DisaggregatedSetRolloutRecoveryStepsTotal.
 const (
 	// RecoveryStepReasonBootstrapSurge is a step that created a target replica
 	// without a free maxSurge slot, so that the target revision has every role.
@@ -87,32 +87,33 @@ var (
 		}, []string{"namespace", "name"},
 	)
 
-	// DisaggregatedSetRolloutsStartedTotal counts the slices of a
-	// DisaggregatedSet that started rolling to a new revision.
-	DisaggregatedSetRolloutsStartedTotal = prometheus.NewCounterVec(
+	// DisaggregatedSetSliceRolloutsStartedTotal counts the slices of a
+	// DisaggregatedSet that started rolling to another revision. A rollout of
+	// the DisaggregatedSet counts once for each of its slices.
+	DisaggregatedSetSliceRolloutsStartedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: subsystem,
-			Name:      "disaggregatedset_rollouts_started_total",
-			Help:      "The number of DisaggregatedSet slices that started rolling to a new revision.",
+			Name:      "disaggregatedset_slice_rollouts_started_total",
+			Help:      "The number of DisaggregatedSet slice rollouts that started: a slice began to roll to another revision.",
 		}, []string{"namespace", "name"},
 	)
 
-	// DisaggregatedSetRolloutsCompletedTotal counts the slice rollouts whose old
-	// revisions are drained and whose target revision is Ready.
-	DisaggregatedSetRolloutsCompletedTotal = prometheus.NewCounterVec(
+	// DisaggregatedSetSliceRolloutsCompletedTotal counts the slice rollouts whose
+	// old revisions are drained and whose target revision is Ready.
+	DisaggregatedSetSliceRolloutsCompletedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: subsystem,
-			Name:      "disaggregatedset_rollouts_completed_total",
-			Help:      "The number of DisaggregatedSet slice rollouts that completed: the old revisions are drained and the target revision is Ready.",
+			Name:      "disaggregatedset_slice_rollouts_completed_total",
+			Help:      "The number of DisaggregatedSet slice rollouts that completed: the slice's old revisions are drained and its target revision is Ready.",
 		}, []string{"namespace", "name"},
 	)
 
-	// DisaggregatedSetRecoveryStepsTotal counts the DisaggregatedSet rollout
+	// DisaggregatedSetRolloutRecoveryStepsTotal counts the DisaggregatedSet rollout
 	// steps that went past maxSurge or maxUnavailable to unblock a rollout.
-	DisaggregatedSetRecoveryStepsTotal = prometheus.NewCounterVec(
+	DisaggregatedSetRolloutRecoveryStepsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: subsystem,
-			Name:      "disaggregatedset_recovery_steps_total",
+			Name:      "disaggregatedset_rollout_recovery_steps_total",
 			Help: "The number of DisaggregatedSet rollout steps that went past maxSurge or maxUnavailable to unblock the rollout, by reason: " +
 				"BootstrapSurge (a target replica created without a free maxSurge slot), " +
 				"AvailabilityFallback (old replicas retired past maxUnavailable to release capacity for unschedulable target Pods) " +
@@ -159,41 +160,41 @@ func ClearLeaderWorkerSet(namespace, name string) {
 	GroupRestartBackoffsTotal.DeletePartialMatch(labels)
 }
 
-// DisaggregatedSetRolloutStarted records a slice of the DisaggregatedSet
+// DisaggregatedSetSliceRolloutStarted records a slice of the DisaggregatedSet
 // namespace/name that started rolling to a new revision.
-func DisaggregatedSetRolloutStarted(namespace, name string) {
-	DisaggregatedSetRolloutsStartedTotal.WithLabelValues(namespace, name).Inc()
+func DisaggregatedSetSliceRolloutStarted(namespace, name string) {
+	DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues(namespace, name).Inc()
 }
 
-// DisaggregatedSetRolloutCompleted records a completed slice rollout of the
+// DisaggregatedSetSliceRolloutCompleted records a completed slice rollout of the
 // DisaggregatedSet namespace/name.
-func DisaggregatedSetRolloutCompleted(namespace, name string) {
-	DisaggregatedSetRolloutsCompletedTotal.WithLabelValues(namespace, name).Inc()
+func DisaggregatedSetSliceRolloutCompleted(namespace, name string) {
+	DisaggregatedSetSliceRolloutsCompletedTotal.WithLabelValues(namespace, name).Inc()
 }
 
-// DisaggregatedSetRecoveryStep records a rollout step of the DisaggregatedSet
+// DisaggregatedSetRolloutRecoveryStep records a rollout step of the DisaggregatedSet
 // namespace/name that went past maxSurge or maxUnavailable for the given reason.
-func DisaggregatedSetRecoveryStep(namespace, name, reason string) {
-	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, reason).Inc()
+func DisaggregatedSetRolloutRecoveryStep(namespace, name, reason string) {
+	DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(namespace, name, reason).Inc()
 }
 
 // InitDisaggregatedSet creates the series of the DisaggregatedSet namespace/name
-// at 0, so that rate() and increase() see its first rollout or recovery step.
+// at 0, so that rate() and increase() can see its first rollout or recovery step.
 func InitDisaggregatedSet(namespace, name string) {
-	DisaggregatedSetRolloutsStartedTotal.WithLabelValues(namespace, name)
-	DisaggregatedSetRolloutsCompletedTotal.WithLabelValues(namespace, name)
-	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonBootstrapSurge)
-	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonAvailabilityFallback)
-	DisaggregatedSetRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonZeroTargetRelease)
+	DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues(namespace, name)
+	DisaggregatedSetSliceRolloutsCompletedTotal.WithLabelValues(namespace, name)
+	DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonBootstrapSurge)
+	DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonAvailabilityFallback)
+	DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(namespace, name, RecoveryStepReasonZeroTargetRelease)
 }
 
 // ClearDisaggregatedSet removes the series of the DisaggregatedSet namespace/name,
 // so a deleted DisaggregatedSet does not keep them until the manager restarts.
 func ClearDisaggregatedSet(namespace, name string) {
 	labels := prometheus.Labels{"namespace": namespace, "name": name}
-	DisaggregatedSetRolloutsStartedTotal.DeletePartialMatch(labels)
-	DisaggregatedSetRolloutsCompletedTotal.DeletePartialMatch(labels)
-	DisaggregatedSetRecoveryStepsTotal.DeletePartialMatch(labels)
+	DisaggregatedSetSliceRolloutsStartedTotal.DeletePartialMatch(labels)
+	DisaggregatedSetSliceRolloutsCompletedTotal.DeletePartialMatch(labels)
+	DisaggregatedSetRolloutRecoveryStepsTotal.DeletePartialMatch(labels)
 }
 
 // Register registers the LWS metrics with the controller-runtime registry,
@@ -203,8 +204,8 @@ func Register() {
 		GroupRecreationsTotal,
 		GroupRestartBudgetExhaustedTotal,
 		GroupRestartBackoffsTotal,
-		DisaggregatedSetRolloutsStartedTotal,
-		DisaggregatedSetRolloutsCompletedTotal,
-		DisaggregatedSetRecoveryStepsTotal,
+		DisaggregatedSetSliceRolloutsStartedTotal,
+		DisaggregatedSetSliceRolloutsCompletedTotal,
+		DisaggregatedSetRolloutRecoveryStepsTotal,
 	)
 }

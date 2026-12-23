@@ -36,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
-	"k8s.io/utils/lru"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -60,54 +59,72 @@ type LeaderWorkerSetManager struct {
 	counted          countedRollouts
 }
 
-// countedRollouts remembers the last rollout event counted for each rolling
-// slice: a reconcile on a stale cache repeats the event, the count must not.
-type countedRollouts struct {
-	mu   sync.Mutex
-	last *lru.Cache
+// countedRolloutEvent identifies a rollout event that was counted for a slice.
+type countedRolloutEvent struct {
+	uid      types.UID
+	reason   string
+	revision string
 }
 
-// first reports whether event differs from the last event counted for the
-// slice of the DisaggregatedSet uid, and records it.
-func (c *countedRollouts) first(uid types.UID, slice int, event string) bool {
+// countedRollouts remembers the last rollout event counted for each rolling
+// slice: a reconcile on a stale cache repeats the event, the count must not.
+// A slice has no entry at steady state.
+type countedRollouts struct {
+	mu   sync.Mutex
+	sets map[types.NamespacedName]map[int]countedRolloutEvent
+}
+
+// first reports whether the event differs from the last one counted for the
+// slice, and records it.
+func (c *countedRollouts) first(ds *disaggregatedsetv1.DisaggregatedSet, slice int, reason, revision string) bool {
+	set, event := client.ObjectKeyFromObject(ds), countedRolloutEvent{uid: ds.UID, reason: reason, revision: revision}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last == nil {
-		// A slice at steady state has no entry (forget). Past 4096 rolling
-		// slices, an evicted slice counts its next repeat.
-		c.last = lru.New(4096)
-	}
-	key := fmt.Sprintf("%s/%d", uid, slice)
-	if last, found := c.last.Get(key); found && last == event {
+	if c.sets[set][slice] == event {
 		return false
 	}
-	c.last.Add(key, event)
+	if c.sets == nil {
+		c.sets = make(map[types.NamespacedName]map[int]countedRolloutEvent)
+	}
+	if c.sets[set] == nil {
+		c.sets[set] = make(map[int]countedRolloutEvent)
+	}
+	c.sets[set][slice] = event
+	return true
+}
+
+// retarget reports whether the last event counted for the slice was for
+// another revision, and records a start of revision if so.
+func (c *countedRollouts) retarget(ds *disaggregatedsetv1.DisaggregatedSet, slice int, revision string) bool {
+	set := client.ObjectKeyFromObject(ds)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	last := c.sets[set][slice]
+	if last.uid != ds.UID || last.revision == revision {
+		return false
+	}
+	c.sets[set][slice] = countedRolloutEvent{uid: ds.UID, reason: EventReasonRollingUpdateStarted, revision: revision}
 	return true
 }
 
 // forget drops the slice's entry, so that its next rollout counts even when
 // it repeats the last counted event.
-func (c *countedRollouts) forget(uid types.UID, slice int) {
+func (c *countedRollouts) forget(set types.NamespacedName, slice int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last != nil {
-		c.last.Remove(fmt.Sprintf("%s/%d", uid, slice))
+	if slices := c.sets[set]; slices != nil {
+		delete(slices, slice)
+		if len(slices) == 0 {
+			delete(c.sets, set)
+		}
 	}
 }
 
-// retarget drops the slice's entry when it was counted for another revision:
-// the slice now rolls to revision, so a later rollout back to the counted
-// revision is a new rollout.
-func (c *countedRollouts) retarget(uid types.UID, slice int, revision string) {
+// forgetSet drops every entry of a deleted DisaggregatedSet.
+func (c *countedRollouts) forgetSet(set types.NamespacedName) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last == nil {
-		return
-	}
-	key := fmt.Sprintf("%s/%d", uid, slice)
-	if last, found := c.last.Get(key); found && !strings.HasSuffix(last.(string), "/"+revision) {
-		c.last.Remove(key)
-	}
+	delete(c.sets, set)
 }
 
 func NewLeaderWorkerSetManager(c client.Client) *LeaderWorkerSetManager {

@@ -103,6 +103,7 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if r.LWSManager.pending != nil {
 			r.LWSManager.pending.forget(req.NamespacedName)
 		}
+		r.LWSManager.counted.forgetSet(req.NamespacedName)
 		metrics.ClearDisaggregatedSet(req.Namespace, req.Name)
 		if err == nil {
 			return ctrl.Result{}, r.cleanupComputeDomains(ctx, disaggregatedSet, nil, "")
@@ -496,7 +497,7 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 	} else {
 		// Not rolling: forget the last counted event, so a later rollout to the
 		// same revision counts (after a failed start, or on a re-added slice).
-		r.LWSManager.counted.forget(disaggregatedSet.UID, slice)
+		r.LWSManager.counted.forget(client.ObjectKeyFromObject(disaggregatedSet), slice)
 		result, err = r.reconcileCurrentRevision(ctx, disaggregatedSet, slice, revision, newRevision, desiredReplicasByRole)
 		if err != nil {
 			return result, false, err
@@ -538,6 +539,7 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 		if parseErr != nil || sliceIdx < desiredSlices || !lws.DeletionTimestamp.IsZero() {
 			continue
 		}
+		r.LWSManager.counted.forget(client.ObjectKeyFromObject(disaggregatedSet), sliceIdx)
 		log.Info("Deleting LWS for removed slice", "name", lws.Name, "slice", sliceIdx)
 		if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 			return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
