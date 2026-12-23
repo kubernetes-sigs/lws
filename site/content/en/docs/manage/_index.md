@@ -11,3 +11,4 @@ This section covers operational guides and cluster management topics for LeaderW
 - [Configure the controller manager](controller_configuration/)
 - [Configure external cert-manager](cert_manager/)
 - [Configure Prometheus metrics](prometheus/)
+- [Monitor status with kube-state-metrics](kube_state_metrics/)

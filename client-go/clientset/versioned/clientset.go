@@ -24,18 +24,26 @@ import (
 	discovery "k8s.io/client-go/discovery"
 	rest "k8s.io/client-go/rest"
 	flowcontrol "k8s.io/client-go/util/flowcontrol"
+	disaggregatedsetv1 "sigs.k8s.io/lws/client-go/clientset/versioned/typed/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/client-go/clientset/versioned/typed/leaderworkerset/v1"
 )
 
 type Interface interface {
 	Discovery() discovery.DiscoveryInterfaces
+	DisaggregatedsetV1() disaggregatedsetv1.DisaggregatedsetV1Interface
 	LeaderworkersetV1() leaderworkersetv1.LeaderworkersetV1Interface
 }
 
 // Clientset contains the clients for groups.
 type Clientset struct {
 	*discovery.DiscoveryClient
-	leaderworkersetV1 *leaderworkersetv1.LeaderworkersetV1Client
+	disaggregatedsetV1 *disaggregatedsetv1.DisaggregatedsetV1Client
+	leaderworkersetV1  *leaderworkersetv1.LeaderworkersetV1Client
+}
+
+// DisaggregatedsetV1 retrieves the DisaggregatedsetV1Client
+func (c *Clientset) DisaggregatedsetV1() disaggregatedsetv1.DisaggregatedsetV1Interface {
+	return c.disaggregatedsetV1
 }
 
 // LeaderworkersetV1 retrieves the LeaderworkersetV1Client
@@ -87,6 +95,10 @@ func NewForConfigAndClient(c *rest.Config, httpClient *http.Client) (*Clientset,
 
 	var cs Clientset
 	var err error
+	cs.disaggregatedsetV1, err = disaggregatedsetv1.NewForConfigAndClient(&configShallowCopy, httpClient)
+	if err != nil {
+		return nil, err
+	}
 	cs.leaderworkersetV1, err = leaderworkersetv1.NewForConfigAndClient(&configShallowCopy, httpClient)
 	if err != nil {
 		return nil, err
@@ -112,6 +124,7 @@ func NewForConfigOrDie(c *rest.Config) *Clientset {
 // New creates a new Clientset for the given RESTClient.
 func New(c rest.Interface) *Clientset {
 	var cs Clientset
+	cs.disaggregatedsetV1 = disaggregatedsetv1.New(c)
 	cs.leaderworkersetV1 = leaderworkersetv1.New(c)
 
 	cs.DiscoveryClient = discovery.NewDiscoveryClient(c)

@@ -5602,3 +5602,439 @@ func TestRolloutEventsNotDeduplicatedAcrossSlices(t *testing.T) {
 		assert.Equal(t, "test-1-hashB-prefill", af1.Related.Name)
 	})
 }
+
+// drainZeroTargetEvents collects and clears the recorder's queued event strings.
+func drainZeroTargetEvents(recorder *events.FakeRecorder) string {
+	emitted := ""
+	for len(recorder.Events) > 0 {
+		emitted += <-recorder.Events
+	}
+	return emitted
+}
+
+// markTargetRoleUnschedulable creates a persistently unschedulable Pending Pod
+// for a target-role LWS so targetUnschedulableRoles reports the role after the
+// grace period. A child selects one sub-role.
+func markTargetRoleUnschedulable(t *testing.T, c client.Client, lwsName, child string) {
+	t.Helper()
+	pod := podWithSchedulingCondition(corev1.PodPending, corev1.ConditionFalse,
+		corev1.PodReasonUnschedulable, metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)))
+	pod.Name = lwsName + "-unschedulable"
+	pod.Namespace = testNamespace
+	pod.Labels = map[string]string{leaderworkersetv1.SetNameLabelKey: lwsName}
+	if child != "" {
+		pod.Labels[disaggregatedsetv1.SubRoleLabelKey] = child
+	}
+	require.NoError(t, c.Create(context.Background(), pod))
+}
+
+func markZeroTargetGroupsReady(t *testing.T, f *subRoleFixture) {
+	t.Helper()
+	for _, group := range f.observe().Groups {
+		for _, pod := range group.Pods {
+			if pod.Spec.NodeName == "" {
+				pod.Spec.NodeName = "node"
+				require.NoError(t, f.manager.client.Update(t.Context(), pod))
+			}
+			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+			require.NoError(t, f.manager.client.Status().Update(t.Context(), pod))
+		}
+	}
+}
+
+// The #1292 reproducer through the executor with native StatefulSet/ReplicaSet
+// simulation and sub-role assignment. A bootstrap surge starts y's first group
+// while x keeps serving, so the move no longer loses the parent's last Ready
+// group, with or without y's own surge budget.
+func TestZeroTargetSubRoleRollout(t *testing.T) {
+	for _, ySurge := range []int{0, 1} {
+		yUnavailable := 1 - ySurge
+		for _, identity := range []leaderworkersetv1.GroupIdentityType{leaderworkersetv1.GroupIdentityOrdinal, leaderworkersetv1.GroupIdentityHash} {
+			t.Run(fmt.Sprintf("ySurge=%d/%s", ySurge, identity), func(t *testing.T) {
+				old := newSubRoleFixtureForIdentity(t, identity, 0, "x")
+				target := old.withRevision("target")
+				old.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{{Name: "model", SubRoles: []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+					{Name: "x", Replicas: ptr.To[int32](0), MaxSurge: ptr.To(intstr.FromInt(1)), MaxUnavailable: ptr.To(intstr.FromInt(0))},
+					{Name: "y", Replicas: ptr.To[int32](2), MaxSurge: ptr.To(intstr.FromInt(ySurge)), MaxUnavailable: ptr.To(intstr.FromInt(yUnavailable))},
+				}}}
+				old.ds.Spec.Roles[0].Spec.GroupIdentity = identity
+				executor := newTestExecutor(old.manager.client)
+				executor.LWSManager = old.manager
+				recorder := executor.Record.(*events.FakeRecorder)
+				desired := resolveDesiredReplicasByRole(old.ds, nil)
+				groups := func(f *subRoleFixture) int { return len(f.observe().Groups) }
+				complete, drainedBeforeGrowth, outage, targetReady := false, false, false, 0
+				for i := 0; i < 24 && !complete; i++ {
+					var err error
+					_, complete, err = executor.reconcileExistingRollout(t.Context(), old.ds, 0,
+						disaggregatedsetutils.RevisionRolesList{old.revision("old")}, target.revision("target"), desired)
+					require.NoError(t, err)
+					old.native()
+					target.native()
+					drainedBeforeGrowth = drainedBeforeGrowth || groups(old)+groups(target) == 0
+					outage = outage || groups(old) == 0 && targetReady == 0
+					if i >= 6 { // New groups start slowly but do schedule and become Ready.
+						markZeroTargetGroupsReady(t, target)
+						targetReady = groups(target)
+					}
+					target.sync()
+				}
+				require.True(t, complete)
+				assert.False(t, outage, "a schedulable replacement keeps the parent's last Ready group")
+				assert.False(t, drainedBeforeGrowth, "x is never drained before y has a group")
+				require.JSONEq(t, `{"x":0,"y":2}`, target.observe().LWS.Annotations[subRoleReplicasAnnotation])
+				assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
+			})
+		}
+	}
+}
+
+// Ordinary roles are planner leaves like sub-roles. The first step bootstraps
+// the growing role and keeps the retiring one; only a persistently
+// unschedulable replacement releases the zero-target role.
+func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
+	createdAt := time.Now()
+	objects := revisionLWSObjects("old", [2]int32{1, 0}, [2]int32{1, 0}, [2]int32{1, 0}, createdAt)
+	objects = append(objects, revisionLWSObjects("new", [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
+	fakeClient := newTestClient(objects...)
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+
+	_, complete := reconcileExistingForTest(t, executor, ds, "new")
+	require.False(t, complete)
+	assertRevisionReplicas(t, fakeClient, "old", [2]int32{1, 0})
+	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease,
+		"the first step bootstraps the peer without releasing the zero-target role")
+
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	_, complete = reconcileExistingForTest(t, executor, ds, "new")
+	require.False(t, complete)
+	assertRevisionReplicas(t, fakeClient, "old", [2]int32{})
+	emitted := drainZeroTargetEvents(recorder)
+	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
+	assert.Contains(t, emitted, testRoleNames()[0])
+
+	for tick := 0; tick < 12 && !complete; tick++ {
+		simulateAllReady(fakeClient)
+		_, complete = reconcileExistingForTest(t, executor, ds, "new")
+	}
+	require.True(t, complete)
+	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 2})
+}
+
+// The retiring role has one Ready group of two, so its floor is already 1 with
+// maxUnavailable: 1. Rejection must still release capacity.
+func TestZeroTargetReleaseAtFloorOfOne(t *testing.T) {
+	createdAt := time.Now()
+	objects := revisionLWSObjects("old", [2]int32{2, 0}, [2]int32{1, 0}, [2]int32{2, 0}, createdAt)
+	objects = append(objects, revisionLWSObjects("new", [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
+	fakeClient := newTestClient(objects...)
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{0, 0}, [2]int{1, 1})
+
+	for range 3 {
+		reconcileExistingForTest(t, executor, ds, "new")
+		assertRevisionReplicas(t, fakeClient, "old", [2]int32{2, 0})
+		assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+	}
+	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
+
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	reconcileExistingForTest(t, executor, ds, "new")
+	assertRevisionReplicas(t, fakeClient, "old", [2]int32{0, 0})
+	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+	assert.Contains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
+}
+
+// Under Deferred scale-down an External sub-role keeps its target Spec while
+// old capacity overlaps it. Its rollout target is then 1 although the desired
+// count is 0, so maxUnavailable: 0 still protects the old Ready group.
+func TestDeferredExternalSubRoleIsNotReleased(t *testing.T) {
+	old := newSubRoleFixture(t, 0, "x")
+	target := old.withRevision("target", "x")
+	old.ds.Spec.Roles = []disaggregatedsetv1.DisaggregatedRoleSpec{{Name: "model", SubRoles: []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+		{Name: "x", Replicas: ptr.To[int32](0), MaxSurge: ptr.To(intstr.FromInt(1)), MaxUnavailable: ptr.To(intstr.FromInt(0)),
+			Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
+		{Name: "y", Replicas: ptr.To[int32](2), MaxSurge: ptr.To(intstr.FromInt(0)), MaxUnavailable: ptr.To(intstr.FromInt(1))},
+	}}}
+	executor := newTestExecutor(old.manager.client)
+	executor.LWSManager = old.manager
+	desired := map[string]int{"model/x": 0, "model/y": 2}
+
+	encoded, err := maxUnavailableAnnotation(old.ds, []string{"model/x", "model/y"}, desired)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model/x":0,"model/y":1}`, encoded)
+
+	for range 6 {
+		_, complete, err := executor.reconcileExistingRollout(t.Context(), old.ds, 0,
+			disaggregatedsetutils.RevisionRolesList{old.revision("old")}, target.revision("target"), desired)
+		require.NoError(t, err)
+		require.False(t, complete)
+		old.native()
+		target.native()
+		require.Len(t, old.observe().Groups, 1, "x keeps its old Ready group while its rollout target is 1")
+	}
+}
+
+// The release Warning is recorded before any drain write. If draining the
+// second zero-target role fails, the retry no longer sees the first one as
+// released, so an event recorded afterwards would never name it.
+func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
+	createdAt := time.Now()
+	objects := []client.Object{
+		revisionLWS("old", "x", 1, 1, createdAt, 1),
+		revisionLWS("old", "w", 1, 1, createdAt, 1),
+		revisionLWS("old", "y", 0, 0, createdAt, 0),
+		revisionLWS("new", "x", 0, 0, createdAt.Add(time.Hour), 0),
+		revisionLWS("new", "w", 0, 0, createdAt.Add(time.Hour), 0),
+		// y's replacement is already bootstrapped and persistently unschedulable.
+		revisionLWS("new", "y", 1, 0, createdAt.Add(time.Hour), 0),
+	}
+	writes := 0
+	fakeClient := interceptor.NewClient(newTestClient(objects...), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if writes++; writes == 2 {
+				return fmt.Errorf("injected write failure for %s", obj.GetName())
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	executor := newTestExecutor(fakeClient)
+	recorder := executor.Record.(*events.FakeRecorder)
+	ds := newTestDisaggregatedSet(
+		makeRoleSpec("x", 0, corev1.PodSpec{}, intstr.FromInt(1), intstr.FromInt(0)),
+		makeRoleSpec("w", 0, corev1.PodSpec{}, intstr.FromInt(1), intstr.FromInt(0)),
+		makeRoleSpec("y", 2, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1)),
+	)
+	markTargetRoleUnschedulable(t, fakeClient, "test-0-new-y", "")
+
+	old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "new")
+	require.NoError(t, err)
+	_, _, err = executor.reconcileExistingRollout(t.Context(), ds, 0, old, *target, resolveDesiredReplicasByRole(ds, nil))
+	require.ErrorContains(t, err, "injected write failure")
+	require.Equal(t, 2, writes, "the first zero-target role is drained before the second write fails")
+
+	emitted := drainZeroTargetEvents(recorder)
+	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
+	assert.Contains(t, emitted, "[x w]")
+}
+
+func TestPendingReplacementIsReportedWithoutDraining(t *testing.T) {
+	gated := func(pod *corev1.Pod, since time.Time) {
+		pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+			Reason: corev1.PodReasonSchedulingGated, LastTransitionTime: metav1.NewTime(since)}}
+	}
+	pending := func(pod *corev1.Pod, since time.Time) { pod.CreationTimestamp = metav1.NewTime(since) }
+	for name, tc := range map[string]struct {
+		hold   func(*corev1.Pod, time.Time)
+		reason string
+	}{
+		"gated":   {gated, replacementGated},
+		"pending": {pending, replacementPending},
+	} {
+		t.Run(name, func(t *testing.T) {
+			createdAt := time.Now()
+			objects := revisionLWSObjects("old", [2]int32{1, 0}, [2]int32{1, 0}, [2]int32{1, 0}, createdAt)
+			objects = append(objects, revisionLWSObjects("new", [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
+			fakeClient := newTestClient(objects...)
+			executor := newTestExecutor(fakeClient)
+			recorder := executor.Record.(*events.FakeRecorder)
+			ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+			emitted := func() string {
+				events := ""
+				for len(recorder.Events) > 0 {
+					events += <-recorder.Events
+				}
+				return events
+			}
+			reconcileExistingForTest(t, executor, ds, "new")
+			assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+			assert.Contains(t, emitted(), EventReasonBootstrapSurge)
+
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-0-new-decode-0", Namespace: testNamespace, UID: "decode-0",
+				Labels: map[string]string{leaderworkersetv1.SetNameLabelKey: "test-0-new-decode"}}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+			tc.hold(pod, time.Now())
+			require.NoError(t, fakeClient.Create(t.Context(), pod))
+			reconcileExistingForTest(t, executor, ds, "new")
+			assert.NotContains(t, emitted(), EventReasonReplacementPending, "a recent Pending Pod is slow startup")
+
+			require.NoError(t, fakeClient.Delete(t.Context(), pod))
+			pod.ResourceVersion = ""
+			tc.hold(pod, time.Now().Add(-unschedulablePodGracePeriod-time.Second))
+			require.NoError(t, fakeClient.Create(t.Context(), pod))
+			for range 3 {
+				reconcileExistingForTest(t, executor, ds, "new")
+				assertRevisionReplicas(t, fakeClient, "old", [2]int32{1, 0})
+				assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
+			}
+			events := emitted()
+			assert.NotContains(t, events, EventReasonAvailabilityFallback, "only a scheduler rejection relaxes availability")
+			assert.Equal(t, 1, strings.Count(events, EventReasonReplacementPending), "reported once per blocked state: %s", events)
+			assert.Contains(t, events, "Pod test-0-new-decode-0 of target role decode has been "+tc.reason)
+		})
+	}
+	// Each reconcile builds a new executor; the reconciler keeps what was reported.
+	r := newTestReconciler(newTestClient())
+	require.NotNil(t, r.createRollingUpdateExecutor().reportedReplacements)
+	assert.Same(t, r.createRollingUpdateExecutor().reportedReplacements, r.createRollingUpdateExecutor().reportedReplacements)
+}
+
+func TestPodPendingReason(t *testing.T) {
+	now := time.Now()
+	old := metav1.NewTime(now.Add(-unschedulablePodGracePeriod - time.Second))
+	recent := metav1.NewTime(now)
+	scheduled := func(reason string, at metav1.Time) []corev1.PodCondition {
+		return []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: reason, LastTransitionTime: at}}
+	}
+	gates := []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+	for name, tc := range map[string]struct {
+		pod    corev1.Pod
+		reason string
+	}{
+		"gated":                     {corev1.Pod{Spec: corev1.PodSpec{SchedulingGates: gates}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: scheduled(corev1.PodReasonSchedulingGated, old)}}, replacementGated},
+		"recently gated":            {corev1.Pod{Spec: corev1.PodSpec{SchedulingGates: gates}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: scheduled(corev1.PodReasonSchedulingGated, recent)}}, ""},
+		"no scheduling result":      {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Status: corev1.PodStatus{Phase: corev1.PodPending}}, replacementPending},
+		"recently created":          {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: recent}, Status: corev1.PodStatus{Phase: corev1.PodPending}}, ""},
+		"rejected by the scheduler": {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: scheduled(corev1.PodReasonUnschedulable, old)}}, ""},
+		"bound and pulling images":  {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Spec: corev1.PodSpec{NodeName: "node"}, Status: corev1.PodStatus{Phase: corev1.PodPending}}, ""},
+		"running":                   {corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: old}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}, ""},
+	} {
+		reason, ok := podPendingReason(&tc.pod, now)
+		assert.Equal(t, tc.reason != "", ok, name)
+		if ok {
+			assert.Equal(t, tc.reason, reason, name)
+		}
+	}
+}
+
+type expectedLWSEvent struct {
+	reason, action, note, related string
+}
+
+// requireDistinctLWSEvents waits until every expected event was created on its
+// own (not folded into another event's EventSeries) with its LWS as Related.
+func requireDistinctLWSEvents(t *testing.T, sink *recordingEventSink, desc string, expected []expectedLWSEvent) {
+	t.Helper()
+	sink.waitFor(t, desc, func(created, _ []*eventsv1.Event) bool {
+		for _, want := range expected {
+			if findCreatedEvent(created, want.reason, want.action, want.note) == nil {
+				return false
+			}
+		}
+		return true
+	})
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, want := range expected {
+		ev := findCreatedEvent(sink.created, want.reason, want.action, want.note)
+		require.NotNil(t, ev.Related, "%s %q", want.reason, want.note)
+		assert.Equal(t, "LeaderWorkerSet", ev.Related.Kind)
+		assert.Equal(t, want.related, ev.Related.Name)
+	}
+}
+
+func TestScalingAndDeletionEventsNotDeduplicatedAcrossLWS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full reconcile preserves distinct scaling and drained deletion events per LWS", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0})
+		ds.Annotations = map[string]string{
+			disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion,
+		}
+		ds.Spec.Slices = ptr.To(int32(2))
+
+		createdAt := time.Now()
+		objects := []client.Object{ds}
+		var oldNames []string
+		for slice := range 2 {
+			for _, obj := range sliceRevisionLWSObjects(slice, "oldrev", [2]int32{2, 2}, [2]int32{2, 2}, [2]int32{2, 2}, createdAt) {
+				oldNames = append(oldNames, obj.GetName())
+				objects = append(objects, obj)
+			}
+		}
+		fakeClient := newTestClient(objects...)
+		reconciler := newTestReconciler(fakeClient)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		reconciler.Record = recorder
+
+		completed := false
+		for range 20 {
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, err)
+			simulateAllReady(fakeClient)
+			if result.RequeueAfter == 0 {
+				completed = true
+				break
+			}
+		}
+		require.True(t, completed, "rollout should complete for all slices")
+
+		var remaining leaderworkersetv1.LeaderWorkerSetList
+		require.NoError(t, fakeClient.List(t.Context(), &remaining, client.InNamespace(ds.Namespace)))
+		require.Len(t, remaining.Items, 4, "two roles x two slices on the target revision")
+
+		var expected []expectedLWSEvent
+		for _, lws := range remaining.Items {
+			expected = append(expected, expectedLWSEvent{EventReasonScalingUp, "Update", fmt.Sprintf("LWS %s from", lws.Name), lws.Name})
+		}
+		for _, name := range oldNames {
+			expected = append(expected,
+				expectedLWSEvent{EventReasonScalingDown, "Update", fmt.Sprintf("LWS %s from", name), name},
+				expectedLWSEvent{EventReasonLWSDeleted, "Delete", fmt.Sprintf("Deleted drained LWS %s", name), name},
+			)
+		}
+		requireDistinctLWSEvents(t, sink, "a distinct ScalingUp, ScalingDown and LWSDeleted event per LWS", expected)
+	})
+
+	t.Run("removed slice cleanup emits a distinct LWSDeleted event per LWS", func(t *testing.T) {
+		t.Parallel()
+		ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 2}, [2]int{1, 1}, [2]int{0, 0})
+		createdAt := time.Now()
+		var objects []client.Object
+		var lwsList []*leaderworkersetv1.LeaderWorkerSet
+		for slice := range 3 {
+			for _, obj := range sliceRevisionLWSObjects(slice, "rev", [2]int32{2, 2}, [2]int32{2, 2}, [2]int32{2, 2}, createdAt) {
+				objects = append(objects, obj)
+				lwsList = append(lwsList, obj.(*leaderworkersetv1.LeaderWorkerSet))
+			}
+		}
+		fakeClient := newTestClient(objects...)
+		reconciler := newTestReconciler(fakeClient)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		reconciler.Record = recorder
+
+		require.NoError(t, reconciler.cleanupRemovedSlices(t.Context(), ds, lwsList, 1))
+
+		var expected []expectedLWSEvent
+		for _, lws := range lwsList[2:] {
+			expected = append(expected, expectedLWSEvent{EventReasonLWSDeleted, "Delete", fmt.Sprintf("Deleted LWS %s for removed slice", lws.Name), lws.Name})
+		}
+		requireDistinctLWSEvents(t, sink, "a distinct removed-slice LWSDeleted event per LWS", expected)
+	})
+
+	t.Run("initial replicas recovery emits a distinct InitialReplicasMissing event per LWS", func(t *testing.T) {
+		t.Parallel()
+		ds := newTestDisaggregatedSet()
+		prefill := buildTestLWS("test-0-hashA-prefill", testNamespace, testRolePrefill, "hashA").Replica(5).Obj()
+		decode := buildTestLWS("test-0-hashA-decode", testNamespace, testRoleDecode, "hashA").Replica(3).Obj()
+		fakeClient := newTestClient(prefill, decode)
+		recorder, sink := newTestEventBroadcaster(t, fakeClient.Scheme())
+		executor := &RollingUpdateExecutor{LWSManager: newTestLWSManager(fakeClient), Record: recorder}
+		old := disaggregatedsetutils.RevisionRolesList{{Revision: "hashA", Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{
+			testRolePrefill: prefill,
+			testRoleDecode:  decode,
+		}}}
+
+		require.NoError(t, executor.ensureOldInitialReplicas(t.Context(), ds, old))
+
+		requireDistinctLWSEvents(t, sink, "a distinct InitialReplicasMissing event per LWS", []expectedLWSEvent{
+			{EventReasonInitialReplicasMissing, "Recover", fmt.Sprintf("LWS %s has no valid", prefill.Name), prefill.Name},
+			{EventReasonInitialReplicasMissing, "Recover", fmt.Sprintf("LWS %s has no valid", decode.Name), decode.Name},
+		})
+	})
+}

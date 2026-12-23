@@ -1,0 +1,9 @@
+{{- /* Keep shared navigation links in the current documentation version. */ -}}
+{{- $url := .url -}}
+{{- if strings.HasPrefix $url "/docs/" -}}
+  {{- $prefix := .page.Param "docs_source_prefix" | default "stable" -}}
+  {{- with .page.Site.GetPage (printf "/%s%s" $prefix $url) -}}
+    {{- $url = .RelPermalink -}}
+  {{- end -}}
+{{- end -}}
+{{- return $url -}}

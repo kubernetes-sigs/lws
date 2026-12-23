@@ -2,6 +2,8 @@
 title: "Contribution Guidelines"
 linkTitle: "Contribution Guidelines"
 weight: 100
+# This page stays current across all documentation versions.
+github_branch: main
 description: >
   How to contribute to LWS
 ---
@@ -44,5 +46,6 @@ from the API without failing CI.
 
 ## Contact Information
 
-- [Slack](https://kubernetes.slack.com/archives/C071WA7R9LY)
+- **Slack:** [#sig-lws-disaggregatedset](/docs/community/) in the llm-d workspace
+  ([join llm-d Slack](https://llm-d.ai/slack)).
 - [Mailing List](https://groups.google.com/a/kubernetes.io/g/wg-serving)
