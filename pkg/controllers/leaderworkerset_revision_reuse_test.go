@@ -92,7 +92,7 @@ func TestCreateUpdatedRevisionOnRollback(t *testing.T) {
 
 			// Roll back to A.
 			lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Name = originalName
-			updated, err := r.getUpdatedRevision(ctx, lws, revisionB)
+			updated, _, err := r.getUpdatedRevision(ctx, lws, revisionB)
 			if err != nil || updated == nil {
 				t.Fatalf("getUpdatedRevision() = %v, %v, want a revision for template A", updated, err)
 			}
@@ -167,7 +167,7 @@ func TestCreateUpdatedRevisionDeleteFailure(t *testing.T) {
 	revisionB := createTestRevision(t, ctx, c, lws)
 	lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Name = originalName
 
-	updated, err := r.getUpdatedRevision(ctx, lws, revisionB)
+	updated, _, err := r.getUpdatedRevision(ctx, lws, revisionB)
 	if err != nil || updated == nil {
 		t.Fatalf("getUpdatedRevision() = %v, %v, want a revision for template A", updated, err)
 	}
@@ -178,7 +178,7 @@ func TestCreateUpdatedRevisionDeleteFailure(t *testing.T) {
 	// The next reconcile reuses the revision that records placement and creates no third revision under the key.
 	// The revision without the marker stays, as it does when recordPlacementInRevision fails to delete one.
 	failDelete = false
-	updated, err = r.getUpdatedRevision(ctx, lws, revisionB)
+	updated, _, err = r.getUpdatedRevision(ctx, lws, revisionB)
 	if err != nil || updated == nil {
 		t.Fatalf("getUpdatedRevision() = %v, %v, want a revision for template A", updated, err)
 	}

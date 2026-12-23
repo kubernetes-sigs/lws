@@ -80,8 +80,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if deploy != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -163,7 +164,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		}
 	}
 
-	if err := r.applyLeaderDeployment(ctx, lws, rolloutBaseline, targetRevisionKey); err != nil {
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
+
+	if err := r.applyLeaderDeployment(ctx, leaderLws, rolloutBaseline, targetRevisionKey); err != nil {
 		if deploy == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader deployment %s: %v", lws.Name, err)
 		} else {
@@ -537,8 +540,18 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	oldRevisionPodCount := 0
 	terminatingOldRevisionPodCount := 0
 	unschedulableGroupCount := 0
+	updatedReplicas := deploy.Status.UpdatedReplicas
+	// A stale Deployment count describes its previous template, not necessarily
+	// the LWS revision we are reporting. Use the already listed active leaders.
+	countUpdatedLeaders := revisionKey != "" && (deployRevision != revisionKey || deploy.Status.ObservedGeneration < deploy.Generation)
+	if countUpdatedLeaders {
+		updatedReplicas = 0
+	}
 	for i := range leaderPodList.Items {
 		pod := &leaderPodList.Items[i]
+		if countUpdatedLeaders && pod.DeletionTimestamp == nil && !podutils.PodTerminal(*pod) && revisionutils.GetRevisionKey(pod) == revisionKey {
+			updatedReplicas++
+		}
 		if pod.DeletionTimestamp == nil && podutils.PodUnschedulable(*pod) {
 			unschedulableGroupCount++
 		}
@@ -567,8 +580,8 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		lws.Status.ReadyReplicas = deploy.Status.ReadyReplicas
 		updateStatus = true
 	}
-	if lws.Status.UpdatedReplicas != deploy.Status.UpdatedReplicas {
-		lws.Status.UpdatedReplicas = deploy.Status.UpdatedReplicas
+	if lws.Status.UpdatedReplicas != updatedReplicas {
+		lws.Status.UpdatedReplicas = updatedReplicas
 		updateStatus = true
 	}
 	if lws.Status.ObservedGeneration != lws.Generation {
