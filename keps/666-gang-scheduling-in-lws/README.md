@@ -105,9 +105,9 @@ is LWS-specific.
 
 ### Non-Goals
 
-- Having the LWS controller create the additional role and slice levels needed
-  by [DisaggregatedSet][kep766]. A future DisaggregatedSet root controller can
-  place those levels above delegated LWS subtrees, as described below.
+- Having LWS create slice CPGs for [DisaggregatedSet][kep766]. The role CPG
+  is the child LWS root, not an extra level above it; the parent owns the
+  slice above that root.
 - Combining `startupPolicy: LeaderReady` with a gang that contains both the
   leader and workers.
 - Supporting arbitrary user-managed Workload or PodGroup objects referenced
@@ -464,8 +464,9 @@ evolution or an explicit migration.
 
 Defaulting is controller-side so the stored LWS preserves user intent:
 
-- `spec.scheduling` absent means the new upstream integration is disabled for
-  that LWS. No upstream Workload or PodGroup is created.
+- With neither `spec.scheduling` nor delegation annotations, the upstream
+  integration is disabled. A child delegated a composite root uses its
+  parent's Workload rather than compiling a local scheduling policy.
 - `spec.scheduling: {}` selects replica mode and defaults to
   `replica.schedulingPolicy.gang: {}`. As a single-level shape, LWS lowers
   that composite intent to one PodGroup per replica with `gang.minCount` equal
@@ -524,7 +525,9 @@ The validating webhook enforces:
    roles is not expressible. A flat shape also rejects explicit composite
    `minGroupCount` and all other fields that require a runtime CPG. In a
    Phase-2 composite shape, replica-level `minGroupCount` must be `1` or `2`
-   because its immediate children are the leader and worker PodGroups.
+   because it counts leaf PodGroups, not Pods. Under a delegated role root,
+   a single-host replica has only a leader PodGroup, so its Gang minimum is
+   `1`; the controller checks the parent template at reconciliation.
 6. In delegated flat mode, one `group-template-name` can select only one
    flat template. Whole-LWS and replica modes are supported, but
    leader/worker mode is rejected until a composite shape can select a root
@@ -535,9 +538,10 @@ The validating webhook enforces:
    `minCount` must equal its complete LWS-derived membership. With
    `replicas == 0`, LWS creates no runtime group and uses the valid template
    placeholders described above rather than compiling a zero minimum.
-8. Flat leader/worker mode and every multi-level configuration
-   require `size >= 2`, keeping both stable leaf templates valid for the
-   lifetime of the Workload.
+8. Flat leader/worker mode and locally configured multi-level shapes require
+   `size >= 2`. A delegated LWS root accepts `size: 1`: the parent's replica
+   template declares both leaves, but LWS only instantiates the leader. See
+   [Parent Controller Integration](#parent-controller-integration).
 9. A gang containing both the leader and workers is incompatible with
    `startupPolicy: LeaderReady`, because the workers do not exist when the
    leader is expected to become ready. A worker-only leaf gang remains valid.
@@ -845,8 +849,10 @@ Workload:
 3. Keep the Workload because templates alone do not reserve resources. Store
    `1` in any otherwise-zero controller-computed whole-LWS `minCount` or root
    `minGroupCount`; preserve an explicit positive root minimum.
-4. On scale-up from zero, patch the Workload to the positive computed minimum
-   before recreating the required group chain and allowing pods.
+4. On scale-up from zero, patch an LWS-owned Workload to the positive computed
+   minimum before recreating the required group chain and allowing pods.
+   For a parent-owned Workload, LWS never patches the templates in either
+   direction; it reads them and reconciles its own runtime groups instead.
 
 LWS has no `spec.suspend`; scale-to-zero is not a JobSet-style suspend.
 
@@ -882,31 +888,63 @@ LWS follows [KEP-6089][kep6089]'s root-controller rule. The root-most
 registered workload controller owns and compiles the Workload. A child LWS
 must not create a second Workload.
 
-When an LWS has a registered controller owner and the root delegates runtime
-group management:
+The parent supplies `scheduling.k8s.io/group-template-name` and, per KEP-6089,
+`scheduling.k8s.io/workload-name` on the child LWS. Resolve the named Workload
+in the child's namespace. Only walk controller owners if the name annotation
+is absent (legacy parents); a failed named lookup must not select a different
+Workload. The linkage is immutable once set. In Phase 1, the existing flat
+path uses `spec.scheduling` and the selected leaf template; it does not attach
+a parent CPG. Enabling Phase 2 must not reinterpret these existing objects.
 
-1. LWS follows the controller-owner chain and discovers the root Workload.
-2. The parent supplies
-   `scheduling.k8s.io/group-template-name` on the child LWS to select the
-   Workload template.
-3. If the LWS leaf belongs below a runtime CompositePodGroup, the parent also
-   supplies `scheduling.k8s.io/parent-compositepodgroup`.
-4. In Phase 1, LWS uses `NewBuilderFromExistingWorkload` and creates either the
-   selected whole-LWS group or per-replica groups from the one persisted flat
-   template. Delegated leader/worker mode is rejected because the single
-   annotation cannot identify both role templates.
-5. The resulting root LWS group sets `parentCompositePodGroupName` when the
-   parent annotation is present; LWS then owns all internal descendant links.
+**Delegated LWS root (Phase 2).** [KEP-893][kep893] targets Kubernetes 1.38+
+with `CompositePodGroup` enabled. For this integration, migrate the embedded
+KEP-6089 controller building blocks from `v1alpha3` to `scheduling.k8s.io/v1`
+and check the generated LWS schema for compatibility. This does not change
+Phase 1's runtime API. The child has no `spec.scheduling` of its own: the
+parent supplies the scheduling policy in the Workload. Do not combine
+a local policy with a delegated composite template or silently fall back to
+flat scheduling when the required gates or APIs are unavailable.
 
-The annotations are controller-to-controller linkage and are immutable once
-`spec.scheduling` is set. A delegated LWS's controller owner cannot be swapped
-for a different one. Reject a missing template, invalid owner chain, or
-missing parent CPG. Block pods until the delegated Workload and required parent
-instance exist.
+For each revision, DisaggregatedSet owns one Workload and creates one slice
+root CPG per participating slice. It sets `group-template-name` to the role
+(e.g. `prefill`), and `scheduling.k8s.io/parent-compositepodgroup` to that
+slice's runtime root. LWS creates **one role CPG: its own root** from the
+selected template, with `parentCompositePodGroupName` set to the slice root.
+It creates a CPG for each replica under its root, then the leader and worker
+PodGroups under that replica. The child owns, reconciles and cleans up this
+entire subtree, never the slice root, the Workload or a sibling role.
 
-In Phase 2, `group-template-name` selects the LWS root composite template; LWS
-then materializes that CPG and its replica and role descendants, so delegated
-leader/worker mode needs only one annotation.
+Before creating groups, verify that the parent CPG references the same
+Workload and that the selected role template is its direct child. Read the
+named parent CPG using an API reader with `get` permission rather than
+starting a CPG informer without list/watch permissions. If either parent
+object is missing, wait and keep pods blocked. Reject an incompatible tree
+with `InvalidSchedulingConfiguration`; do not attach to a similarly named
+role in a different subtree.
+
+- Under the role template, resolve the replica template and its two direct
+  leaf templates. Match exactly one `leader` or `*-leader` and one `worker`
+  or `*-worker` there, not across the whole Workload. Reject missing,
+  ambiguous or extra leaves. Both templates are declared even at `size: 1`;
+  only the leader is instantiated at that size. At larger sizes instantiate
+  both. For a replica Gang intended to admit all leaves together, default
+  its minimum to the number instantiated; reject an explicit minimum above
+  that number. This is distinct from the role root minimum below.
+- For a role root with a Gang policy, set the runtime `minGroupCount` to
+  `max(1, min(template minimum, existing replica CPG count))`. Count children
+  of this role instance, not desired replicas or replicas in sibling slices.
+  Patch the running root in place when the template minimum or child count
+  changes: create the additional child before raising the minimum; lower the
+  minimum before deleting a child on scale-down. At zero, clean up the
+  subtree; do not write a zero minimum or modify the parent Workload.
+- Parent template edits need to wake the child even without an LWS spec edit.
+  `Owns(Workload)` misses parent-owned objects. Index delegated LWS objects by
+  `scheduling.k8s.io/workload-name`, and map parent Workload events to those
+  children in the same namespace using the existing Workload informer. This
+  adds no second API-server list/watch. Changes to LWS-owned replica CPGs
+  also trigger reconciliation of that role root.
+
+[kep893]: https://github.com/kubernetes-sigs/lws/pull/1245
 
 Use the Kubernetes 1.37 KEP-6089 linkage names. The implementation-sync
 ([kubernetes/enhancements#6244][kep6089-sync]) is merged in 1.38 and the keys are now exported.
@@ -915,10 +953,9 @@ Use the Kubernetes 1.37 KEP-6089 linkage names. The implementation-sync
 
 ### Future DisaggregatedSet Integration
 
-DisaggregatedSet can be a parent over multiple LWS objects (for example
-prefill and decode). This KEP does not add DisaggregatedSet scheduling fields.
-A future parent can own the Workload, materialize slice CPGs, and delegate to
-each child LWS through the parent-linkage annotations:
+[KEP-893][kep893] proposes the following ownership for prefill and decode in
+one slice of a revision; other slices share the Workload but have distinct
+slice and role CPGs. This KEP defines only the child LWS's part:
 
 ```text
 DisaggregatedSet
@@ -1002,8 +1039,8 @@ and violate the user's declared policy.
 
 ### Backwards Compatibility
 
-- LWS objects with `spec.scheduling` absent and no legacy provider behavior
-  are unchanged.
+- LWS objects without `spec.scheduling`, delegation annotations or legacy
+  provider behavior are unchanged.
 - Existing Volcano installations retain KEP-407 behavior when the new field
   is absent. In that legacy path the PodGroup is owned by the leader Pod and
   is destroyed and recreated with it under `RecreateGroupOnPodRestart`.
@@ -1319,6 +1356,21 @@ to existing tests to make this code solid before implementation.
 - Delegated whole-LWS and replica modes with the template annotation in Phase
   1, explicit rejection of delegated role mode in Phase 1, and delegated root
   CPG plus role descendants in Phase 2.
+- Resolve an explicitly named Workload without an owner walk, including the
+  not-found case; retain owner lookup for a legacy child without the name.
+- Delegate two roles under one slice on Kubernetes 1.38+. Assert that each LWS
+  creates exactly one root under the slice, with its replica CPGs and leaves.
+  Both leaf templates exist: at `size: 1` only the leader is instantiated; at
+  larger sizes both are. Reject a missing or ambiguous leaf, a wrong parent
+  or a replica Gang minimum of two with only one leaf. Do not create groups
+  or admit member pods against the wrong template.
+- With two replica CPGs present and the role template minimum at three, check
+  the running root minimum is two. Edit only the parent Workload to lower it
+  to one; verify the same root UID is patched without an LWS edit. Raise the
+  template back to three, add a third child, then scale back down. Verify the
+  order of child creation/deletion and minimum updates in both directions.
+  A different Workload with the same name in another namespace must not enqueue
+  this child. Removing one role leaves its sibling and parent objects intact.
 - Status conditions and events for invalid configuration, missing parent, and
   API errors.
 - Legacy Volcano behavior when `spec.scheduling` is absent.
@@ -1403,8 +1455,15 @@ to existing tests to make this code solid before implementation.
   delegation, and same-revision leader-recreation isolation.
 - 2026-09-15: Restricted `resourceClaims` to leader/worker leaves, matching
   [JobSet KEP-969][jobset-kep969].
+- 2026-12-07: Delegation reads `scheduling.k8s.io/workload-name` before
+  walking owners, and the parent CPG link is stated as a Phase 2 behavior
+  ([lws#1426][lws-issue-1426]).
+- 2026-12-23: Aligned the proposed Phase 2 contract with [KEP-893][kep893]:
+  the child owns its entire role subtree and reconciles its root minimum when
+  the parent template or the number of replica CPGs changes.
 
 [lws-pr-844]: https://github.com/kubernetes-sigs/lws/pull/844
+[lws-issue-1426]: https://github.com/kubernetes-sigs/lws/issues/1426
 
 ## Drawbacks
 
