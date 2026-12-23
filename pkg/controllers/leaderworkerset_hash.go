@@ -80,8 +80,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if deploy != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -163,7 +164,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		}
 	}
 
-	if err := r.applyLeaderDeployment(ctx, lws, rolloutBaseline, targetRevisionKey); err != nil {
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
+
+	if err := r.applyLeaderDeployment(ctx, leaderLws, rolloutBaseline, targetRevisionKey); err != nil {
 		if deploy == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader deployment %s: %v", lws.Name, err)
 		} else {

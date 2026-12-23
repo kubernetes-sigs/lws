@@ -241,8 +241,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if leaderSts != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -298,7 +299,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	if err := r.applyLeaderStatefulSet(ctx, lws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
+
+	if err := r.applyLeaderStatefulSet(ctx, leaderLws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader statefulset %s: %v", lws.Name, err)
 		} else {
@@ -2529,21 +2532,29 @@ func (r *LeaderWorkerSetReconciler) recordPlacementInRevision(ctx context.Contex
 	return migrated, nil
 }
 
-func (r *LeaderWorkerSetReconciler) getUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, error) {
+func (r *LeaderWorkerSetReconciler) getUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, *leaderworkerset.LeaderWorkerTemplate, error) {
 	currentRevision, err := revisionutils.NewRevision(ctx, r.Client, lws, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	if !revisionutils.EqualRevision(currentRevision, revision) {
-		// If raw bytes differ but the revision is semantically equivalent, avoid triggering a spurious rolling update.
-		if revisionutils.SetMatchesRevision(lws, currentRevision, revision, r.revisionEqualityCache) {
-			return nil, nil
-		}
-		return currentRevision, nil
+	if revisionutils.EqualRevision(currentRevision, revision) {
+		return nil, nil, nil
 	}
+	if match, template := revisionutils.MatchRevision(lws, currentRevision, revision, r.revisionEqualityCache); match {
+		return nil, template, nil
+	}
+	return currentRevision, nil, nil
+}
 
-	return nil, nil
+// Preserve the recorded pod order without rolling back live metadata or recovery settings.
+func withRevisionPodTemplates(lws *leaderworkerset.LeaderWorkerSet, template *leaderworkerset.LeaderWorkerTemplate) *leaderworkerset.LeaderWorkerSet {
+	if template == nil {
+		return lws
+	}
+	copied := *lws
+	copied.Spec.LeaderWorkerTemplate.LeaderTemplate = template.LeaderTemplate
+	copied.Spec.LeaderWorkerTemplate.WorkerTemplate = template.WorkerTemplate
+	return &copied
 }
 
 // buildLeaderPodTemplateApplyConfiguration constructs the leader pod template
