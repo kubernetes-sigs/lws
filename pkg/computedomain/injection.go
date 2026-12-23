@@ -306,18 +306,3 @@ func InjectPodClaims(pod *corev1.Pod) error {
 	_, err := InjectPodSpecClaims(&pod.Spec, pod.Annotations, cdName)
 	return err
 }
-
-// PodHasComputeDomainClaim reports whether pod carries an LWS-injected
-// ComputeDomain ResourceClaim reference.
-func PodHasComputeDomainClaim(pod *corev1.Pod) bool {
-	if pod == nil {
-		return false
-	}
-	for i := range pod.Spec.ResourceClaims {
-		claim := &pod.Spec.ResourceClaims[i]
-		if claim.Name == ChannelClaimName && claim.ResourceClaimTemplateName != nil && *claim.ResourceClaimTemplateName != "" {
-			return true
-		}
-	}
-	return false
-}

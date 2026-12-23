@@ -60,17 +60,20 @@ type DisaggregatedSetReconciler struct {
 	ScalerManager *ScalerManager
 	// Last unusable status-write version per object, bounded by size and age.
 	staleStatusVersions *utilcache.LRUExpireCache // client.ObjectKey -> statusVersion
+	// Pending replacements already reported by a rollout executor.
+	reportedReplacements *utilcache.LRUExpireCache
 }
 
 // NewDisaggregatedSetReconciler initializes controller state before workers start.
 func NewDisaggregatedSetReconciler(c client.Client, scheme *runtime.Scheme, record events.EventRecorder) *DisaggregatedSetReconciler {
 	return &DisaggregatedSetReconciler{
-		Client:              c,
-		Scheme:              scheme,
-		Record:              record,
-		LWSManager:          NewLeaderWorkerSetManager(c),
-		ScalerManager:       NewScalerManager(c, record),
-		staleStatusVersions: utilcache.NewLRUExpireCache(maxStaleStatusVersions),
+		Client:               c,
+		Scheme:               scheme,
+		Record:               record,
+		LWSManager:           NewLeaderWorkerSetManager(c),
+		ScalerManager:        NewScalerManager(c, record),
+		staleStatusVersions:  utilcache.NewLRUExpireCache(maxStaleStatusVersions),
+		reportedReplacements: utilcache.NewLRUExpireCache(maxReportedReplacements),
 	}
 }
 
@@ -332,6 +335,7 @@ func (r *DisaggregatedSetReconciler) resolveRevision(
 // after attach.
 // An unstarted current LWS uses its recorded intent only when no revision of
 // that role is running in its slice. Drained and deliberately zero targets stay zero.
+// LWS of slices beyond spec.slices do not count.
 func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, revision string) func(string) (int32, error) {
 	// All missing scalers in this reconcile use one lazily loaded snapshot.
 	load := sync.OnceValues(func() (map[string]int32, error) {
@@ -346,6 +350,14 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 		if err != nil {
 			return nil, fmt.Errorf("list LWS for scaler seed: %w", err)
 		}
+		// The scaler target applies to every retained slice. LWS of removed
+		// slices are being deleted by cleanupRemovedSlices, so their replicas
+		// are not capacity to carry over.
+		sliceCount := int(disaggregatedsetutils.GetSlices(ds))
+		all = slices.DeleteFunc(all, func(lws *leaderworkersetv1.LeaderWorkerSet) bool {
+			sliceIdx, err := strconv.Atoi(lws.Labels[disaggregatedsetv1.SliceLabelKey])
+			return err == nil && sliceIdx >= sliceCount
+		})
 		sums := make(map[string]int32)
 		configs := disaggregatedsetutils.GetRoleConfigs(ds)
 		type sliceRole struct{ slice, role string }
@@ -358,7 +370,7 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 		for _, lws := range all {
 			role := lws.Labels[disaggregatedsetv1.RoleLabelKey]
 			replicas := getLWSReplicas(lws)
-			counts, err := subRoleCounts(lws, subRoleReplicasAnnotation)
+			counts, err := readSubRoleCounts(lws, subRoleReplicasAnnotation)
 			if err != nil {
 				return nil, err
 			}
@@ -533,7 +545,7 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 		if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 			return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
 		}
-		r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonLWSDeleted,
+		r.Record.Eventf(disaggregatedSet, lws, corev1.EventTypeNormal, EventReasonLWSDeleted,
 			"Delete", "Deleted LWS %s for removed slice %d", lws.Name, sliceIdx)
 	}
 
@@ -542,8 +554,9 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 
 func (r *DisaggregatedSetReconciler) createRollingUpdateExecutor() *RollingUpdateExecutor {
 	return &RollingUpdateExecutor{
-		Record:     r.Record,
-		LWSManager: r.LWSManager,
+		Record:               r.Record,
+		LWSManager:           r.LWSManager,
+		reportedReplacements: r.reportedReplacements,
 	}
 }
 
@@ -743,7 +756,7 @@ func (r *DisaggregatedSetReconciler) cleanupDrainedLWS(
 			if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 				return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
 			}
-			r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonLWSDeleted,
+			r.Record.Eventf(disaggregatedSet, lws, corev1.EventTypeNormal, EventReasonLWSDeleted,
 				"Delete", "Deleted drained LWS %s", lws.Name)
 		}
 	}
@@ -763,6 +776,9 @@ func disaggregatedSetRequest(lws *leaderworkersetv1.LeaderWorkerSet) (ctrl.Reque
 func (r *DisaggregatedSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.staleStatusVersions == nil {
 		r.staleStatusVersions = utilcache.NewLRUExpireCache(maxStaleStatusVersions)
+	}
+	if r.reportedReplacements == nil {
+		r.reportedReplacements = utilcache.NewLRUExpireCache(maxReportedReplacements)
 	}
 	if r.LWSManager == nil {
 		r.LWSManager = NewLeaderWorkerSetManager(mgr.GetClient())

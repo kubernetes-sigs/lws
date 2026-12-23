@@ -82,7 +82,10 @@ preserves complete-revision serving capacity. A merely unhealthy peer does not
 waive that protection. Keeping a singleton role continuously available requires
 `maxUnavailable: 0` and a positive `maxSurge`, and can require spare capacity.
 Bootstrap recovery can also require an extra group; scheduler rejection never
-automatically lowers a positive availability floor to zero.
+automatically lowers a positive availability floor to zero, except for a role whose
+target is 0 while its groups move to another role. A replacement held by a scheduling
+gate, or never scheduled, is not a rejection: the rollout waits and records a
+`ReplacementPending` Warning event.
 
 ## Scaling during a rollout
 

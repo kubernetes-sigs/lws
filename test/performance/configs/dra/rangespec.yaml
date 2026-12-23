@@ -1,0 +1,9 @@
+# Upper bounds for the dra config, as loose as the baseline ones until the
+# periodic job has produced enough runs to set them from data.
+phases:
+  create:
+    wallTimeMs: 600000
+  scale-up:
+    wallTimeMs: 600000
+  scale-down:
+    wallTimeMs: 600000

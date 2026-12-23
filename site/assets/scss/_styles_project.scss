@@ -81,6 +81,20 @@ footer {
     margin-inline: auto;
   }
 
+  // Use llm-d's official variant for the selected site theme, including Auto.
+  .llm-d-logo {
+    display: inline-block;
+    vertical-align: middle;
+    line-height: 0;
+
+    .llm-d-logo-dark { display: none; }
+  }
+
+  [data-bs-theme="dark"] .llm-d-logo {
+    .llm-d-logo-light { display: none; }
+    .llm-d-logo-dark { display: inline; }
+  }
+
   .docs-version-toggle {
     border: 0;
     background: transparent;

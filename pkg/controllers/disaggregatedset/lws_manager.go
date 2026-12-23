@@ -324,6 +324,18 @@ func observeSubRoleReadiness(state *subRoleState, observed rolloutReadiness) {
 	view.Groups = slices.Clone(s.Groups)
 	raw := 0
 	for child := range children {
+		// Draining a removed child leaves a zero in the issued counts. It is
+		// no longer part of this revision's layout once it has left the
+		// baseline and no Pod (including unready or partially relabeled
+		// workers) still carries its label. An explicit baseline zero stays.
+		if _, member := initial[child]; !member && len(initial) > 0 && counts[child] == 0 && s.LWS.Annotations[subRolePlanAnnotation] == "" {
+			labeled := slices.ContainsFunc(s.Groups, func(g replicagroups.Group) bool {
+				return slices.ContainsFunc(g.Pods, func(p *corev1.Pod) bool { return p.Labels[disaggregatedsetv1.SubRoleLabelKey] == child })
+			})
+			if !labeled {
+				continue
+			}
+		}
 		var groups []replicagroups.Group
 		for i, group := range s.Groups {
 			assigned, coherent := groupSubRole(group)
@@ -486,13 +498,9 @@ func (manager *LeaderWorkerSetManager) Create(
 			Namespace:   disaggregatedSet.Namespace,
 			Labels:      mergeLabels(role.ObjectMeta.Labels, labels),
 			Annotations: copyAnnotations(role.ObjectMeta.Annotations),
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: disaggregatedsetv1.GroupVersion.String(),
-				Kind:       "DisaggregatedSet",
-				Name:       disaggregatedSet.Name,
-				UID:        disaggregatedSet.UID,
-				Controller: ptr.To(true),
-			}},
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(disaggregatedSet, disaggregatedsetv1.GroupVersion.WithKind("DisaggregatedSet")),
+			},
 		},
 		Spec: lwsSpec,
 	}
@@ -882,7 +890,7 @@ func (m *LeaderWorkerSetManager) retainedRolloutRoleNames(ctx context.Context, d
 			continue
 		}
 		for _, key := range []string{subRoleReplicasAnnotation, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey} {
-			counts, err := subRoleCounts(lws, key)
+			counts, err := readSubRoleCounts(lws, key)
 			if err != nil {
 				return nil, err
 			}

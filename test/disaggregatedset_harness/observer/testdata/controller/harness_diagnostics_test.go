@@ -59,6 +59,13 @@ func TestHarnessDiagnosticsUseCurrentPlannerBounds(t *testing.T) {
 	}
 }
 
+// kubernetes-sigs/lws#1292: the first step is a bootstrap surge that keeps x.
+func TestHarnessPreviewsZeroTargetBootstrap(t *testing.T) {
+	state := rolloutState([]int{1, 0}, []int{1, 0}, []int{1, 0}, nil, nil, []int{0, 0}, []int{0, 0}, []int{0, 2}, configs([]int{1, 0}, []int{0, 1}))
+	report := harnessCandidate([]string{"model/x", "model/y"}, state)
+	require.Equal(t, "bootstrap", report["preview"].(map[string]any)["kind"])
+}
+
 func TestHarnessObserveIsReadOnlyAndIgnoresForeignObjects(t *testing.T) {
 	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 2}, [2]int{0, 0}, [2]int{1, 1})
 	foreign := &leaderv1.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{

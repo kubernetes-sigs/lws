@@ -40,6 +40,11 @@ resolved commits are recorded in `_generated/data/docs_versions.json`. Raw
 GitHub example URLs are pinned to those commits, including examples under
 `docs/examples`; source/edit links point to the corresponding branch.
 
+Community, Contribution Guidelines, and Adopters are refreshed from the current
+checkout and rendered as normal pages in every version. Updating these pages on
+`main` updates all published versions on the next website build, while navigation
+keeps the selected version. Their source/edit links point to `main`.
+
 ## Generate and preview locally
 
 Requirements: Git, Python 3.9+, Node.js 22.18+ with npm, Go, and Hugo **extended** 0.152.2.

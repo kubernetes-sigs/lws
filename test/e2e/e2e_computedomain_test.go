@@ -473,6 +473,7 @@ func releaseComputeDomainPods(ctx context.Context, bindings []computeDomainBindi
 
 func expectComputeDomainDraining(ctx context.Context, g gomega.Gomega, bindings []computeDomainBinding) {
 	draining := false
+	var probeErr error
 	for _, b := range bindings {
 		pod := b.Pod.DeepCopy()
 		expectObjectExists(ctx, g, pod)
@@ -481,9 +482,10 @@ func expectComputeDomainDraining(ctx context.Context, g gomega.Gomega, bindings 
 			gomega.HaveField("Name", "app"),
 			gomega.HaveField("State.Running", gomega.Not(gomega.BeNil())),
 		)), pod.Name)
-		if pod.DeletionTimestamp != nil {
-			g.Expect(execComputeDomainPod(ctx, *pod, "test", "-f", "/tmp/draining")).To(gomega.Succeed())
-			draining = true
+		// The kubelet runs preStop after deletionTimestamp is set, so a newly deleted Pod may lack the marker.
+		if !draining && pod.DeletionTimestamp != nil {
+			probeErr = execComputeDomainPod(ctx, *pod, "test", "-f", "/tmp/draining")
+			draining = probeErr == nil
 		}
 		for _, original := range []client.Object{&b.Domain, &b.Template, &b.Claim} {
 			current := original.DeepCopyObject().(client.Object)
@@ -498,7 +500,7 @@ func expectComputeDomainDraining(ctx context.Context, g gomega.Gomega, bindings 
 		}
 	}
 	// Garbage collection need not request deletion of every Pod simultaneously.
-	g.Expect(draining).To(gomega.BeTrue(), "a participating Pod must have entered preStop")
+	g.Expect(draining).To(gomega.BeTrue(), "a participating Pod must have entered preStop; last probe: %v", probeErr)
 }
 
 func expectComputeDomainBindingsUnchanged(g gomega.Gomega, before, after []computeDomainBinding) {

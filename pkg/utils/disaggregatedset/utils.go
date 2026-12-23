@@ -66,34 +66,6 @@ func GetInitialReplicas(leaderWorkerSet *leaderworkersetv1.LeaderWorkerSet) (int
 	return int32(parsed), true
 }
 
-func ComputeInitialReplicaState(lwsList []leaderworkersetv1.LeaderWorkerSet) map[string]int {
-	state := make(map[string]int)
-
-	for i := range lwsList {
-		lws := &lwsList[i]
-		role := lws.Labels[disaggregatedsetv1.RoleLabelKey]
-		if role == "" {
-			continue
-		}
-
-		var replicas int
-		replicasInt32, ok := GetInitialReplicas(lws)
-		if ok {
-			replicas = int(replicasInt32)
-		} else {
-			if lws.Spec.Replicas != nil {
-				replicas = int(*lws.Spec.Replicas)
-			} else {
-				replicas = 1
-			}
-		}
-
-		state[role] += replicas
-	}
-
-	return state
-}
-
 func GenerateName(baseName string, slice int, revision, role string) string {
 	return fmt.Sprintf("%s-%d-%s-%s", baseName, slice, revision, role)
 }

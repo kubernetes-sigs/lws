@@ -21,46 +21,84 @@ import (
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
-	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	v1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	disaggregatedsetv1 "sigs.k8s.io/lws/client-go/applyconfiguration/disaggregatedset/v1"
 	internal "sigs.k8s.io/lws/client-go/applyconfiguration/internal"
-	leaderworkersetv1 "sigs.k8s.io/lws/client-go/applyconfiguration/leaderworkerset/v1"
+	applyconfigurationleaderworkersetv1 "sigs.k8s.io/lws/client-go/applyconfiguration/leaderworkerset/v1"
 )
 
 // ForKind returns an apply configuration type for the given GroupVersionKind, or nil if no
 // apply configuration type exists for the given GroupVersionKind.
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
-	// Group=leaderworkerset.x-k8s.io, Version=v1
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSet"):
-		return &leaderworkersetv1.LeaderWorkerSetApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSetLeaderScheduling"):
-		return &leaderworkersetv1.LeaderWorkerSetLeaderSchedulingApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSetReplicaScheduling"):
-		return &leaderworkersetv1.LeaderWorkerSetReplicaSchedulingApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSetScheduling"):
-		return &leaderworkersetv1.LeaderWorkerSetSchedulingApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSetSpec"):
-		return &leaderworkersetv1.LeaderWorkerSetSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSetStatus"):
-		return &leaderworkersetv1.LeaderWorkerSetStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerSetWorkerScheduling"):
-		return &leaderworkersetv1.LeaderWorkerSetWorkerSchedulingApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LeaderWorkerTemplate"):
-		return &leaderworkersetv1.LeaderWorkerTemplateApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("NetworkConfig"):
-		return &leaderworkersetv1.NetworkConfigApplyConfiguration{}
+	// Group=disaggregatedset.x-k8s.io, Version=v1
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedRoleSpec"):
+		return &disaggregatedsetv1.DisaggregatedRoleSpecApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSet"):
+		return &disaggregatedsetv1.DisaggregatedSetApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetCanary"):
+		return &disaggregatedsetv1.DisaggregatedSetCanaryApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetCanaryStatus"):
+		return &disaggregatedsetv1.DisaggregatedSetCanaryStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetRoleScaler"):
+		return &disaggregatedsetv1.DisaggregatedSetRoleScalerApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetRoleScalerSpec"):
+		return &disaggregatedsetv1.DisaggregatedSetRoleScalerSpecApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetRoleScalerStatus"):
+		return &disaggregatedsetv1.DisaggregatedSetRoleScalerStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetRolloutStrategy"):
+		return &disaggregatedsetv1.DisaggregatedSetRolloutStrategyApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetScalingPolicy"):
+		return &disaggregatedsetv1.DisaggregatedSetScalingPolicyApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetSpec"):
+		return &disaggregatedsetv1.DisaggregatedSetSpecApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSetStatus"):
+		return &disaggregatedsetv1.DisaggregatedSetStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("DisaggregatedSubRoleSpec"):
+		return &disaggregatedsetv1.DisaggregatedSubRoleSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("PlacementPolicy"):
-		return &leaderworkersetv1.PlacementPolicyApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RestartBackoff"):
-		return &leaderworkersetv1.RestartBackoffApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RollingUpdateConfiguration"):
-		return &leaderworkersetv1.RollingUpdateConfigurationApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RolloutStrategy"):
-		return &leaderworkersetv1.RolloutStrategyApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("SubGroupPlacementPolicy"):
-		return &leaderworkersetv1.SubGroupPlacementPolicyApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("SubGroupPolicy"):
-		return &leaderworkersetv1.SubGroupPolicyApplyConfiguration{}
+		return &disaggregatedsetv1.PlacementPolicyApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("RoleScaling"):
+		return &disaggregatedsetv1.RoleScalingApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("RoleStatus"):
+		return &disaggregatedsetv1.RoleStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("SubRoleStatus"):
+		return &disaggregatedsetv1.SubRoleStatusApplyConfiguration{}
+
+		// Group=leaderworkerset.x-k8s.io, Version=v1
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetLeaderScheduling"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetLeaderSchedulingApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetReplicaScheduling"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetReplicaSchedulingApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetScheduling"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetSchedulingApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetSpec"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetSpecApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetStatus"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetStatusApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetTemplateSpec"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetTemplateSpecApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSetWorkerScheduling"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerSetWorkerSchedulingApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerTemplate"):
+		return &applyconfigurationleaderworkersetv1.LeaderWorkerTemplateApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("NetworkConfig"):
+		return &applyconfigurationleaderworkersetv1.NetworkConfigApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("PlacementPolicy"):
+		return &applyconfigurationleaderworkersetv1.PlacementPolicyApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("RestartBackoff"):
+		return &applyconfigurationleaderworkersetv1.RestartBackoffApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("RollingUpdateConfiguration"):
+		return &applyconfigurationleaderworkersetv1.RollingUpdateConfigurationApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("RolloutStrategy"):
+		return &applyconfigurationleaderworkersetv1.RolloutStrategyApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("SubGroupPlacementPolicy"):
+		return &applyconfigurationleaderworkersetv1.SubGroupPlacementPolicyApplyConfiguration{}
+	case leaderworkersetv1.SchemeGroupVersion.WithKind("SubGroupPolicy"):
+		return &applyconfigurationleaderworkersetv1.SubGroupPolicyApplyConfiguration{}
 
 	}
 	return nil

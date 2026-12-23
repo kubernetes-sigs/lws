@@ -111,11 +111,15 @@ func (r *LeaderWorkerSetWebhook) Default(ctx context.Context, lws *v1.LeaderWork
 		lws.Spec.RolloutStrategy.Type = v1.RollingUpdateStrategyType
 	}
 
-	if lws.Spec.RolloutStrategy.Type == v1.RollingUpdateStrategyType && lws.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
-		lws.Spec.RolloutStrategy.RollingUpdateConfiguration = &v1.RollingUpdateConfiguration{
-			MaxUnavailable: intstr.FromInt32(1),
-			MaxSurge:       intstr.FromInt32(0),
-			Partition:      ptr.To[int32](0),
+	if lws.Spec.RolloutStrategy.Type == v1.RollingUpdateStrategyType {
+		if lws.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
+			lws.Spec.RolloutStrategy.RollingUpdateConfiguration = &v1.RollingUpdateConfiguration{
+				MaxUnavailable: intstr.FromInt32(1),
+				MaxSurge:       intstr.FromInt32(0),
+				Partition:      ptr.To[int32](0),
+			}
+		} else if lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition == nil {
+			lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = ptr.To[int32](0)
 		}
 	}
 
@@ -274,6 +278,19 @@ func (r *LeaderWorkerSetWebhook) validateVolcanoTopology(oldLws, lws *v1.LeaderW
 		return field.ErrorList{field.Invalid(field.NewPath("metadata", "annotations"), field.OmitValueType{}, err.Error())}
 	}
 	return nil
+}
+
+// ValidateSchedulingOnCreate runs the spec.scheduling checks that ValidateCreate
+// applies to lws, for a parent controller that creates LeaderWorkerSets from an
+// embedded template. Error paths are rooted at templatePath, the path of the
+// template's metadata and spec in the parent object.
+func ValidateSchedulingOnCreate(ctx context.Context, templatePath *field.Path, provider schedulerprovider.ProviderType, restMapper meta.RESTMapper, lws *v1.LeaderWorkerSet) field.ErrorList {
+	hook := &LeaderWorkerSetWebhook{SchedulerProvider: provider, RESTMapper: restMapper}
+	allErrs := hook.validateScheduling(ctx, nil, lws)
+	for _, err := range allErrs {
+		err.Field = templatePath.String() + "." + err.Field
+	}
+	return allErrs
 }
 
 func (r *LeaderWorkerSetWebhook) validateScheduling(ctx context.Context, oldLws, lws *v1.LeaderWorkerSet) field.ErrorList {
