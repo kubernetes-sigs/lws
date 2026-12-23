@@ -1,0 +1,26 @@
+title: Scale Subresource for DisaggregatedSet Slices
+kep-number: 1394
+authors:
+  - "rayowang"
+status: provisional
+creation-date: 2026-12-06
+reviewers:
+  - ahg-g
+  - Edwinhr716
+  - hasB4K
+approvers:
+  - ahg-g
+  - Edwinhr716
+
+see-also:
+  - "/keps/766-DisaggregatedSet"
+  - "/keps/846-disaggregatedset-slices"
+  - "/keps/849-DisaggregatedSet-HPA"
+
+# The target maturity stage in the current dev cycle for this KEP.
+stage: alpha
+
+# The most recent milestone for which work toward delivery of this KEP has been
+# done. This can be the current (upcoming) milestone, if it is being actively
+# worked on.
+latest-milestone: "v1.2.0"
