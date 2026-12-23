@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -3109,4 +3110,67 @@ func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPruneScaledDownGroupRestartCountsRefreshesCallerLWS(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, leaderworkerset.AddToScheme(scheme))
+
+	t.Run("same generation refreshes annotations and resourceVersion", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&leaderworkerset.LeaderWorkerSet{}).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		require.NoError(t, r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1))
+
+		_, leaderAnnotations := leaderMetadata(lws, "revision-a")
+		counts, err := parseGroupRestartCounts(leaderAnnotations[leaderworkerset.GroupRestartCountsAnnotationKey])
+		require.NoError(t, err)
+		require.Equal(t, map[string]int32{"revision-a/0": 1}, counts)
+
+		// Subsequent status update on the caller's lws must not fail with 409 Conflict.
+		lws.Status.Replicas = 1
+		require.NoError(t, fakeClient.Status().Update(t.Context(), lws))
+	})
+
+	t.Run("concurrent generation change returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws.DeepCopy()).Build()
+		bumped := false
+		cli := interceptor.NewClient(baseClient, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if got, ok := obj.(*leaderworkerset.LeaderWorkerSet); ok && !bumped {
+					bumped = true
+					got.Generation = 3
+				}
+				return nil
+			},
+		})
+		r := &LeaderWorkerSetReconciler{Client: cli}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.Generation != 2 {
+			t.Fatalf("lws.Generation = %d, want 2 (must not overwrite caller on generation mismatch)", lws.Generation)
+		}
+	})
 }

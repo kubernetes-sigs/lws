@@ -963,7 +963,7 @@ func (r *PodReconciler) liveReader() client.Reader {
 func (r *PodReconciler) chargeGroupRestart(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) (groupRestartChargeResult, error) {
 	key, countKey, token := client.ObjectKeyFromObject(lws), groupRestartCountKey(leader), chargedLeaderToken(leader.UID)
 	var result groupRestartChargeResult
-	err := mutateGroupRestartCountsWithReader(ctx, r.liveReader(), r.Client, key, func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
+	_, err := mutateGroupRestartCountsWithReader(ctx, r.liveReader(), r.Client, key, func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
 		result = groupRestartChargeResult{action: groupRestartActionCharge}
 		if latest.DeletionTimestamp != nil {
 			result = groupRestartChargeResult{action: groupRestartActionDeleting}
@@ -1281,15 +1281,18 @@ func (r *PodReconciler) hashGroupLifecycleTeardownRequested(ctx context.Context,
 // counters, including on recovery, scale-down, and revision cleanup. Fetching
 // the LWS on every retry prevents concurrent group updates from losing keys.
 func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
-	return mutateGroupRestartCountsWithReader(ctx, c, c, key, mutate)
+	_, err := mutateGroupRestartCountsWithReader(ctx, c, c, key, mutate)
+	return err
 }
 
 // mutateGroupRestartCountsWithReader reads the LeaderWorkerSet through c on
 // the first attempt and through retryReader after an optimistic-lock conflict.
-// Callers that have no live client pass c as retryReader.
-func mutateGroupRestartCountsWithReader(ctx context.Context, retryReader client.Reader, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
+// Callers that have no live client pass c as retryReader. When c.Update
+// succeeds, the updated LeaderWorkerSet is returned.
+func mutateGroupRestartCountsWithReader(ctx context.Context, retryReader client.Reader, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) (*leaderworkerset.LeaderWorkerSet, error) {
+	var updated *leaderworkerset.LeaderWorkerSet
 	attempt := 0
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		reader := client.Reader(c)
 		if attempt > 0 {
 			reader = retryReader
@@ -1350,8 +1353,13 @@ func mutateGroupRestartCountsWithReader(ctx context.Context, retryReader client.
 		if err := apivalidation.ValidateAnnotationsSize(latest.Annotations); err != nil {
 			return err
 		}
-		return c.Update(ctx, latest)
+		if err := c.Update(ctx, latest); err != nil {
+			return err
+		}
+		updated = latest
+		return nil
 	})
+	return updated, err
 }
 
 const groupReplacementRequeueDelay = 10 * time.Second

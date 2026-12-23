@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -98,6 +99,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 
 	targetRevisionKey := revisionutils.GetRevisionKey(revision)
 	if err := r.pruneHashGroupRestartCounts(ctx, lws, targetRevisionKey); err != nil {
+		if errors.Is(err, errLeaderWorkerSetChanged) {
+			return ctrl.Result{Requeue: true}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -222,7 +226,7 @@ func (r *LeaderWorkerSetReconciler) pruneHashGroupRestartCounts(ctx context.Cont
 	if lws.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey] == "" && lws.Annotations[leaderworkerset.GroupRestartChargedLeadersAnnotationKey] == "" {
 		return nil
 	}
-	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
+	return r.mutateAndSyncGroupRestartCounts(ctx, lws, func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
 		var leaderPods corev1.PodList
 		if err := r.List(ctx, &leaderPods, client.InNamespace(lws.Namespace), client.MatchingLabels{
 			leaderworkerset.SetNameLabelKey:     lws.Name,

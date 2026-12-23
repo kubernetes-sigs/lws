@@ -266,6 +266,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	partition, replicas := plan.partition, plan.replicas
 	if err := r.pruneScaledDownGroupRestartCounts(ctx, lws, replicas); err != nil {
+		if errors.Is(err, errLeaderWorkerSetChanged) {
+			return ctrl.Result{Requeue: true}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -376,11 +379,30 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{}, nil
 }
 
+// mutateAndSyncGroupRestartCounts updates the restart-count annotations and
+// refreshes lws in place so later steps in the same reconcile see the pruned
+// annotations and updated resourceVersion. If the UID or generation changed
+// concurrently, it returns errLeaderWorkerSetChanged so Reconcile requeues.
+func (r *LeaderWorkerSetReconciler) mutateAndSyncGroupRestartCounts(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (bool, error)) error {
+	updated, err := mutateGroupRestartCountsWithReader(ctx, r.Client, r.Client, client.ObjectKeyFromObject(lws), mutate)
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return nil
+	}
+	if updated.UID != lws.UID || updated.Generation != lws.Generation {
+		return errLeaderWorkerSetChanged
+	}
+	*lws = *updated
+	return nil
+}
+
 func (r *LeaderWorkerSetReconciler) pruneScaledDownGroupRestartCounts(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, activeReplicas int32) error {
 	if lws.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey] == "" && lws.Annotations[leaderworkerset.GroupRestartChargedLeadersAnnotationKey] == "" {
 		return nil
 	}
-	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
+	return r.mutateAndSyncGroupRestartCounts(ctx, lws, func(latest *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
 		changed := false
 		// activeReplicas includes temporary MaxSurge ordinals. Do not discard
 		// their counters while those groups are still part of the StatefulSet.
@@ -404,7 +426,7 @@ func (r *LeaderWorkerSetReconciler) pruneScaledDownGroupRestartCounts(ctx contex
 }
 
 func (r *LeaderWorkerSetReconciler) cleanupObsoleteGroupRestartCounts(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string) error {
-	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
+	updated, err := mutateGroupRestartCountsWithReader(ctx, r.Client, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
 		changed := false
 		for key := range counts {
 			separator := strings.LastIndexByte(key, '/')
@@ -418,6 +440,13 @@ func (r *LeaderWorkerSetReconciler) cleanupObsoleteGroupRestartCounts(ctx contex
 		}
 		return changed, nil
 	})
+	if err != nil {
+		return err
+	}
+	if updated != nil && updated.UID == lws.UID && updated.Generation == lws.Generation {
+		*lws = *updated
+	}
+	return nil
 }
 
 func (r *LeaderWorkerSetReconciler) reconcileHeadlessServices(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet) error {
