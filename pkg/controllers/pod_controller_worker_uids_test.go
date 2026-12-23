@@ -166,6 +166,13 @@ func TestHandleRestartPolicyDoesNotRecreateWithoutAValidWorkerRecord(t *testing.
 			leader := workerUIDLeader()
 			leader.Annotations[leaderworkerset.WorkerUIDsAnnotationKey] = tc.record
 			r := workerUIDReconciler(t, nil, lws, leader)
+			counter := &workerUIDListCounter{Client: r.Client}
+			r.Client = counter
+			t.Cleanup(func() {
+				if counter.lists != 0 {
+					t.Errorf("listed workers %d times without a valid UID record", counter.lists)
+				}
+			})
 
 			deleted, _, err := r.handleRestartPolicy(context.Background(), *leader, *lws)
 			if err != nil || deleted {

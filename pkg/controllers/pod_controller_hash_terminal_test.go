@@ -197,6 +197,44 @@ func TestReconcileTerminalHashLeaderUnblocksReplacement(t *testing.T) {
 	}
 }
 
+func TestReconcileFrozenTerminalHashLeader(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		cachedFrozen, liveFrozen bool
+	}{
+		{"cached freeze", true, true},
+		{"live freeze only", false, true},
+		{"not frozen", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").Size(2).RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).MaxGroupRestarts(1).Obj()
+			lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+			lws.UID = "lws-uid"
+			c, scheme, rev := newHashTerminalTestEnv(t, lws)
+			leader := makeTerminalTestHashLeader(lws, "test-lws-abc", "group-a", rev, "leader-a", corev1.PodFailed, false)
+			if tc.cachedFrozen {
+				leader.Annotations = map[string]string{leaderworkerset.GroupFreezeAnnotationKey: "true"}
+			}
+			if err := c.Create(ctx, leader); err != nil {
+				t.Fatal(err)
+			}
+			r := PodReconciler{Client: c, Scheme: scheme, Record: fakeEventRecorder{}}
+			if tc.liveFrozen && !tc.cachedFrozen {
+				live := leader.DeepCopy()
+				live.Annotations = map[string]string{leaderworkerset.GroupFreezeAnnotationKey: "true"}
+				r.apiReader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws.DeepCopy(), live).Build()
+			}
+			if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(leader, false)); err != nil {
+				t.Fatal(err)
+			}
+			if kept := leaderStillExists(t, c, leader); kept != tc.liveFrozen {
+				t.Errorf("terminal leader kept = %t, want %t", kept, tc.liveFrozen)
+			}
+		})
+	}
+}
+
 func TestReconcileTerminalHashLeaderRestartBudgetAndBackoff(t *testing.T) {
 	ctx := context.Background()
 
