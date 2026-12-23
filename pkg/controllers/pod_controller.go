@@ -246,7 +246,7 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 	// Worker Pods need no reconciliation unless they triggered restart-policy
 	// handling or their group has a pending recreation. Avoid looking up a
 	// ControllerRevision on routine worker updates.
-	if !podutils.LeaderPod(pod) && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
+	if !podutils.LeaderPod(pod) && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) && !podutils.PodFailed(pod) {
 		leaderPodName := pod.Annotations[leaderworkerset.LeaderPodNameAnnotationKey]
 		if leaderPodName == "" {
 			leaderPodName, _ = statefulsetutils.GetParentNameAndOrdinal(pod.Name)
@@ -664,15 +664,17 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	}
 
 	isRecreatePending := leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] != ""
-	// A non-gated Hash leader in PodFailed has already been abandoned by its
-	// ReplicaSet, which spawns a gated replacement waiting on this slot.
-	hashFailedLeader := isLeader &&
-		leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash &&
+	// A non-gated leader in PodFailed (e.g., kubelet eviction or admission
+	// rejection) must go through restart-policy handling in both Hash and
+	// Ordinal modes so maxGroupRestarts, restartBackoff, and exhausted-group
+	// retention apply uniformly.
+	failedLeader := isLeader &&
 		podutils.PodFailed(leader) &&
 		!podutils.HasSchedulingGate(&leader, leaderworkerset.GroupReplacementSchedulingGate)
+	failedWorker := !isLeader && podutils.PodFailed(pod)
 
 	var workerLoss *workerUIDLoss
-	if !isRecreatePending && !hashFailedLeader && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
+	if !isRecreatePending && !failedLeader && !failedWorker && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
 		if !isLeader {
 			return false, restartPolicyResult{}, nil
 		}
@@ -753,7 +755,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			if !workerLoss.record.started {
 				return false, restartPolicyResult{}, nil
 			}
-		} else {
+		} else if !leaderRecordedStarted(&leader) {
 			// Old groups keep their original size during a rollout that changes it.
 			groupSize := podGroupSize(&pod, int32(podGroupSize(&leader, ptr.Deref(leaderWorkerSet.Spec.LeaderWorkerTemplate.Size, 1))))
 			startState, unschedulablePod, err := r.groupStartState(ctx, leader, pod, groupSize)
@@ -762,7 +764,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			}
 			switch startState {
 			case groupStarting:
-				log.V(2).Info(fmt.Sprintf("Skipping group recreation because there is a pod pending: %s", pod.Name))
+				log.V(2).Info(fmt.Sprintf("Skipping group recreation because the group has not started yet: %s", pod.Name))
 				return false, restartPolicyResult{}, nil
 			case groupUnschedulable:
 				// Keep waiting rather than recreate a group that cannot be placed, but say
@@ -843,7 +845,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		failedPodName = workerLoss.missingWorkerName(&leader)
 	}
 	groupIndex := leader.Labels[leaderworkerset.GroupIndexLabelKey]
-	if hashFailedLeader {
+	if failedLeader {
 		r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
 			"Leader pod %s entered terminal phase %s, deleted leader pod to recreate group %s", leader.Name, leader.Status.Phase, groupIndex)
 	} else if failedPodName != "" {
@@ -1848,7 +1850,7 @@ func groupStartStateForPods(members []corev1.Pod, groupSize int) (groupStartStat
 		if podutils.PodUnschedulable(member) {
 			return groupUnschedulable, member.Name
 		}
-		if member.Status.Phase == corev1.PodPending {
+		if member.Status.Phase == corev1.PodPending || podutils.PodFailed(member) {
 			state = groupStarting
 		}
 	}
@@ -2125,7 +2127,7 @@ func (r *PodReconciler) podEventHandler() handler.TypedEventHandler[client.Objec
 					return
 				}
 				for i := range workers {
-					if podutils.ContainerRestarted(workers[i]) || podutils.PodDeleted(workers[i]) {
+					if podutils.ContainerRestarted(workers[i]) || podutils.PodDeleted(workers[i]) || podutils.PodFailed(workers[i]) {
 						enqueue(&workers[i], false, queue)
 					}
 				}

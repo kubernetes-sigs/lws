@@ -53,28 +53,47 @@ func requiresStartedGroup(policy leaderworkerset.RestartPolicyType, lws *leaderw
 	return policy == leaderworkerset.RecreateGroupAfterStart || legacy
 }
 
+// leaderRecordedStarted reports whether the leader's worker-uids annotation
+// already confirms that this group revision started before a later failure.
+func leaderRecordedStarted(leader *corev1.Pod) bool {
+	revision := revisionutils.GetRevisionKey(leader)
+	if revision == "" {
+		return false
+	}
+	record := parseWorkerUIDRecord(leader.Annotations[leaderworkerset.WorkerUIDsAnnotationKey])
+	return record.revision == revision && record.started
+}
+
 // recordWorkerUIDs establishes the baseline for this leader and revision. The
 // AfterStart policy needs evidence that the group had started before it lost a
-// worker, so it records a group only once all its members have left Pending.
+// worker or failed, so it records a group (including size 1) only once all its
+// members have left Pending without entering a terminal phase.
 func (r *PodReconciler) recordWorkerUIDs(ctx context.Context, leader *corev1.Pod, group *leaderworkerset.LeaderWorkerSet) error {
 	policy := group.Spec.LeaderWorkerTemplate.RestartPolicy
+	afterStart := requiresStartedGroup(policy, group)
 	revision := revisionutils.GetRevisionKey(leader)
 	wantWorkers := podGroupSize(leader, ptr.Deref(group.Spec.LeaderWorkerTemplate.Size, 1)) - 1
-	if !restartPolicyTracksWorkerUIDs(policy) || wantWorkers < 1 || revision == "" || leader.DeletionTimestamp != nil {
+	if !restartPolicyTracksWorkerUIDs(policy) || revision == "" || leader.DeletionTimestamp != nil || podutils.PodTerminal(*leader) {
 		return nil
 	}
-	afterStart := requiresStartedGroup(policy, group)
+	if wantWorkers < 0 || (wantWorkers == 0 && !afterStart) {
+		return nil
+	}
 	record := parseWorkerUIDRecord(leader.Annotations[leaderworkerset.WorkerUIDsAnnotationKey])
 	if record.revision == revision && (!afterStart || record.started) {
 		return nil
 	}
-	workers, err := r.workerUIDMembers(ctx, leader)
-	if err != nil || len(workers) != wantWorkers {
-		return err
-	}
-	for i := range workers {
-		if workers[i].DeletionTimestamp != nil || workers[i].UID == "" {
-			return nil
+	var workers []corev1.Pod
+	if wantWorkers > 0 {
+		var err error
+		workers, err = r.workerUIDMembers(ctx, leader)
+		if err != nil || len(workers) != wantWorkers {
+			return err
+		}
+		for i := range workers {
+			if workers[i].DeletionTimestamp != nil || workers[i].UID == "" || podutils.PodTerminal(workers[i]) {
+				return nil
+			}
 		}
 	}
 	state, _ := groupStartStateForPods(append(workers, *leader), wantWorkers+1)
@@ -127,7 +146,7 @@ func (loss *workerUIDLoss) missingWorkerName(leader *corev1.Pod) string {
 
 func (r *PodReconciler) detectWorkerUIDLoss(ctx context.Context, leader *corev1.Pod) (*workerUIDLoss, error) {
 	record := parseWorkerUIDRecord(leader.Annotations[leaderworkerset.WorkerUIDsAnnotationKey])
-	if record.revision == "" || record.revision != revisionutils.GetRevisionKey(leader) {
+	if record.revision == "" || record.revision != revisionutils.GetRevisionKey(leader) || record.count == 0 {
 		return nil, nil
 	}
 	workers, err := r.workerUIDMembers(ctx, leader)
@@ -222,7 +241,7 @@ func parseWorkerUIDRecord(value string) workerUIDRecord {
 	hash, started := strings.CutSuffix(hash, workerUIDStarted)
 	digest, rawCount, found := strings.Cut(hash, ":")
 	count, err := strconv.Atoi(rawCount)
-	if !found || err != nil || count < 1 || len(digest) != sha256.Size*2 {
+	if !found || err != nil || count < 0 || (count == 0 && !started) || len(digest) != sha256.Size*2 {
 		return workerUIDRecord{}
 	}
 	if _, err := hex.DecodeString(digest); err != nil {
