@@ -17,6 +17,7 @@ limitations under the License.
 package disaggregatedset
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -352,4 +354,85 @@ func TestStalledReasonIsClearedWhenAvailable(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, progressing.Status)
 	assert.Equal(t, "AllRolesReady", progressing.Reason)
 	assert.False(t, rolloutStalled(ds))
+}
+
+// A set that was Available stalls. Repeating the same status must not write or
+// move LastTransitionTime.
+func TestStalledStatusIsStable(t *testing.T) {
+	ds := newDSWithRoles("ds", staticRole("prefill"))
+	past := metav1.NewTime(time.Now().Add(-time.Hour))
+	require.True(t, setDisaggregatedSetCondition(ds, metav1.Condition{Type: string(disaggregatedsetv1.DisaggregatedSetAvailable), Status: metav1.ConditionTrue, Reason: "AllRolesReady"}))
+	stalled := metav1.Condition{Type: string(disaggregatedsetv1.DisaggregatedSetProgressing), Status: metav1.ConditionFalse, Reason: reasonRolloutStalled, Message: "stalled"}
+	require.True(t, setDisaggregatedSetCondition(ds, stalled))
+	assert.True(t, meta.IsStatusConditionFalse(ds.Status.Conditions, string(disaggregatedsetv1.DisaggregatedSetAvailable)))
+	for i := range ds.Status.Conditions {
+		ds.Status.Conditions[i].LastTransitionTime = past
+	}
+	assert.False(t, setDisaggregatedSetCondition(ds, stalled), "an unchanged stall must not write the status")
+
+	require.True(t, setDisaggregatedSetCondition(ds, metav1.Condition{Type: string(disaggregatedsetv1.DisaggregatedSetAvailable), Status: metav1.ConditionTrue, Reason: "AllRolesReady"}))
+	progressing := meta.FindStatusCondition(ds.Status.Conditions, string(disaggregatedsetv1.DisaggregatedSetProgressing))
+	assert.Equal(t, "AllRolesReady", progressing.Reason)
+	assert.True(t, progressing.LastTransitionTime.Equal(&past), "Progressing stayed False")
+}
+
+func TestTargetHeldRoles(t *testing.T) {
+	now := time.Now()
+	lws := revisionLWS("target", testRoleDecode, 1, 0, now)
+	pod := func(group, worker string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "target-" + group + "-" + worker, Namespace: testNamespace, Labels: map[string]string{
+				leaderworkersetv1.SetNameLabelKey: lws.Name, leaderworkersetv1.GroupIndexLabelKey: group, leaderworkersetv1.WorkerIndexLabelKey: worker,
+			}},
+			Status: status,
+		}
+	}
+	running := corev1.PodStatus{Phase: corev1.PodRunning}
+	unschedulable := podWithSchedulingCondition(corev1.PodPending, corev1.ConditionFalse,
+		corev1.PodReasonUnschedulable, metav1.NewTime(now.Add(-unschedulablePodGracePeriod-time.Second))).Status
+	exhausted := func(group string) *corev1.Pod {
+		p := pod(group, "0", running)
+		p.Annotations = map[string]string{leaderworkersetv1.GroupRestartBudgetExhaustedAnnotationKey: "true"}
+		return p
+	}
+	gated := func(group string) *corev1.Pod {
+		p := pod(group, "0", corev1.PodStatus{Phase: corev1.PodPending})
+		p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: leaderworkersetv1.GroupReplacementSchedulingGate}}
+		return p
+	}
+	for name, tc := range map[string]struct {
+		replicas            int32
+		pods                []client.Object
+		rejected, exhausted bool
+	}{
+		"NotReady siblings of a rejected worker":              {replicas: 1, pods: []client.Object{pod("0", "0", running), pod("0", "1", running), pod("0", "2", unschedulable)}, rejected: true},
+		"another group is starting":                           {replicas: 2, pods: []client.Object{pod("0", "0", running), pod("0", "1", unschedulable), pod("1", "0", running)}},
+		"a group has no Pods yet":                             {replicas: 2, pods: []client.Object{pod("0", "0", running), pod("0", "1", unschedulable)}},
+		"a rejected worker of an exhausted group":             {replicas: 1, pods: []client.Object{exhausted("0"), pod("0", "1", unschedulable)}, exhausted: true},
+		"an exhausted group holds back its gated replacement": {replicas: 1, pods: []client.Object{exhausted("a"), gated("b")}, exhausted: true},
+		"a gated leader beyond the exhausted groups":          {replicas: 2, pods: []client.Object{exhausted("a"), gated("b"), gated("c")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lws := lws.DeepCopy()
+			lws.Spec.Replicas = ptr.To(tc.replicas)
+			target := disaggregatedsetutils.RevisionRoles{Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{testRoleDecode: lws}}
+			podLists := 0
+			c := interceptor.NewClient(newTestClient(tc.pods...), interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok {
+					podLists++
+				}
+				return c.List(ctx, list, opts...)
+			}})
+			pods, roles := newPodCache(newTestLWSManager(c)), []string{testRoleDecode}
+			_, err := targetUnschedulableRoles(t.Context(), target, roles, rolloutReadiness{}, pods)
+			require.NoError(t, err)
+			_, err = targetPendingReplacements(t.Context(), target, roles, rolloutReadiness{}, pods)
+			require.NoError(t, err)
+			rejected, exhausted, err := targetHeldRoles(t.Context(), target, roles, rolloutReadiness{}, pods)
+			require.NoError(t, err)
+			assert.Equal(t, []bool{tc.rejected}, rejected, "rejected")
+			assert.Equal(t, []bool{tc.exhausted}, exhausted, "exhausted")
+			assert.Equal(t, 1, podLists, "one pass lists the Pods of a LWS once")
+		})
+	}
 }

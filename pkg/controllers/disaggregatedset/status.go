@@ -928,16 +928,18 @@ func setDisaggregatedSetCondition(disaggregatedSet *disaggregatedsetv1.Disaggreg
 		if !exclusiveConditionTypes(cond.Type, newCondition.Type) {
 			continue
 		}
-		if cond.Status == metav1.ConditionTrue || cond.Reason == reasonRolloutStalled {
+		if cond.Status == metav1.ConditionTrue || (newCondition.Status == metav1.ConditionTrue && cond.Reason == reasonRolloutStalled) {
 			// A stalled Progressing condition is False already, and must not
-			// keep that reason once the stall is over.
+			// keep that reason once the set is Available.
 			//
 			// newCondition becoming true is exactly why this mutually-exclusive
 			// condition is now false, so it explains the flip with the same
 			// Reason/Message rather than leaving this condition's old (now
 			// contradictory) ones in place.
+			if cond.Status != metav1.ConditionFalse {
+				disaggregatedSet.Status.Conditions[i].LastTransitionTime = now
+			}
 			disaggregatedSet.Status.Conditions[i].Status = metav1.ConditionFalse
-			disaggregatedSet.Status.Conditions[i].LastTransitionTime = now
 			disaggregatedSet.Status.Conditions[i].ObservedGeneration = newCondition.ObservedGeneration
 			disaggregatedSet.Status.Conditions[i].Reason = newCondition.Reason
 			disaggregatedSet.Status.Conditions[i].Message = newCondition.Message

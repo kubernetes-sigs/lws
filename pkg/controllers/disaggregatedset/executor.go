@@ -107,6 +107,30 @@ type rolloutInputs struct {
 	proportionalCanary     bool
 	stableRevision         string
 	canaryDemand           map[string]int
+	pods                   *podCache
+}
+
+// podCache lists the Pods of each LWS once per rollout pass. Callers must not
+// modify the returned Pods.
+type podCache struct {
+	manager *LeaderWorkerSetManager
+	byLWS   map[string][]corev1.Pod
+}
+
+func newPodCache(manager *LeaderWorkerSetManager) *podCache {
+	return &podCache{manager: manager, byLWS: map[string][]corev1.Pod{}}
+}
+
+func (c *podCache) list(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) ([]corev1.Pod, error) {
+	if pods, ok := c.byLWS[lws.Name]; ok {
+		return pods, nil
+	}
+	pods, err := c.manager.listPods(ctx, lws)
+	if err != nil {
+		return nil, err
+	}
+	c.byLWS[lws.Name] = pods
+	return pods, nil
 }
 
 type scaleDirection string
@@ -330,7 +354,7 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 		return ctrl.Result{RequeueAfter: idleRolloutRetry}, false, nil
 	}
 	if selectedStep == nil {
-		rejected, exhausted, err := executor.targetHeldRoles(ctx, targetRevision, inputs.allRoleNames, inputs.readiness)
+		rejected, exhausted, err := targetHeldRoles(ctx, targetRevision, inputs.allRoleNames, inputs.readiness, inputs.pods)
 		if err != nil {
 			return ctrl.Result{}, false, err
 		}
@@ -392,6 +416,7 @@ func (e *RollingUpdateExecutor) prepareRolloutInputs(ctx context.Context, ds *di
 			inputs.canaryDemand = admitted
 		}
 	}
+	inputs.pods = newPodCache(e.LWSManager)
 	return inputs, e.syncTargetInitialReplicas(ctx, ds, inputs.allRoleNames, target, inputs.targetReplicas)
 }
 
@@ -519,7 +544,7 @@ func (executor *RollingUpdateExecutor) selectNextRolloutStep(
 		return selectedRevision, selectedState, selectedStep, nil
 	}
 
-	unschedulableRoles, err := executor.targetUnschedulableRoles(ctx, targetRevision, inputs.allRoleNames, inputs.readiness)
+	unschedulableRoles, err := targetUnschedulableRoles(ctx, targetRevision, inputs.allRoleNames, inputs.readiness, inputs.pods)
 	if err != nil {
 		return selectedRevision, selectedState, nil, err
 	}
@@ -620,11 +645,12 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 // targetUnschedulableRoles reports target roles with a Pod that the scheduler
 // has continuously marked Unschedulable for the grace period. Slow startup,
 // image pulls, and Pending Pods without this scheduler condition do not qualify.
-func (executor *RollingUpdateExecutor) targetUnschedulableRoles(
+func targetUnschedulableRoles(
 	ctx context.Context,
 	target disaggregatedsetutils.RevisionRoles,
 	roleNames []string,
 	readiness rolloutReadiness,
+	podsByLWS *podCache,
 ) ([]bool, error) {
 	result := make([]bool, len(roleNames))
 	now := time.Now()
@@ -640,7 +666,7 @@ func (executor *RollingUpdateExecutor) targetUnschedulableRoles(
 		if observed.spec <= observed.committed {
 			continue
 		}
-		pods, err := executor.LWSManager.listPods(ctx, lws)
+		pods, err := podsByLWS.list(ctx, lws)
 		if err != nil {
 			return nil, err
 		}
@@ -659,11 +685,12 @@ func (executor *RollingUpdateExecutor) targetUnschedulableRoles(
 // grace period, or the group exhausted its restart budget. Such a role cannot
 // become Ready until the cluster or the user acts, unlike one with a group that
 // is still starting. Exhausted groups keep terminating Pods until recovery.
-func (executor *RollingUpdateExecutor) targetHeldRoles(
+func targetHeldRoles(
 	ctx context.Context,
 	target disaggregatedsetutils.RevisionRoles,
 	roleNames []string,
 	readiness rolloutReadiness,
+	podsByLWS *podCache,
 ) (rejected, exhausted []bool, err error) {
 	rejected, exhausted = make([]bool, len(roleNames)), make([]bool, len(roleNames))
 	now := time.Now()
@@ -674,40 +701,53 @@ func (executor *RollingUpdateExecutor) targetHeldRoles(
 		if lws == nil || observed.spec <= observed.committed {
 			continue
 		}
-		pods, err := executor.LWSManager.listPods(ctx, lws)
+		pods, err := podsByLWS.list(ctx, lws)
 		if err != nil {
 			return nil, nil, err
 		}
-		pods = slices.DeleteFunc(pods, func(pod corev1.Pod) bool {
-			return child != "" && pod.Labels[disaggregatedsetv1.SubRoleLabelKey] != child
-		})
-		held := map[string]bool{}
-		for j := range pods {
-			if podutils.LeaderPod(pods[j]) && pods[j].Annotations[leaderworkersetv1.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
-				held[podGroupKey(&pods[j])] = true
-			}
-		}
-		groups, unscheduled, starting := len(held), false, false
+		// A group is held as a whole: while one Pod is rejected, its siblings
+		// can stay NotReady, and so does a leader behind the group-ready gate.
+		exhaustedGroups, rejectedGroups := sets.New[string](), sets.New[string]()
+		gatedLeaders := 0
 		for j := range pods {
 			pod := &pods[j]
-			if held[podGroupKey(pod)] || !pod.DeletionTimestamp.IsZero() {
+			if child != "" && pod.Labels[disaggregatedsetv1.SubRoleLabelKey] != child {
+				continue
+			}
+			switch {
+			case podutils.LeaderPod(*pod) && pod.Annotations[leaderworkersetv1.GroupRestartBudgetExhaustedAnnotationKey] == "true":
+				exhaustedGroups.Insert(podGroupKey(pod))
+			case podIsPersistentlyUnschedulable(pod, now):
+				rejectedGroups.Insert(podGroupKey(pod))
+			case isGatedReplacement(pod):
+				gatedLeaders++
+			}
+		}
+		rejectedGroups = rejectedGroups.Difference(exhaustedGroups)
+		// Under Hash identity each exhausted group holds back one gated
+		// replacement leader, which cannot start until the group is recovered.
+		replacementsHeld := gatedLeaders <= exhaustedGroups.Len()
+		groups, starting := exhaustedGroups.Len(), false
+		for j := range pods {
+			pod := &pods[j]
+			if child != "" && pod.Labels[disaggregatedsetv1.SubRoleLabelKey] != child {
+				continue
+			}
+			key := podGroupKey(pod)
+			if exhaustedGroups.Has(key) || !pod.DeletionTimestamp.IsZero() || replacementsHeld && isGatedReplacement(pod) {
 				continue
 			}
 			if podutils.LeaderPod(*pod) {
 				groups++
 			}
-			switch {
-			case podutils.IsPodReady(pod):
-			case podIsPersistentlyUnschedulable(pod, now):
-				unscheduled = true
-			default:
+			if !rejectedGroups.Has(key) && !podutils.IsPodReady(pod) {
 				starting = true
 			}
 		}
 		if starting || groups < observed.spec {
 			continue
 		}
-		rejected[i], exhausted[i] = unscheduled, len(held) > 0
+		rejected[i], exhausted[i] = rejectedGroups.Len() > 0, exhaustedGroups.Len() > 0
 	}
 	return rejected, exhausted, nil
 }
@@ -718,6 +758,12 @@ func podGroupKey(pod *corev1.Pod) string {
 		return key
 	}
 	return pod.Labels[leaderworkersetv1.GroupIndexLabelKey]
+}
+
+// isGatedReplacement reports a live leader that still waits for its group
+// replacement gate.
+func isGatedReplacement(pod *corev1.Pod) bool {
+	return podutils.LeaderPod(*pod) && pod.DeletionTimestamp.IsZero() && podutils.HasSchedulingGate(pod, leaderworkersetv1.GroupReplacementSchedulingGate)
 }
 
 func rejectedRoleNames(roleNames []string, rejected []bool) []string {
@@ -778,11 +824,12 @@ func podPendingReason(pod *corev1.Pod, now time.Time) (string, bool) {
 
 // targetPendingReplacements finds, per target role with unready groups, the
 // first Pod that podPendingReason reports.
-func (executor *RollingUpdateExecutor) targetPendingReplacements(
+func targetPendingReplacements(
 	ctx context.Context,
 	target disaggregatedsetutils.RevisionRoles,
 	roleNames []string,
 	readiness rolloutReadiness,
+	podsByLWS *podCache,
 ) ([]pendingReplacement, error) {
 	var pending []pendingReplacement
 	now := time.Now()
@@ -795,7 +842,7 @@ func (executor *RollingUpdateExecutor) targetPendingReplacements(
 		if observed := readiness.role(target, roleName); observed.spec <= observed.committed {
 			continue
 		}
-		pods, err := executor.LWSManager.listPods(ctx, lws)
+		pods, err := podsByLWS.list(ctx, lws)
 		if err != nil {
 			return nil, err
 		}
@@ -821,7 +868,7 @@ func (executor *RollingUpdateExecutor) reportPendingReplacements(
 	targetRevision disaggregatedsetutils.RevisionRoles,
 	inputs rolloutInputs,
 ) error {
-	pending, err := executor.targetPendingReplacements(ctx, targetRevision, inputs.allRoleNames, inputs.readiness)
+	pending, err := targetPendingReplacements(ctx, targetRevision, inputs.allRoleNames, inputs.readiness, inputs.pods)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
