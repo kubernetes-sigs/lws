@@ -393,10 +393,13 @@ func (r *LeaderWorkerSetReconciler) mutateAndSyncGroupRestartCounts(ctx context.
 	if err != nil {
 		return err
 	}
+	if lws.ResourceVersion != "" && baseRV != lws.ResourceVersion {
+		return errLeaderWorkerSetChanged
+	}
 	if updated == nil {
 		return nil
 	}
-	if (lws.ResourceVersion != "" && baseRV != lws.ResourceVersion) || updated.UID != lws.UID || updated.Generation != lws.Generation || updated.DeletionTimestamp != nil {
+	if updated.UID != lws.UID || updated.Generation != lws.Generation || updated.DeletionTimestamp != nil {
 		return errLeaderWorkerSetChanged
 	}
 	*lws = *updated

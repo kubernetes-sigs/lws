@@ -3239,4 +3239,37 @@ func TestPruneScaledDownGroupRestartCountsRefreshesCallerLWS(t *testing.T) {
 			t.Fatalf("caller lws was overwritten during concurrent deletion")
 		}
 	})
+
+	t.Run("concurrently pruned restart counts on same generation returns errLeaderWorkerSetChanged", func(t *testing.T) {
+		lws := wrappers.BuildLeaderWorkerSet("default").Replica(1).Obj()
+		lws.UID = "lws-uid"
+		lws.Generation = 2
+		lws.Annotations = map[string]string{
+			leaderworkerset.GroupRestartCountsAnnotationKey: `{"revision-a/0":1,"revision-a/1":2}`,
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(lws.DeepCopy()).
+			Build()
+
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), lws))
+		origRV := lws.ResourceVersion
+
+		concurrent := lws.DeepCopy()
+		concurrent.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey] = `{"revision-a/0":1}`
+		require.NoError(t, fakeClient.Update(t.Context(), concurrent))
+
+		r := &LeaderWorkerSetReconciler{Client: fakeClient}
+		err := r.pruneScaledDownGroupRestartCounts(t.Context(), lws, 1)
+		if !errors.Is(err, errLeaderWorkerSetChanged) {
+			t.Fatalf("pruneScaledDownGroupRestartCounts() err = %v, want errLeaderWorkerSetChanged", err)
+		}
+		if lws.ResourceVersion != origRV {
+			t.Fatalf("lws.ResourceVersion = %q, want %q (must not overwrite caller on resourceVersion mismatch)", lws.ResourceVersion, origRV)
+		}
+
+		stored := &leaderworkerset.LeaderWorkerSet{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(lws), stored))
+		require.Equal(t, concurrent.ResourceVersion, stored.ResourceVersion)
+	})
 }
