@@ -2265,6 +2265,74 @@ func TestScalerSeedDistinguishesBootstrapFromDrainedCapacity(t *testing.T) {
 	}
 }
 
+func TestMixedSubRoleSeedPreservesRunningCapacity(t *testing.T) {
+	for _, external := range []string{"api", "interactive"} {
+		t.Run(external, func(t *testing.T) {
+			role := makeRoleSpec(testRolePrefill, 8, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1))
+			ds := newTestDisaggregatedSet(role)
+			ds.Spec.Slices = ptr.To[int32](1)
+			ds.Annotations = map[string]string{disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion}
+			revision := disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds)
+			retained := sliceRevisionLWS(0, revision, testRolePrefill, 8, 8, time.Time{}, 8)
+			c := newTestClient(ds, retained)
+			ds.Spec.Roles[0].SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+				{Name: "batch", Replicas: ptr.To[int32](2)},
+				{Name: external, Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
+			}
+			require.NoError(t, c.Update(t.Context(), ds))
+			r := NewDisaggregatedSetReconciler(c, c.Scheme(), events.NewFakeRecorder(100))
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, err)
+			key := childRoleKey(testRolePrefill, external)
+			scaler := &disaggregatedsetv1.DisaggregatedSetRoleScaler{}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: ds.Namespace, Name: ScalerName(ds.Name, key)}, scaler))
+			var stored disaggregatedsetv1.DisaggregatedSet
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(ds), &stored))
+			require.EqualValues(t, 6, scaler.Spec.Replicas)
+			require.Len(t, stored.Status.RoleStatuses, 1)
+			require.EqualValues(t, 8, ptr.Deref(stored.Status.RoleStatuses[0].DesiredReplicas, -1))
+
+			scaler.Spec.Replicas = 0
+			require.NoError(t, c.Update(t.Context(), scaler))
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, err)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(scaler), scaler))
+			require.Zero(t, scaler.Spec.Replicas, "do not reseed a target set by the autoscaler")
+		})
+	}
+}
+
+func TestMixedSubRoleSeedAcrossRevisions(t *testing.T) {
+	role := makeRoleSpec(testRolePrefill, 8, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1))
+	role.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+		{Name: "batch", Replicas: ptr.To[int32](2)},
+		{Name: "interactive", Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
+	}
+	ds := newTestDisaggregatedSet(role)
+	ds.Spec.Slices = ptr.To[int32](1)
+	unnamed := revisionLWS("old", role.Name, 2, 2, time.Time{}, 2)
+	setSubRoleJSON(unnamed, subRoleReplicasAnnotation, map[string]int{"": 2})
+	ordinary := revisionLWS("previous", role.Name, 3, 3, time.Time{}, 3)
+	assigned := revisionLWS("current", role.Name, 3, 3, time.Time{}, 3)
+	setSubRoleJSON(assigned, subRoleReplicasAnnotation, map[string]int{"batch": 1, "interactive": 2})
+	for _, tc := range []struct {
+		name    string
+		objects []client.Object
+		want    int32
+	}{
+		{"fresh role", nil, 1},
+		{"static target consumes all capacity", []client.Object{unnamed}, 0},
+		{"reserve static once across revisions", []client.Object{unnamed, ordinary, assigned}, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &DisaggregatedSetReconciler{LWSManager: NewLeaderWorkerSetManager(newTestClient(tc.objects...))}
+			got, err := r.seedForRole(t.Context(), ds, "current")(childRoleKey(role.Name, "interactive"))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestScalerSeedIgnoresRemovedSlices(t *testing.T) {
 	// One edit shrinks slices 2 -> 1 and flips the role Static -> External
 	// (External requires slices: 1). The removed slice is still terminating
