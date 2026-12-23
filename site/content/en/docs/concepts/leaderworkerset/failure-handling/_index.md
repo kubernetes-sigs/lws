@@ -16,7 +16,7 @@ Configure the failure and restart behavior via `.spec.leaderWorkerTemplate.resta
 
 When any pod in a group fails or restarts, the entire replica group (leader + all workers) is deleted and recreated.
 
-- **Pod Failures:** If a single container or pod fails or restarts, all other pods in the group are terminated and recreated simultaneously to ensure all processes restart fresh and re-initialize collective communication or distributed caches cleanly.
+- **Pod Failures:** If a single container restarts, a pod is deleted, or a pod enters the terminal `Failed` phase (for example after kubelet node-pressure eviction, node shutdown, or admission rejection), all other pods in the group are terminated and recreated simultaneously to ensure all processes restart fresh and re-initialize collective communication or distributed caches cleanly. In `Hash` mode, LWS also deletes terminal leader pods so orphaned workers are torn down and replacement leaders can be admitted. In `Ordinal` mode, if the leader StatefulSet deletes a `Failed` leader before LWS reconciles it, LWS observes the leader as already deleting and does not charge the restart counter for that deletion.
 - **Node Failures:** When a node hosting any pod in the replica fails or becomes unreachable, the entire replica group is deleted and recreated on healthy nodes, respecting topology placement constraints.
 - **Primary Use Case:** Tightly coupled multi-host distributed inference and training (e.g., tensor-parallel or pipeline-parallel models) where a single pod or node failure breaks collective communication.
 
@@ -34,7 +34,7 @@ Only the failed pod is restarted or rescheduled. Other pods in the group continu
 
 ### RecreateGroupAfterStart
 
-When the controller observes a pod failure directly, it skips group recreation while any member is in the `Pending` phase, for example during image pulls or initial scheduling. If a member is `Pending` because the scheduler could not place it, the controller records a `GroupUnschedulable` warning event. A worker deletion or replacement can also trigger recreation based on the group's recorded startup state, as described below.
+When the controller observes a pod failure directly, it skips group recreation while any member is in the `Pending` phase (for example during image pulls or initial scheduling) or has entered `Failed` before the group has been recorded as started. If a member is `Pending` because the scheduler could not place it, the controller records a `GroupUnschedulable` warning event. Once a group has been recorded as started, a subsequent failure—including a pod entering `Failed`, a container restart, or a worker deletion or replacement—qualifies the group for recreation, as described below.
 
 - **Pod Failures:** Recreates the entire group if a pod fails after all pods in the replica have started. During initial startup, Kubernetes can handle individual pod restarts while LWS waits for the group to start.
 - **Node Failures:** If a node fails after all pods in the replica have started, LWS can recreate the group on healthy nodes. A recorded worker deletion or replacement can trigger that recovery even while a replacement worker is still `Pending`.
@@ -56,7 +56,7 @@ The `RecreateGroupAfterStart` restart policy is supported in LWS version 0.9.0+.
 
 For `RecreateGroupOnPodRestart` and `RecreateGroupAfterStart`, a worker that disappears while the controller process is down would otherwise leave no failure for the next process to see: the deleted Pod is already gone, and a StatefulSet replacement has the same name but a new UID and no restart count.
 
-LWS stores the revision, worker count, and a digest of the worker Pod UIDs in the leader Pod annotation `leaderworkerset.sigs.k8s.io/worker-uids`. With `RecreateGroupOnPodRestart`, it records the group once all its workers exist. With `RecreateGroupAfterStart`, it waits until every member has left `Pending`.
+LWS stores the revision, worker count, and a digest of the worker Pod UIDs in the leader Pod annotation `leaderworkerset.sigs.k8s.io/worker-uids`. With `RecreateGroupOnPodRestart`, it records the group once all its non-terminal workers exist (`size > 1`). With `RecreateGroupAfterStart`, it records the group (including `size: 1`) once every member has left `Pending` without entering a terminal phase (`Failed` or `Succeeded`).
 
 A later reconcile, including the first after the controller starts, checks the record for missing or replaced workers and applies the group's restart policy, including `maxGroupRestarts` and `restartBackoff`. For `RecreateGroupAfterStart`, a record marked `:started` confirms that the original group started. A missing or replaced worker then qualifies the group for recreation even if the replacement is still `Pending` or unschedulable. Each replacement leader establishes its own record. Worker Pods can be deleted independently of the record.
 

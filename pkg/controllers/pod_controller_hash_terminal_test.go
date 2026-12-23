@@ -402,43 +402,67 @@ func TestReconcileTerminalHashLeaderRestartBudgetAndBackoff(t *testing.T) {
 
 func TestReconcileTerminalOrdinalLeaderSkipsResourceCreation(t *testing.T) {
 	ctx := context.Background()
-	lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
-		Size(2).RestartPolicy(leaderworkerset.RecreateGroupOnPodRestart).Obj()
-	lws.Spec.Replicas = ptr.To[int32](1)
-	lws.UID = "lws-uid"
-
-	k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
-	failedOrdinalLeader := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "test-lws-0", Namespace: "default", UID: "leader-0-uid",
-			Labels: map[string]string{
-				leaderworkerset.SetNameLabelKey:     lws.Name,
-				leaderworkerset.WorkerIndexLabelKey: "0",
-				leaderworkerset.GroupIndexLabelKey:  "0",
-				leaderworkerset.RevisionKey:         revKey,
-			},
+	tests := []struct {
+		name       string
+		restartPol leaderworkerset.RestartPolicyType
+		phase      corev1.PodPhase
+	}{
+		{
+			name:       "PodFailed with None restartPolicy",
+			restartPol: leaderworkerset.NoneRestartPolicy,
+			phase:      corev1.PodFailed,
 		},
-		Spec:   corev1.PodSpec{Hostname: "test-lws-0", Subdomain: lws.Name},
-		Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
-	}
-	if err := k8sClient.Create(ctx, failedOrdinalLeader); err != nil {
-		t.Fatal(err)
+		{
+			name:       "PodSucceeded with RecreateGroupOnPodRestart",
+			restartPol: leaderworkerset.RecreateGroupOnPodRestart,
+			phase:      corev1.PodSucceeded,
+		},
 	}
 
-	r := PodReconciler{Client: k8sClient, Scheme: scheme, Record: fakeEventRecorder{}}
-	if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(failedOrdinalLeader, false)); err != nil {
-		t.Fatalf("reconcilePod() error = %v", err)
-	}
-	var sts appsv1.StatefulSet
-	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: failedOrdinalLeader.Name}, &sts); !apierrors.IsNotFound(err) {
-		t.Fatalf("worker statefulset should not be created for terminal ordinal leader, err = %v", err)
-	}
-	var gotLeader corev1.Pod
-	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(failedOrdinalLeader), &gotLeader); err != nil {
-		t.Fatalf("expected terminal ordinal leader to remain undeleted by PR 1, err = %v", err)
-	}
-	if gotLeader.DeletionTimestamp != nil {
-		t.Fatalf("expected terminal ordinal leader DeletionTimestamp to be nil, got %v", gotLeader.DeletionTimestamp)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
+				Size(2).RestartPolicy(tc.restartPol).Obj()
+			lws.Spec.Replicas = ptr.To[int32](1)
+			lws.UID = "lws-uid"
+
+			k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
+			terminalOrdinalLeader := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-lws-0", Namespace: "default", UID: "leader-0-uid",
+					Labels: map[string]string{
+						leaderworkerset.SetNameLabelKey:     lws.Name,
+						leaderworkerset.WorkerIndexLabelKey: "0",
+						leaderworkerset.GroupIndexLabelKey:  "0",
+						leaderworkerset.RevisionKey:         revKey,
+					},
+				},
+				Spec:   corev1.PodSpec{Hostname: "test-lws-0", Subdomain: lws.Name},
+				Status: corev1.PodStatus{Phase: tc.phase},
+			}
+			if tc.phase == corev1.PodFailed {
+				terminalOrdinalLeader.Status.Reason = "Evicted"
+			}
+			if err := k8sClient.Create(ctx, terminalOrdinalLeader); err != nil {
+				t.Fatal(err)
+			}
+
+			r := PodReconciler{Client: k8sClient, Scheme: scheme, Record: fakeEventRecorder{}}
+			if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(terminalOrdinalLeader, false)); err != nil {
+				t.Fatalf("reconcilePod() error = %v", err)
+			}
+			var sts appsv1.StatefulSet
+			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: terminalOrdinalLeader.Name}, &sts); !apierrors.IsNotFound(err) {
+				t.Fatalf("worker statefulset should not be created for terminal ordinal leader, err = %v", err)
+			}
+			var gotLeader corev1.Pod
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(terminalOrdinalLeader), &gotLeader); err != nil {
+				t.Fatalf("expected terminal ordinal leader to remain undeleted by direct Hash cleanup, err = %v", err)
+			}
+			if gotLeader.DeletionTimestamp != nil {
+				t.Fatalf("expected terminal ordinal leader DeletionTimestamp to be nil, got %v", gotLeader.DeletionTimestamp)
+			}
+		})
 	}
 }
 
@@ -588,6 +612,38 @@ func TestReconcileTerminalHashLeaderRecreateGroupAfterStart(t *testing.T) {
 		}
 	})
 
+	t.Run("unstarted group with failed Hash leader and running worker cleans up without charging maxGroupRestarts", func(t *testing.T) {
+		lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
+			Size(2).RestartPolicy(leaderworkerset.RecreateGroupAfterStart).MaxGroupRestarts(0).Obj()
+		lws.Spec.Replicas = ptr.To[int32](1)
+		lws.Spec.GroupIdentity = leaderworkerset.GroupIdentityHash
+		lws.UID = "lws-uid"
+
+		k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
+		failedLeader := makeTerminalTestHashLeader(lws, "test-lws-abc", "group-a", revKey, "leader-a-uid", corev1.PodFailed, false)
+		if err := k8sClient.Create(ctx, failedLeader); err != nil {
+			t.Fatal(err)
+		}
+		makeWorkerGroup(t, k8sClient, lws, failedLeader, revKey, corev1.PodStatus{Phase: corev1.PodRunning})
+
+		r := PodReconciler{Client: k8sClient, Scheme: scheme, Record: fakeEventRecorder{}}
+		if _, err := r.reconcilePod(ctx, podReconcileRequestForPod(failedLeader, false)); err != nil {
+			t.Fatalf("reconcilePod(failedLeader) error = %v", err)
+		}
+
+		var gotOld corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(failedLeader), &gotOld); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected unstarted failed Hash leader to be cleaned up without exhaustion retention, got err = %v", err)
+		}
+		var updatedLWS leaderworkerset.LeaderWorkerSet
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updatedLWS); err != nil {
+			t.Fatal(err)
+		}
+		if raw := updatedLWS.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey]; raw != "" {
+			t.Fatalf("expected no restart budget charge when group was never started, got %q", raw)
+		}
+	})
+
 	t.Run("started group failed Hash leader honors maxGroupRestarts under RecreateGroupAfterStart", func(t *testing.T) {
 		lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").
 			Size(2).RestartPolicy(leaderworkerset.RecreateGroupAfterStart).MaxGroupRestarts(0).Obj()
@@ -597,6 +653,14 @@ func TestReconcileTerminalHashLeaderRecreateGroupAfterStart(t *testing.T) {
 
 		k8sClient, scheme, revKey := newHashTerminalTestEnv(t, lws)
 		failedLeader := makeTerminalTestHashLeader(lws, "test-lws-abc", "group-a", revKey, "leader-a-uid", corev1.PodFailed, false)
+		failedLeader.Annotations = map[string]string{
+			leaderworkerset.WorkerUIDsAnnotationKey: workerUIDRecord{
+				revision: revKey,
+				digest:   digestUIDs([]string{"worker-1-uid"}),
+				count:    1,
+				started:  true,
+			}.String(),
+		}
 		replacement := makeTerminalTestHashLeader(lws, "test-lws-def", "group-b", revKey, "leader-b-uid", corev1.PodPending, true)
 		if err := k8sClient.Create(ctx, failedLeader); err != nil {
 			t.Fatal(err)
