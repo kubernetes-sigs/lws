@@ -62,6 +62,91 @@ func allowCanaryScaling(ds *disaggv1.DisaggregatedSet) {
 	}
 }
 
+func TestCanaryAfterDrainedSubRoleRemoval(t *testing.T) {
+	for _, keepZero := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keepZero=%t", keepZero), func(t *testing.T) {
+			f := newSubRoleFixture(t, 0)
+			old := f.withRevision("old", "a", "a", "a", "a", "b")
+			role := disaggv1.DisaggregatedRoleSpec{Name: "model", SubRoles: []disaggv1.DisaggregatedSubRoleSpec{{Name: "a", Replicas: ptr.To[int32](4)}}}
+			desired := map[string]int{"model": 4, "model/a": 4}
+			if keepZero {
+				role.SubRoles = append(role.SubRoles, disaggv1.DisaggregatedSubRoleSpec{Name: "b", Replicas: ptr.To[int32](0)})
+				desired["model/b"] = 0
+			}
+			f.ds.Spec.Roles = []disaggv1.DisaggregatedRoleSpec{role}
+			r := &DisaggregatedSetReconciler{LWSManager: f.manager}
+			for range 12 {
+				_, err := r.reconcileCurrentRevisionRole(t.Context(), f.ds, 0, old.observe().LWS, &role, "old", desired)
+				if err != nil {
+					require.ErrorIs(t, err, errReplicaGroupsPending)
+				}
+				old.native()
+			}
+			groups := activeSubRoleGroups(old.observe())
+			require.Len(t, groups, 4)
+			for _, g := range groups {
+				child, ok := groupSubRole(g)
+				require.True(t, ok)
+				require.Equal(t, "a", child)
+			}
+			setCanaryPercent(f.ds, 50)
+			allowCanaryScaling(f.ds)
+			require.NoError(t, f.manager.client.Update(t.Context(), f.ds))
+			ex := &RollingUpdateExecutor{LWSManager: f.manager, Record: &events.FakeRecorder{}}
+			for range 20 {
+				_, _, err := ex.reconcileExistingRollout(t.Context(), f.ds, 0, disaggutils.RevisionRolesList{old.revision("old")}, f.revision("model"), desired)
+				require.NoError(t, err)
+				for _, rev := range []*subRoleFixture{old, f} {
+					rev.native()
+					rev.sync()
+					for _, group := range rev.observe().Groups {
+						for _, pod := range group.Pods {
+							if !podutils.PodRunningAndReady(*pod) {
+								pod.Status.Phase = corev1.PodRunning
+								pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+								require.NoError(t, f.manager.client.Status().Update(t.Context(), pod))
+							}
+						}
+					}
+				}
+			}
+			for _, rev := range []*subRoleFixture{old, f} {
+				groups := activeSubRoleGroups(rev.observe())
+				require.Len(t, groups, 2, ex.canaryMessage)
+				for _, group := range groups {
+					child, ok := groupSubRole(group)
+					require.True(t, ok)
+					require.Equal(t, "a", child)
+				}
+			}
+		})
+	}
+}
+
+func TestCanaryRetainsRemovedSubRoleUntilDrainCompletes(t *testing.T) {
+	f := newSubRoleFixture(t, 0, "a")
+	s := f.observe()
+	setSubRoleJSON(s.LWS, subRoleReplicasAnnotation, map[string]int{"a": 1, "b": 0})
+	state := &subRoleState{snapshot: s, issued: map[string]int{"a": 1, "b": 0}, initial: map[string]int{"a": 1}}
+	rev := disaggutils.RevisionRoles{Revision: "old", Roles: map[string]*leaderv1.LeaderWorkerSet{"model": s.LWS}}
+	worker := s.Groups[0].Pods[1]
+	worker.Status.Phase = corev1.PodPending
+	compatible := func() bool {
+		observed := rolloutReadiness{}
+		observeSubRoleReadiness(state, observed)
+		_, roles := collectDesiredAndOldRoles([]string{"model/a"}, disaggutils.RevisionRolesList{rev}, observed)
+		return compatibleCanaryRevision(rev, roles.UnsortedList(), map[string]int{"model/a": 1})
+	}
+
+	worker.Labels[disaggv1.SubRoleLabelKey] = "b"
+	require.False(t, compatible(), "worker still carries the retired label")
+	setSubRoleJSON(s.LWS, subRolePlanAnnotation, subRolePlan{Counts: state.issued})
+	worker.Labels[disaggv1.SubRoleLabelKey] = "a"
+	require.False(t, compatible(), "worker relabeled but migration plan still pending")
+	delete(s.LWS.Annotations, subRolePlanAnnotation)
+	require.True(t, compatible(), "worker relabeled and migration plan cleared")
+}
+
 func canaryConfigs(surge, unavailable int, old RoleReplicaState) []RollingUpdateConfig {
 	config := make([]RollingUpdateConfig, len(old))
 	for i, replicas := range old {

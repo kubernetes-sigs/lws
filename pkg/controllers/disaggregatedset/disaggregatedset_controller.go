@@ -335,6 +335,7 @@ func (r *DisaggregatedSetReconciler) resolveRevision(
 // after attach.
 // An unstarted current LWS uses its recorded intent only when no revision of
 // that role is running in its slice. Drained and deliberately zero targets stay zero.
+// LWS of slices beyond spec.slices do not count.
 func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, revision string) func(string) (int32, error) {
 	// All missing scalers in this reconcile use one lazily loaded snapshot.
 	load := sync.OnceValues(func() (map[string]int32, error) {
@@ -349,7 +350,16 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 		if err != nil {
 			return nil, fmt.Errorf("list LWS for scaler seed: %w", err)
 		}
+		// The scaler target applies to every retained slice. LWS of removed
+		// slices are being deleted by cleanupRemovedSlices, so their replicas
+		// are not capacity to carry over.
+		sliceCount := int(disaggregatedsetutils.GetSlices(ds))
+		all = slices.DeleteFunc(all, func(lws *leaderworkersetv1.LeaderWorkerSet) bool {
+			sliceIdx, err := strconv.Atoi(lws.Labels[disaggregatedsetv1.SliceLabelKey])
+			return err == nil && sliceIdx >= sliceCount
+		})
 		sums := make(map[string]int32)
+		unassigned := make(map[string]int)
 		configs := disaggregatedsetutils.GetRoleConfigs(ds)
 		type sliceRole struct{ slice, role string }
 		running := make(map[sliceRole]bool)
@@ -361,7 +371,7 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 		for _, lws := range all {
 			role := lws.Labels[disaggregatedsetv1.RoleLabelKey]
 			replicas := getLWSReplicas(lws)
-			counts, err := subRoleCounts(lws, subRoleReplicasAnnotation)
+			counts, err := readSubRoleCounts(lws, subRoleReplicasAnnotation)
 			if err != nil {
 				return nil, err
 			}
@@ -378,14 +388,10 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 				}
 			}
 			sums[role] += replicas
-			if len(counts) == 0 {
-				if config := configs[role]; config != nil && len(config.SubRoles) > 0 {
-					defaults := map[string]int{}
-					for _, child := range config.SubRoles {
-						defaults[child.Name] = int(ptr.Deref(child.Replicas, 1))
-					}
-					counts = fitSubRoles(defaults, int(replicas))
-				}
+			if unnamed, ok := counts[""]; ok {
+				unassigned[role] += unnamed
+			} else if len(counts) == 0 {
+				unassigned[role] += int(replicas)
 			}
 			for child, count := range counts {
 				if child == "" {
@@ -393,6 +399,33 @@ func (r *DisaggregatedSetReconciler) seedForRole(ctx context.Context, ds *disagg
 				}
 				key := childRoleKey(role, child)
 				sums[key] += int32(count)
+			}
+		}
+		// A static target applies once to the role, not once per live revision.
+		// Only external children can carry capacity beyond the static targets.
+		for role, capacity := range unassigned {
+			config := configs[role]
+			if config == nil || len(config.SubRoles) == 0 {
+				continue
+			}
+			defaults := make(map[string]int)
+			external := make(map[string]int)
+			staticNeeded := 0
+			for _, child := range config.SubRoles {
+				assigned := int(sums[childRoleKey(role, child.Name)])
+				need := max(0, int(ptr.Deref(child.Replicas, 1))-assigned)
+				defaults[child.Name] = int(ptr.Deref(child.Replicas, 1))
+				if child.Scaling != nil && child.Scaling.Mode == disaggregatedsetv1.RoleScalingExternal {
+					external[child.Name] = need
+				} else {
+					staticNeeded += need
+				}
+			}
+			if len(external) > 0 {
+				defaults, capacity = external, max(0, capacity-staticNeeded)
+			}
+			for child, count := range fitSubRoles(defaults, capacity) {
+				sums[childRoleKey(role, child)] += int32(count)
 			}
 		}
 		return sums, nil
@@ -536,7 +569,7 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 		if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 			return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
 		}
-		r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonLWSDeleted,
+		r.Record.Eventf(disaggregatedSet, lws, corev1.EventTypeNormal, EventReasonLWSDeleted,
 			"Delete", "Deleted LWS %s for removed slice %d", lws.Name, sliceIdx)
 	}
 
@@ -747,7 +780,7 @@ func (r *DisaggregatedSetReconciler) cleanupDrainedLWS(
 			if err := r.LWSManager.deleteInForeground(ctx, lws); err != nil {
 				return fmt.Errorf("failed to delete LWS %s: %w", lws.Name, err)
 			}
-			r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeNormal, EventReasonLWSDeleted,
+			r.Record.Eventf(disaggregatedSet, lws, corev1.EventTypeNormal, EventReasonLWSDeleted,
 				"Delete", "Deleted drained LWS %s", lws.Name)
 		}
 	}

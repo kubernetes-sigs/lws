@@ -750,7 +750,7 @@ func (m *LeaderWorkerSetManager) subRoleStatus(ctx context.Context, role *disagg
 		if s == nil {
 			return status, false, errReplicaGroupsPending
 		}
-		membership, err := subRoleCounts(s.LWS, subRoleReplicasAnnotation)
+		membership, err := readSubRoleCounts(s.LWS, subRoleReplicasAnnotation)
 		if err != nil {
 			return status, false, err
 		}

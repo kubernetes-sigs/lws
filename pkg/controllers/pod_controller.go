@@ -315,6 +315,22 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		log.V(2).Info("skip creating worker sts and headless service since the leader pod is being deleted")
 		return ctrl.Result{}, nil
 	}
+	if podutils.PodTerminal(pod) {
+		// Never provision group resources for a terminal leader. In Hash mode,
+		// the Deployment's ReplicaSet treats Failed/Succeeded leaders as inactive
+		// and spawns a gated replacement without deleting the terminal Pod.
+		// Unless restartBackoff is deferring recreation, delete the terminal Hash
+		// leader so its workers are torn down and the replacement can be admitted
+		// (matching how a StatefulSet deletes a terminal Ordinal leader when
+		// handleRestartPolicy does not act, e.g., under None or before a
+		// RecreateGroupAfterStart group has started).
+		if leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash && backoffResult.IsZero() {
+			if err := r.deleteTerminalHashLeader(ctx, &leaderWorkerSet, &pod); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return backoffResult, nil
+	}
 
 	// Existing groups can record their workers even if the leader is
 	// currently unready. Worker creation and startup events enqueue this
@@ -396,9 +412,9 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 
 	// Once size = 1, no need to create worker statefulSets. Honor the leader's
 	// stamped size when its ControllerRevision has not been observed yet.
-	groupSize := int(*groupLws.Spec.LeaderWorkerTemplate.Size)
+	groupSize := int(ptr.Deref(groupLws.Spec.LeaderWorkerTemplate.Size, 1))
 	if revision == nil {
-		groupSize = podGroupSize(&pod, *groupLws.Spec.LeaderWorkerTemplate.Size)
+		groupSize = podGroupSize(&pod, ptr.Deref(groupLws.Spec.LeaderWorkerTemplate.Size, 1))
 	}
 	if groupSize == 1 {
 		return backoffResult, nil
@@ -641,9 +657,15 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	}
 
 	isRecreatePending := leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] != ""
+	// A non-gated Hash leader in PodFailed has already been abandoned by its
+	// ReplicaSet, which spawns a gated replacement waiting on this slot.
+	hashFailedLeader := isLeader &&
+		leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash &&
+		podutils.PodFailed(leader) &&
+		!podutils.HasSchedulingGate(&leader, leaderworkerset.GroupReplacementSchedulingGate)
 
 	var workerLoss *workerUIDLoss
-	if !isRecreatePending && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
+	if !isRecreatePending && !hashFailedLeader && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
 		if !isLeader {
 			return false, ctrl.Result{}, nil
 		}
@@ -718,7 +740,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			}
 		} else {
 			// Old groups keep their original size during a rollout that changes it.
-			groupSize := podGroupSize(&pod, int32(podGroupSize(&leader, *leaderWorkerSet.Spec.LeaderWorkerTemplate.Size)))
+			groupSize := podGroupSize(&pod, int32(podGroupSize(&leader, ptr.Deref(leaderWorkerSet.Spec.LeaderWorkerTemplate.Size, 1))))
 			startState, unschedulablePod, err := r.groupStartState(ctx, leader, pod, groupSize)
 			if err != nil {
 				return false, ctrl.Result{}, err
@@ -803,7 +825,10 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		failedPodName = workerLoss.missingWorkerName(&leader)
 	}
 	groupIndex := leader.Labels[leaderworkerset.GroupIndexLabelKey]
-	if failedPodName != "" {
+	if hashFailedLeader {
+		r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
+			"Leader pod %s entered terminal phase %s, deleted leader pod to recreate group %s", leader.Name, leader.Status.Phase, groupIndex)
+	} else if failedPodName != "" {
 		r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
 			"Worker pod %s failed, deleted leader pod %s to recreate group %s", failedPodName, leader.Name, groupIndex)
 	} else {
@@ -814,6 +839,26 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		metrics.GroupRecreated(leaderWorkerSet.Namespace, leaderWorkerSet.Name, metrics.GroupRecreateReasonPodRestart)
 	}
 	return true, ctrl.Result{}, nil
+}
+
+// deleteTerminalHashLeader deletes a non-deleting terminal Hash leader Pod so
+// its worker StatefulSet is torn down and the ReplicaSet's gated replacement
+// leader can be admitted.
+func (r *PodReconciler) deleteTerminalHashLeader(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) error {
+	propagation := metav1.DeletePropagationForeground
+	if err := r.Delete(ctx, leader, &client.DeleteOptions{
+		PropagationPolicy: &propagation,
+		Preconditions:     &metav1.Preconditions{UID: &leader.UID},
+	}); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			return nil
+		}
+		return err
+	}
+	r.Record.Eventf(lws, leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
+		"Leader pod %s entered terminal phase %s, deleted leader pod to clean up group %s",
+		leader.Name, leader.Status.Phase, leader.Labels[leaderworkerset.GroupIndexLabelKey])
+	return nil
 }
 
 // maxBackoffExponent prevents bit-shift overflow when computing base * (1 << count).
@@ -1882,7 +1927,7 @@ func constructWorkerStatefulSetApplyConfiguration(leaderPod corev1.Pod, lws lead
 	// Spec-derived values must come from the revision-applied spec (currentLws), not the
 	// live one: when an old-revision group is rebuilt mid rolling update, mixing the old
 	// pod template with live size/subGroupPolicy/networkConfig breaks the group.
-	podAnnotations[leaderworkerset.SizeAnnotationKey] = strconv.Itoa(int(*currentLws.Spec.LeaderWorkerTemplate.Size))
+	podAnnotations[leaderworkerset.SizeAnnotationKey] = strconv.Itoa(int(ptr.Deref(currentLws.Spec.LeaderWorkerTemplate.Size, 1)))
 	podAnnotations[leaderworkerset.LeaderPodNameAnnotationKey] = leaderPod.Name
 	// Exclusive placement keys are copied from the leader pod so workers of an
 	// old-revision group keep the placement their leader was created with.
@@ -1920,7 +1965,7 @@ func constructWorkerStatefulSetApplyConfiguration(leaderPod corev1.Pod, lws lead
 	statefulSetConfig := appsapplyv1.StatefulSet(workerStatefulSetName(&leaderPod), leaderPod.Namespace).
 		WithSpec(appsapplyv1.StatefulSetSpec().
 			WithServiceName(serviceName).
-			WithReplicas(*currentLws.Spec.LeaderWorkerTemplate.Size - 1).
+			WithReplicas(ptr.Deref(currentLws.Spec.LeaderWorkerTemplate.Size, 1) - 1).
 			WithPodManagementPolicy(appsv1.ParallelPodManagement).
 			WithTemplate(&podTemplateApplyConfiguration).
 			WithOrdinals(appsapplyv1.StatefulSetOrdinals().WithStart(1)).

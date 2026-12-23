@@ -1,0 +1,21 @@
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: lws-volcano
+  # annotations:
+  #   scheduling.volcano.sh/queue-name: default # Volcano queue for every PodGroup
+  #   volcano.sh/sla-waiting-time: 5m # PodGroups inherit annotations with the volcano.sh/ prefix
+spec:
+  replicas: 2
+  leaderWorkerTemplate:
+    size: 4
+    workerTemplate:
+      spec:
+        schedulerName: volcano
+        containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.27
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
