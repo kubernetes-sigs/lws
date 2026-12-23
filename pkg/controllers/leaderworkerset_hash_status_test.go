@@ -949,6 +949,9 @@ func TestUpdateStatusHashStaleDeploymentStatusDuringRollout(t *testing.T) {
 	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
 		t.Fatal(err)
 	}
+	if updated.Status.UpdatedReplicas != 0 {
+		t.Errorf("observedGeneration=%d updated=%d, want 0: both leaders still run rev-1", updated.Status.ObservedGeneration, updated.Status.UpdatedReplicas)
+	}
 	wantConditions := map[string]metav1.ConditionStatus{
 		string(leaderworkerset.LeaderWorkerSetUpdateInProgress): metav1.ConditionTrue,
 		string(leaderworkerset.LeaderWorkerSetProgressing):      metav1.ConditionTrue,
@@ -967,18 +970,21 @@ func TestUpdateStatusHashStaleDeploymentObject(t *testing.T) {
 	tests := []struct {
 		name           string
 		revisionKey    string
+		wantUpdated    int32
 		wantAvailable  bool
 		wantConditions []string
 	}{
 		{
 			name:           "deployment carries the desired revision, the set is Available",
 			revisionKey:    "rev-1",
+			wantUpdated:    2,
 			wantAvailable:  true,
 			wantConditions: []string{string(leaderworkerset.LeaderWorkerSetAvailable)},
 		},
 		{
 			name:          "deployment still carries the previous revision, the set is UpdateInProgress",
 			revisionKey:   "rev-2",
+			wantUpdated:   1,
 			wantAvailable: false,
 			wantConditions: []string{
 				string(leaderworkerset.LeaderWorkerSetProgressing),
@@ -1016,6 +1022,23 @@ func TestUpdateStatusHashStaleDeploymentObject(t *testing.T) {
 				})
 			}
 
+			if tc.revisionKey != "rev-1" {
+				for _, name := range []string{"pending", "terminating", "failed"} {
+					pod := objs[2].(*corev1.Pod).DeepCopy()
+					pod.Name = name
+					pod.Labels[leaderworkerset.RevisionKey] = tc.revisionKey
+					switch name {
+					case "terminating":
+						pod.DeletionTimestamp = ptr.To(metav1.Now())
+						pod.Finalizers = []string{"test"}
+					case "failed":
+						pod.Status.Phase = corev1.PodFailed
+					default:
+						pod.Status.Phase = corev1.PodPending
+					}
+					objs = append(objs, pod)
+				}
+			}
 			reconciler, k8sClient := lwsStatusNewReconciler(t, objs...)
 			available, err := reconciler.updateStatusHash(ctx, lws, tc.revisionKey, false)
 			if err != nil {
@@ -1027,6 +1050,9 @@ func TestUpdateStatusHashStaleDeploymentObject(t *testing.T) {
 			var updated leaderworkerset.LeaderWorkerSet
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
 				t.Fatal(err)
+			}
+			if got := updated.Status.UpdatedReplicas; got != tc.wantUpdated {
+				t.Errorf("updated replicas = %d, want %d", got, tc.wantUpdated)
 			}
 			if diff := cmp.Diff(tc.wantConditions, lwsStatusTrueConditionTypes(&updated)); diff != "" {
 				t.Errorf("unexpected conditions (-want +got):\n%s", diff)

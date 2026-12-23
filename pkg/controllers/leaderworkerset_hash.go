@@ -537,8 +537,18 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	oldRevisionPodCount := 0
 	terminatingOldRevisionPodCount := 0
 	unschedulableGroupCount := 0
+	updatedReplicas := deploy.Status.UpdatedReplicas
+	// A stale Deployment count describes its previous template, not necessarily
+	// the LWS revision we are reporting. Use the already listed active leaders.
+	countUpdatedLeaders := revisionKey != "" && (deployRevision != revisionKey || deploy.Status.ObservedGeneration < deploy.Generation)
+	if countUpdatedLeaders {
+		updatedReplicas = 0
+	}
 	for i := range leaderPodList.Items {
 		pod := &leaderPodList.Items[i]
+		if countUpdatedLeaders && pod.DeletionTimestamp == nil && !podutils.PodTerminal(*pod) && revisionutils.GetRevisionKey(pod) == revisionKey {
+			updatedReplicas++
+		}
 		if pod.DeletionTimestamp == nil && podutils.PodUnschedulable(*pod) {
 			unschedulableGroupCount++
 		}
@@ -567,8 +577,8 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		lws.Status.ReadyReplicas = deploy.Status.ReadyReplicas
 		updateStatus = true
 	}
-	if lws.Status.UpdatedReplicas != deploy.Status.UpdatedReplicas {
-		lws.Status.UpdatedReplicas = deploy.Status.UpdatedReplicas
+	if lws.Status.UpdatedReplicas != updatedReplicas {
+		lws.Status.UpdatedReplicas = updatedReplicas
 		updateStatus = true
 	}
 	if lws.Status.ObservedGeneration != lws.Generation {
