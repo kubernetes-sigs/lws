@@ -166,6 +166,13 @@ func TestHandleRestartPolicyDoesNotRecreateWithoutAValidWorkerRecord(t *testing.
 			leader := workerUIDLeader()
 			leader.Annotations[leaderworkerset.WorkerUIDsAnnotationKey] = tc.record
 			r := workerUIDReconciler(t, nil, lws, leader)
+			counter := &workerUIDListCounter{Client: r.Client}
+			r.Client = counter
+			t.Cleanup(func() {
+				if counter.lists != 0 {
+					t.Errorf("listed workers %d times without a valid UID record", counter.lists)
+				}
+			})
 
 			deleted, _, err := r.handleRestartPolicy(context.Background(), *leader, *lws)
 			if err != nil || deleted {
@@ -474,8 +481,8 @@ func TestWorkerUIDRecordStartsFreshAfterLeaderReplacement(t *testing.T) {
 			if got := stored.Annotations[leaderworkerset.WorkerUIDsAnnotationKey]; got != want {
 				t.Fatalf("replacement leader record = %q, want %q", got, want)
 			}
-			if lost, failed, err := r.detectWorkerFailure(ctx, stored, 2); err != nil || lost != nil || failed != nil {
-				t.Fatalf("worker loss = %+v, failed worker = %v, error = %v with the replacement group intact", lost, failed, err)
+			if lost, err := r.detectWorkerUIDLoss(ctx, stored); err != nil || lost != nil {
+				t.Fatalf("worker loss = %+v, error = %v with the replacement group intact", lost, err)
 			}
 		})
 	}

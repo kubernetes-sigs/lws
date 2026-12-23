@@ -125,27 +125,19 @@ func (loss *workerUIDLoss) missingWorkerName(leader *corev1.Pod) string {
 	return ""
 }
 
-// A leader-only update (for example, unfreezing the group) must also notice
-// a worker that restarted in place, even if no UID baseline was recorded yet.
-func (r *PodReconciler) detectWorkerFailure(ctx context.Context, leader *corev1.Pod, groupSize int) (*workerUIDLoss, *corev1.Pod, error) {
+func (r *PodReconciler) detectWorkerUIDLoss(ctx context.Context, leader *corev1.Pod) (*workerUIDLoss, error) {
 	record := parseWorkerUIDRecord(leader.Annotations[leaderworkerset.WorkerUIDsAnnotationKey])
-	hasRecord := record.revision != "" && record.revision == revisionutils.GetRevisionKey(leader)
-	if !hasRecord && groupSize <= 1 {
-		return nil, nil, nil
+	if record.revision == "" || record.revision != revisionutils.GetRevisionKey(leader) {
+		return nil, nil
 	}
 	workers, err := r.workerUIDMembers(ctx, leader)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if hasRecord && (record.count != len(workers) || record.digest != workerUIDDigest(workers)) {
-		return &workerUIDLoss{record: record, workers: workers}, nil, nil
+	if record.count == len(workers) && record.digest == workerUIDDigest(workers) {
+		return nil, nil
 	}
-	for i := range workers {
-		if podutils.ContainerRestarted(workers[i]) || podutils.PodDeleted(workers[i]) {
-			return nil, &workers[i], nil
-		}
-	}
-	return nil, nil, nil
+	return &workerUIDLoss{record: record, workers: workers}, nil
 }
 
 func podWorkerGroupKey(pod *corev1.Pod) string {

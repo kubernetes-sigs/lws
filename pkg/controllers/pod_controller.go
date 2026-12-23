@@ -283,7 +283,8 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		}
 	}
 
-	leaderDeleted, backoffResult, err := r.handleRestartPolicy(ctx, pod, *groupLws)
+	leaderDeleted, policyResult, err := r.handleRestartPolicy(ctx, pod, *groupLws)
+	backoffResult := policyResult.Result
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -324,7 +325,8 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		// (matching how a StatefulSet deletes a terminal Ordinal leader when
 		// handleRestartPolicy does not act, e.g., under None or before a
 		// RecreateGroupAfterStart group has started).
-		if leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash && backoffResult.IsZero() {
+		if leaderWorkerSet.Spec.GroupIdentity == leaderworkerset.GroupIdentityHash && backoffResult.IsZero() &&
+			!policyResult.frozen && pod.Annotations[leaderworkerset.GroupFreezeAnnotationKey] != "true" {
 			if err := r.deleteTerminalHashLeader(ctx, &leaderWorkerSet, &pod); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -618,11 +620,16 @@ func (r *PodReconciler) syncGroupReadyCondition(ctx context.Context, pod *corev1
 	return r.Status().Patch(ctx, newPod, client.StrategicMergeFrom(pod))
 }
 
-func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod, leaderWorkerSet leaderworkerset.LeaderWorkerSet) (bool, ctrl.Result, error) {
+type restartPolicyResult struct {
+	ctrl.Result
+	frozen bool
+}
+
+func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod, leaderWorkerSet leaderworkerset.LeaderWorkerSet) (bool, restartPolicyResult, error) {
 	log := ctrl.LoggerFrom(ctx)
 	policy := leaderWorkerSet.Spec.LeaderWorkerTemplate.RestartPolicy
 	if !restartPolicyTracksWorkerUIDs(policy) {
-		return false, ctrl.Result{}, nil
+		return false, restartPolicyResult{}, nil
 	}
 
 	isLeader := podutils.LeaderPod(pod)
@@ -631,12 +638,12 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		// Re-read the leader pod to ensure we use the latest annotations/status.
 		if err := r.Get(ctx, client.ObjectKeyFromObject(&pod), &leader); err != nil {
 			// The leader is already gone, so the recreate it belonged to is done.
-			return true, ctrl.Result{}, client.IgnoreNotFound(err)
+			return true, restartPolicyResult{}, client.IgnoreNotFound(err)
 		}
 		if leader.UID != pod.UID {
 			// A same-name replacement leader already exists; do not act on it on
 			// behalf of the previous group.
-			return false, ctrl.Result{}, nil
+			return false, restartPolicyResult{}, nil
 		}
 	} else {
 		// Prefer the annotation over name parsing: with hash identity the leader
@@ -646,13 +653,13 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			var ordinal int
 			leaderPodName, ordinal = statefulsetutils.GetParentNameAndOrdinal(pod.Name)
 			if ordinal == -1 {
-				return false, ctrl.Result{}, fmt.Errorf("parsing pod name for pod %s", pod.Name)
+				return false, restartPolicyResult{}, fmt.Errorf("parsing pod name for pod %s", pod.Name)
 			}
 		}
 		if err := r.Get(ctx, types.NamespacedName{Name: leaderPodName, Namespace: pod.Namespace}, &leader); err != nil {
 			// If the error is not found, it is likely caused by the fact that the leader was deleted but the worker statefulset
 			// deletion hasn't deleted all the worker pods
-			return false, ctrl.Result{}, client.IgnoreNotFound(err)
+			return false, restartPolicyResult{}, client.IgnoreNotFound(err)
 		}
 	}
 
@@ -667,58 +674,53 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	var workerLoss *workerUIDLoss
 	if !isRecreatePending && !hashFailedLeader && !podutils.ContainerRestarted(pod) && !podutils.PodDeleted(pod) {
 		if !isLeader {
-			return false, ctrl.Result{}, nil
+			return false, restartPolicyResult{}, nil
 		}
-		var failedWorker *corev1.Pod
 		var err error
-		groupSize := podGroupSize(&leader, ptr.Deref(leaderWorkerSet.Spec.LeaderWorkerTemplate.Size, 1))
-		workerLoss, failedWorker, err = r.detectWorkerFailure(ctx, &leader, groupSize)
-		if err != nil || (workerLoss == nil && failedWorker == nil) {
-			return false, ctrl.Result{}, err
-		}
-		if failedWorker != nil {
-			pod = *failedWorker
+		workerLoss, err = r.detectWorkerUIDLoss(ctx, &leader)
+		if err != nil || workerLoss == nil {
+			return false, restartPolicyResult{}, err
 		}
 	}
 
 	if !isLeader {
 		// Different revision key means that this pod will be deleted soon and alternative will be created with the matching key
 		if revisionutils.GetRevisionKey(&leader) != revisionutils.GetRevisionKey(&pod) {
-			return false, ctrl.Result{}, nil
+			return false, restartPolicyResult{}, nil
 		}
 		// Ignore worker pods from a stale worker StatefulSet (or test-owned direct pod) so
 		// background deletion of the previous group does not recreate the replacement leader again.
 		currentGroupWorkerPod, err := r.workerPodBelongsToLeader(ctx, pod, leader)
 		if err != nil {
-			return false, ctrl.Result{}, err
+			return false, restartPolicyResult{}, err
 		}
 		if !currentGroupWorkerPod {
-			return false, ctrl.Result{}, nil
+			return false, restartPolicyResult{}, nil
 		}
 	}
 
 	var freshLWS leaderworkerset.LeaderWorkerSet
 	if err := r.Get(ctx, client.ObjectKeyFromObject(&leaderWorkerSet), &freshLWS); err != nil {
 		if !apierrors.IsNotFound(err) {
-			return false, ctrl.Result{}, err
+			return false, restartPolicyResult{}, err
 		}
 		// The LWS disappeared after the caller read it. Release any retained
 		// Pods and stop here; the stale LWS must not trigger group recreation.
-		return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+		return true, restartPolicyResult{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 	}
 	leaderWorkerSet = freshLWS
 	if leaderWorkerSet.DeletionTimestamp != nil {
-		return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+		return true, restartPolicyResult{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 	}
 	// if the leader pod is being deleted, we don't need to send deletion requests
 	if leader.DeletionTimestamp != nil {
-		return true, ctrl.Result{}, nil
+		return true, restartPolicyResult{}, nil
 	}
 	// An exhausted group is terminated once and then held by Pod finalizers until
 	// explicit recovery or workload teardown.
 	if leader.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
 		deleted, err := r.terminateExhaustedGroup(ctx, &leaderWorkerSet, &leader)
-		return deleted, ctrl.Result{}, err
+		return deleted, restartPolicyResult{}, err
 	}
 	// A frozen group is left exactly as it is, so that its processes, devices
 	// and network state survive for inspection: no recreation, no restart
@@ -726,7 +728,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	// that freezing cannot hold back a teardown the user already asked for.
 	if leader.Annotations[leaderworkerset.GroupFreezeAnnotationKey] == "true" {
 		r.recordGroupFrozen(&leaderWorkerSet, &leader)
-		return false, ctrl.Result{}, nil
+		return false, restartPolicyResult{frozen: true}, nil
 	}
 	maxGroupRestarts := leaderWorkerSet.Spec.LeaderWorkerTemplate.MaxGroupRestarts
 	restartBackoff := leaderWorkerSet.Spec.LeaderWorkerTemplate.RestartBackoff
@@ -734,7 +736,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	if maxGroupRestarts != nil || restartBackoff != nil {
 		charged, err := parseGroupRestartChargedLeaders(leaderWorkerSet.Annotations[leaderworkerset.GroupRestartChargedLeadersAnnotationKey])
 		if err != nil {
-			return false, ctrl.Result{}, fmt.Errorf("reading charged leader for %s: %w", leader.Name, err)
+			return false, restartPolicyResult{}, fmt.Errorf("reading charged leader for %s: %w", leader.Name, err)
 		}
 		uid, found := charged[groupRestartCountKey(&leader)]
 		alreadyCharged = found && uid == chargedLeaderToken(leader.UID)
@@ -749,19 +751,19 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 			// The record describes the original members. A replacement may
 			// remain unschedulable until the group is recreated.
 			if !workerLoss.record.started {
-				return false, ctrl.Result{}, nil
+				return false, restartPolicyResult{}, nil
 			}
 		} else {
 			// Old groups keep their original size during a rollout that changes it.
 			groupSize := podGroupSize(&pod, int32(podGroupSize(&leader, ptr.Deref(leaderWorkerSet.Spec.LeaderWorkerTemplate.Size, 1))))
 			startState, unschedulablePod, err := r.groupStartState(ctx, leader, pod, groupSize)
 			if err != nil {
-				return false, ctrl.Result{}, err
+				return false, restartPolicyResult{}, err
 			}
 			switch startState {
 			case groupStarting:
 				log.V(2).Info(fmt.Sprintf("Skipping group recreation because there is a pod pending: %s", pod.Name))
-				return false, ctrl.Result{}, nil
+				return false, restartPolicyResult{}, nil
 			case groupUnschedulable:
 				// Keep waiting rather than recreate a group that cannot be placed, but say
 				// why so that a group waiting on the scheduler does not look idle. This
@@ -769,7 +771,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 				// report on the group that replaced them.
 				r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, GroupUnschedulable, Update,
 					"Skipped recreating group %s because pod %s cannot be scheduled", pod.Labels[leaderworkerset.GroupIndexLabelKey], unschedulablePod)
-				return false, ctrl.Result{}, nil
+				return false, restartPolicyResult{}, nil
 			}
 		}
 	}
@@ -786,21 +788,21 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		charge, err := r.chargeGroupRestart(ctx, &leaderWorkerSet, &leader)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+				return true, restartPolicyResult{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 			}
-			return false, ctrl.Result{}, fmt.Errorf("updating group restart count for %s: %w", leader.Name, err)
+			return false, restartPolicyResult{}, fmt.Errorf("updating group restart count for %s: %w", leader.Name, err)
 		}
 		switch charge.action {
 		case groupRestartActionDeleting:
-			return true, ctrl.Result{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
+			return true, restartPolicyResult{}, r.releaseGroupRestartBudgetFinalizers(ctx, &pod, &leader)
 		case groupRestartActionStaleLeader:
-			return true, ctrl.Result{}, nil
+			return true, restartPolicyResult{}, nil
 		case groupRestartActionFrozen:
 			r.recordGroupFrozen(&leaderWorkerSet, &leader)
-			return false, ctrl.Result{}, nil
+			return false, restartPolicyResult{frozen: true}, nil
 		case groupRestartActionExhausted:
 			deleted, err := r.terminateExhaustedGroup(ctx, &leaderWorkerSet, &leader)
-			return deleted, ctrl.Result{}, err
+			return deleted, restartPolicyResult{}, err
 		case groupRestartActionBackoff:
 			log.V(2).Info("Backing off group recreation", "leader", leader.Name, "requeueAfter", charge.requeueAfter, "restartCount", charge.count)
 			if leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] == "" {
@@ -811,7 +813,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 				}
 				leader.Annotations[leaderworkerset.GroupRecreatePendingAnnotationKey] = time.Now().Format(time.RFC3339)
 				if err := r.Patch(ctx, &leader, patch); err != nil {
-					return false, ctrl.Result{}, err
+					return false, restartPolicyResult{}, err
 				}
 				r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupRestartBackoff, Update,
 					"Backing off recreation of group %s for %v (restart count %d)",
@@ -820,7 +822,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 					metrics.GroupRestartBackedOff(leaderWorkerSet.Namespace, leaderWorkerSet.Name)
 				}
 			}
-			return false, ctrl.Result{RequeueAfter: charge.requeueAfter}, nil
+			return false, restartPolicyResult{Result: ctrl.Result{RequeueAfter: charge.requeueAfter}}, nil
 		}
 	}
 	deletionOpt := metav1.DeletePropagationForeground
@@ -832,9 +834,9 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		// delete a same-name replacement on behalf of the previous group, and
 		// retain any charge just persisted so a concurrent restart is not under-counted.
 		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			return false, ctrl.Result{}, err
+			return false, restartPolicyResult{}, err
 		}
-		return true, ctrl.Result{}, nil
+		return true, restartPolicyResult{}, nil
 	}
 	failedPodName := pod.Name
 	if workerLoss != nil {
@@ -854,7 +856,7 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	if r.counted.first("recreation", leader.UID) {
 		metrics.GroupRecreated(leaderWorkerSet.Namespace, leaderWorkerSet.Name, metrics.GroupRecreateReasonPodRestart)
 	}
-	return true, ctrl.Result{}, nil
+	return true, restartPolicyResult{}, nil
 }
 
 func (r *PodReconciler) recordGroupFrozen(lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) {
@@ -2024,7 +2026,7 @@ func (r *PodReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return builder.TypedControllerManagedBy[podReconcileRequest](mgr).
 		Named("pod").
-		Watches(&corev1.Pod{}, podEventHandler()).
+		Watches(&corev1.Pod{}, r.podEventHandler()).
 		// A gated leader is admitted when the last pod of an old group in the
 		// same LeaderWorkerSet disappears or a new gated leader is created.
 		Watches(&corev1.Pod{}, handler.TypedFuncs[client.Object, podReconcileRequest]{
@@ -2080,7 +2082,7 @@ func (r *PodReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(reconcile.TypedFunc[podReconcileRequest](r.reconcilePod))
 }
 
-func podEventHandler() handler.TypedEventHandler[client.Object, podReconcileRequest] {
+func (r *PodReconciler) podEventHandler() handler.TypedEventHandler[client.Object, podReconcileRequest] {
 	enqueue := func(object client.Object, deleted bool, queue workqueue.TypedRateLimitingInterface[podReconcileRequest]) {
 		pod, ok := object.(*corev1.Pod)
 		if !ok || pod == nil {
@@ -2108,13 +2110,28 @@ func podEventHandler() handler.TypedEventHandler[client.Object, podReconcileRequ
 			enqueue(event.Object, false, queue)
 			enqueueLeader(event.Object, queue)
 		},
-		UpdateFunc: func(_ context.Context, event event.TypedUpdateEvent[client.Object], queue workqueue.TypedRateLimitingInterface[podReconcileRequest]) {
+		UpdateFunc: func(ctx context.Context, event event.TypedUpdateEvent[client.Object], queue workqueue.TypedRateLimitingInterface[podReconcileRequest]) {
 			enqueue(event.ObjectNew, false, queue)
 			oldPod, oldOK := event.ObjectOld.(*corev1.Pod)
 			newPod, newOK := event.ObjectNew.(*corev1.Pod)
-			if oldOK && newOK && oldPod != nil && newPod != nil &&
-				((oldPod.Status.Phase == corev1.PodPending) != (newPod.Status.Phase == corev1.PodPending) ||
-					podutils.PodUnschedulable(*oldPod) != podutils.PodUnschedulable(*newPod)) {
+			if !oldOK || !newOK || oldPod == nil || newPod == nil {
+				return
+			}
+			if podutils.LeaderPod(*newPod) && oldPod.UID == newPod.UID &&
+				oldPod.Annotations[leaderworkerset.GroupFreezeAnnotationKey] == "true" && newPod.Annotations[leaderworkerset.GroupFreezeAnnotationKey] != "true" {
+				workers, err := r.workerUIDMembers(ctx, newPod)
+				if err != nil {
+					ctrl.LoggerFrom(ctx).Error(err, "listing workers on unfreeze", "leader", klog.KObj(newPod))
+					return
+				}
+				for i := range workers {
+					if podutils.ContainerRestarted(workers[i]) || podutils.PodDeleted(workers[i]) {
+						enqueue(&workers[i], false, queue)
+					}
+				}
+			}
+			if (oldPod.Status.Phase == corev1.PodPending) != (newPod.Status.Phase == corev1.PodPending) ||
+				podutils.PodUnschedulable(*oldPod) != podutils.PodUnschedulable(*newPod) {
 				enqueueLeader(newPod, queue)
 			}
 		},
