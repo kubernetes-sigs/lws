@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -236,6 +237,23 @@ func TestUpdateConditionsReportsStalledRollout(t *testing.T) {
 	}
 	if c := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing)); c == nil || c.Status != metav1.ConditionTrue {
 		t.Errorf("Progressing after the stall = %#v, want True", c)
+	}
+}
+
+// A rollback of a stalled rollout emits Available only. Progressing is already
+// False, so it must drop the RolloutStalled reason and message.
+func TestStalledReasonIsClearedWhenAvailable(t *testing.T) {
+	lws := stalledRolloutLWS(1, 0)
+	setCondition(lws, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, RolloutStalled, "stalled"))
+	transition := metav1.NewTime(time.Now().Add(-time.Hour))
+	lws.Status.Conditions[0].LastTransitionTime = transition
+	if !setCondition(lws, makeCondition(leaderworkerset.LeaderWorkerSetAvailable, lws)) {
+		t.Fatal("setCondition() = false, want true")
+	}
+	want := makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
+	c := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing))
+	if c.Status != metav1.ConditionFalse || c.Reason != want.Reason || c.Message != want.Message || !c.LastTransitionTime.Equal(&transition) {
+		t.Errorf("Progressing = %#v, want False with the default reason and message and no transition", c)
 	}
 }
 

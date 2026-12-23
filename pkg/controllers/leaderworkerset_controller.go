@@ -118,9 +118,9 @@ const (
 	// GroupRestartBackoff indicates that group recreation is delayed by restart backoff.
 	GroupRestartBackoff = "GroupRestartBackoff"
 
-	// RolloutStalled is the Progressing=False reason for an Ordinal rolling
-	// update that cannot take another step: every group is Ready or has
-	// exhausted its restart budget, and the budget allows no further change.
+	// RolloutStalled is the Progressing=False reason for a rolling update that
+	// cannot take another step: every group is Ready or has exhausted its restart
+	// budget, and maxSurge and maxUnavailable allow no further change.
 	// DisaggregatedSet reports a stalled rollout with the same reason.
 	RolloutStalled = "RolloutStalled"
 
@@ -1183,15 +1183,13 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		nextBaseline = ptr.To(baseline)
 	}
 	var stalled string
-	stsMaxUnavailable, err := leaderStatefulSetMaxUnavailable(lws, targetReplicas, nextBaseline)
-	if err != nil {
-		return rollingUpdatePlan{}, err
-	}
-	settled, staleReady := rolloutSettled(states, partition, stsMaxUnavailable)
-	// At the user partition the rollout is unfinished only while a group at or
-	// above it still runs an older revision.
-	if rolloutActive && nextPartition == partition && targetReplicas == stsReplicas && settled && (partition > userPartition || staleReady) {
-		stalled = fmt.Sprintf("Rolling update cannot progress at partition %d: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable", partition)
+	if rolloutActive && nextPartition == partition && targetReplicas == stsReplicas {
+		settled, staleReady := rolloutSettled(states, partition, statefulSetMaxUnavailable(int32(maxSurge), int32(maxUnavailable), targetReplicas, nextBaseline))
+		// At the user partition the rollout is unfinished only while a group at
+		// or above it still runs an older revision.
+		if settled && (partition > userPartition || staleReady) {
+			stalled = fmt.Sprintf("Rolling update cannot progress at partition %d: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable", partition)
+		}
 	}
 	return rollingUpdatePlan{
 		partition: nextPartition,
@@ -2693,9 +2691,8 @@ func leaderMetadata(lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (m
 	return labels, annotations
 }
 
-// leaderStatefulSetMaxUnavailable returns how many leader Pods the StatefulSet
-// controller may have unavailable while it updates them: maxUnavailable plus
-// the slots above the rollout baseline.
+// leaderStatefulSetMaxUnavailable is statefulSetMaxUnavailable with the budgets
+// resolved from lws.
 func leaderStatefulSetMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, replicas int32, rolloutBaseline *int32) (int32, error) {
 	lwsReplicas := int(*lws.Spec.Replicas)
 	lwsMaxSurge, lwsMaxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, lwsReplicas)
@@ -2705,13 +2702,20 @@ func leaderStatefulSetMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, repli
 	if lwsMaxSurge > lwsReplicas {
 		lwsMaxSurge = lwsReplicas
 	}
-	extraSlots := int32(lwsMaxSurge)
+	return statefulSetMaxUnavailable(int32(lwsMaxSurge), int32(lwsMaxUnavailable), replicas, rolloutBaseline), nil
+}
+
+// statefulSetMaxUnavailable returns how many leader Pods the StatefulSet
+// controller may have unavailable while it updates them: maxUnavailable plus
+// the slots above the rollout baseline.
+func statefulSetMaxUnavailable(maxSurge, maxUnavailable, replicas int32, rolloutBaseline *int32) int32 {
+	extraSlots := maxSurge
 	if rolloutBaseline != nil {
 		extraSlots = max(extraSlots, replicas-*rolloutBaseline)
 	}
 	// resolveRollingUpdateBudget keeps the budget nonzero; this clamp still covers
-	// lws.Spec.Replicas=0, where the cap above can drop a nonzero maxSurge to 0.
-	return max(1, int32(lwsMaxUnavailable)+extraSlots), nil
+	// spec.replicas=0, where capping maxSurge at the replicas can drop it to 0.
+	return max(1, maxUnavailable+extraSlots)
 }
 
 // constructLeaderStatefulSetApplyConfigurationWithBaseline constructs the
@@ -2947,18 +2951,18 @@ func setCondition(lws *leaderworkerset.LeaderWorkerSet, newCondition metav1.Cond
 				}
 				shouldUpdate = true
 			}
-			// Recovery from InvalidTemplate: when Available becomes True (the
-			// operator rolled back to the running revision, or fixed a template
-			// at zero replicas), updateConditions emits Available only, so a
-			// Progressing=False left behind by recordInvalidTemplate would keep
-			// the stale failure reason and message forever. Reset both to the
+			// Recovery from InvalidTemplate or RolloutStalled: when Available
+			// becomes True (the operator rolled back to the running revision, or
+			// fixed a template at zero replicas), updateConditions emits Available
+			// only, so a Progressing=False left behind by the failure would keep
+			// the stale reason and message forever. Reset both to the
 			// defaults, matching the normal steady state (Progressing=False
 			// with the default text alongside Available=True).
 			if newCondition.Type == string(leaderworkerset.LeaderWorkerSetAvailable) &&
 				newCondition.Status == metav1.ConditionTrue &&
 				curCondition.Type == string(leaderworkerset.LeaderWorkerSetProgressing) &&
 				curCondition.Status == metav1.ConditionFalse &&
-				curCondition.Reason == InvalidTemplate {
+				(curCondition.Reason == InvalidTemplate || curCondition.Reason == RolloutStalled) {
 				defaults := makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
 				lws.Status.Conditions[i].Reason = defaults.Reason
 				lws.Status.Conditions[i].Message = defaults.Message
