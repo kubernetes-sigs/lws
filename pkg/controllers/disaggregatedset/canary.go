@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	disaggv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	"sigs.k8s.io/lws/pkg/metrics"
 	disaggutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 )
 
@@ -460,13 +461,20 @@ func (executor *RollingUpdateExecutor) applyCanaryRestoration(ctx context.Contex
 	if step.Kind == BootstrapSurgeStep {
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, state, step)
 		executor.Record.Eventf(ds, sliceEventRelated(roles, growing, draining), corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v while restoring the stable canary share for slice %d", roles, slice)
+		metrics.DisaggregatedSetRolloutRecoveryStep(ds.Namespace, ds.Name, metrics.RecoveryStepReasonBootstrapSurge)
 	}
+	zeroTargetRelease := executor.recordZeroTargetRelease(ctx, ds, slice, inputs.allRoleNames, draining, growing, state, step)
 	if err := executor.scaleRevision(ctx, ds, draining, inputs.allRoleNames, step.Past, scaleDown); err != nil {
 		return err
 	}
+	if zeroTargetRelease {
+		metrics.DisaggregatedSetRolloutRecoveryStep(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	}
 	if step.Kind == UnavailableFallbackStep {
-		roles := unavailableFallbackRoleNames(inputs.allRoleNames, state, step)
-		executor.Record.Eventf(ds, sliceEventRelated(roles, draining, growing), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable stable roles %v", draining.Revision, slice, roles)
+		if roles := unavailableFallbackRoleNames(inputs.allRoleNames, state, step); len(roles) > 0 {
+			executor.Record.Eventf(ds, sliceEventRelated(roles, draining, growing), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable stable roles %v", draining.Revision, slice, roles)
+			metrics.DisaggregatedSetRolloutRecoveryStep(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback)
+		}
 	}
 	return nil
 }

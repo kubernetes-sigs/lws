@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -57,6 +58,7 @@ import (
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	"sigs.k8s.io/lws/pkg/metrics"
 	"sigs.k8s.io/lws/pkg/replicagroups"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	"sigs.k8s.io/lws/test/wrappers"
@@ -1236,6 +1238,129 @@ func TestReconcileRevisionTransitionDoesNotUseTerminatingTargetReadiness(t *test
 	assertRevisionReplicas(t, fakeClient, "old", [2]int32{1, 1})
 }
 
+// TestReconcileRevisionTransitionCountsEachRolloutOnce checks that a stale cache,
+// which repeats the start and completion events, does not count a rollout twice.
+func TestReconcileRevisionTransitionCountsEachRolloutOnce(t *testing.T) {
+	ctx := context.Background()
+	createdAt := time.Now()
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 1}, [2]int{1, 1}, [2]int{})
+	desired := resolveDesiredReplicasByRole(ds, nil)
+	fakeClient := newTestClient(revisionLWSObjects("old", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, createdAt)...)
+	recorder := events.NewFakeRecorder(100)
+	executor := &RollingUpdateExecutor{LWSManager: newTestLWSManager(fakeClient), Record: recorder}
+	// The cache does not have the target LWS objects the first reconcile creates.
+	executor.LWSManager.reader = newTestClient(revisionLWSObjects("old", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, createdAt)...)
+	started := metrics.DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	completed := metrics.DisaggregatedSetSliceRolloutsCompletedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	startedBefore, completedBefore := testutil.ToFloat64(started), testutil.ToFloat64(completed)
+
+	_, _, err := reconcileTestTransition(ctx, executor, ds, "new", desired)
+	require.NoError(t, err)
+	_, _, err = reconcileTestTransition(ctx, executor, ds, "new", desired)
+	require.ErrorIs(t, err, errReplicaGroupsPending)
+	executor.LWSManager.reader = fakeClient
+	complete := false
+	for range 20 {
+		_, complete, err = reconcileTestTransition(ctx, executor, ds, "new", desired)
+		require.NoError(t, err)
+		if complete {
+			break
+		}
+		simulateAllReady(fakeClient)
+	}
+	require.True(t, complete)
+	// The old revision is listed until the controller deletes it, so the rollout completes again.
+	_, complete, err = reconcileTestTransition(ctx, executor, ds, "new", desired)
+	require.NoError(t, err)
+	require.True(t, complete)
+
+	seen := map[string]int{}
+	for len(recorder.Events) > 0 {
+		event := <-recorder.Events
+		for _, reason := range []string{EventReasonRollingUpdateStarted, EventReasonRollingUpdateCompleted} {
+			if strings.Contains(event, reason) {
+				seen[reason]++
+			}
+		}
+	}
+	assert.Equal(t, map[string]int{EventReasonRollingUpdateStarted: 2, EventReasonRollingUpdateCompleted: 2}, seen)
+	assert.Equal(t, 1.0, testutil.ToFloat64(started)-startedBefore, "rollouts started")
+	assert.Equal(t, 1.0, testutil.ToFloat64(completed)-completedBefore, "rollouts completed")
+}
+
+// TestSteadySliceCountsItsNextRollout checks that a start counted before the
+// slice went back to steady state does not hide the next rollout to that revision.
+func TestSteadySliceCountsItsNextRollout(t *testing.T) {
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 1}, [2]int{1, 1}, [2]int{})
+	desired := resolveDesiredReplicasByRole(ds, nil)
+	r := newTestReconciler(newTestClient(revisionLWSObjects("A", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, time.Now())...))
+	started := metrics.DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	startedBefore := testutil.ToFloat64(started)
+	// B's start was counted, its creation failed, and the spec went back to A.
+	require.True(t, r.LWSManager.counted.first(ds, 0, EventReasonRollingUpdateStarted, "B"))
+
+	_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "A", desired)
+	require.NoError(t, err)
+	_, _, err = r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, "B", desired)
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, testutil.ToFloat64(started)-startedBefore, "rollouts started")
+}
+
+// TestRetargetedSliceCountsEachTarget checks that a rolling slice counts a start
+// for every change of target, also back to a target it was rolling to before.
+func TestRetargetedSliceCountsEachTarget(t *testing.T) {
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 1}, [2]int{1, 1}, [2]int{})
+	desired := resolveDesiredReplicasByRole(ds, nil)
+	createdAt := time.Now()
+	objects := revisionLWSObjects("A", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, createdAt)
+	objects = append(objects, revisionLWSObjects("B", [2]int32{}, [2]int32{}, [2]int32{1, 1}, createdAt.Add(time.Hour))...)
+	r := newTestReconciler(newTestClient(objects...))
+	started := metrics.DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	startedBefore := testutil.ToFloat64(started)
+	// A was rolling to B when C's start was counted; C's creation failed.
+	require.True(t, r.LWSManager.counted.first(ds, 0, EventReasonRollingUpdateStarted, "C"))
+
+	for i, target := range []string{"B", "B", "C"} {
+		_, _, err := r.reconcileSlice(t.Context(), r.createRollingUpdateExecutor(), ds, 0, target, desired)
+		require.NoError(t, err)
+		assert.Equal(t, []float64{1, 1, 2}[i], testutil.ToFloat64(started)-startedBefore, "rollouts started after reconcile %d", i)
+	}
+}
+
+// TestRollbackCountsAsRollout checks that a rollback to a revision that still
+// has its LWS objects, which records no start event, counts a start and a
+// completion.
+func TestRollbackCountsAsRollout(t *testing.T) {
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 1}, [2]int{1, 1}, [2]int{})
+	desired := resolveDesiredReplicasByRole(ds, nil)
+	fakeClient := newTestClient(revisionLWSObjects("A", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, time.Now())...)
+	executor := newTestExecutor(fakeClient)
+	started := metrics.DisaggregatedSetSliceRolloutsStartedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	completed := metrics.DisaggregatedSetSliceRolloutsCompletedTotal.WithLabelValues(ds.Namespace, ds.Name)
+	startedBefore, completedBefore := testutil.ToFloat64(started), testutil.ToFloat64(completed)
+
+	// The first reconcile creates B's LWS objects, the second starts to grow them.
+	for range 2 {
+		_, _, err := reconcileTestTransition(t.Context(), executor, ds, "B", desired)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1.0, testutil.ToFloat64(started)-startedBefore, "rollouts started before the rollback")
+	complete := false
+	for range 20 {
+		var err error
+		_, complete, err = reconcileTestTransition(t.Context(), executor, ds, "A", desired)
+		require.NoError(t, err)
+		if complete {
+			break
+		}
+		simulateAllReady(fakeClient)
+	}
+	require.True(t, complete)
+	assertRevisionReplicas(t, fakeClient, "B", [2]int32{})
+	assert.Equal(t, 2.0, testutil.ToFloat64(started)-startedBefore, "rollouts started")
+	assert.Equal(t, 1.0, testutil.ToFloat64(completed)-completedBefore, "rollouts completed")
+}
+
 func TestOrderedRevisionCandidatesPreferUnreadyThenNewest(t *testing.T) {
 	createdAt := time.Now()
 	oldestUnready := disaggregatedsetutils.RevisionRoles{Revision: "A", Roles: map[string]*leaderworkersetv1.LeaderWorkerSet{
@@ -1336,6 +1461,8 @@ func TestReconcileExistingRolloutBootstrapsThenWaitsForReadiness(t *testing.T) {
 	// Both roles retain positive floors. An unready old Prefill occupies
 	// the slot that would otherwise let its target start without bootstrap.
 	ds := newTwoRoleTestDisaggregatedSet([2]int32{2, 5}, [2]int{}, [2]int{1, 1})
+	surges := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonBootstrapSurge)
+	surgesBefore := testutil.ToFloat64(surges)
 	result, complete := reconcileExistingForTest(t, executor, ds, "hashC")
 	assert.False(t, complete)
 	assert.Equal(t, time.Second, result.RequeueAfter)
@@ -1363,6 +1490,7 @@ func TestReconcileExistingRolloutBootstrapsThenWaitsForReadiness(t *testing.T) {
 		assert.Contains(t, event, "Waiting to retire an old revision for slice 0:")
 		assert.Empty(t, executor.stalledMessages, "a starting group is a wait, not a stall")
 	}
+	assert.Equal(t, 1.0, testutil.ToFloat64(surges)-surgesBefore, "recovery steps BootstrapSurge")
 }
 
 func TestReconcileExistingRolloutBootstrapsPastOccupiedSurge(t *testing.T) {
@@ -1383,6 +1511,8 @@ func TestReconcileExistingRolloutBootstrapsPastOccupiedSurge(t *testing.T) {
 
 func TestReconcileExistingRolloutReleasesCapacityForUnschedulableBootstrap(t *testing.T) {
 	fakeClient, executor, ds, recorder := newOccupiedSurgeRollout()
+	fallbacks := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback)
+	fallbacksBefore := testutil.ToFloat64(fallbacks)
 
 	// No ordinary step exists, so the first reconcile creates C's bootstrap
 	// Prefill. B remains complete while that Pod gets a chance to schedule.
@@ -1431,6 +1561,72 @@ func TestReconcileExistingRolloutReleasesCapacityForUnschedulableBootstrap(t *te
 	assert.Contains(t, eventsSeen, EventReasonAvailabilityFallback)
 	assert.Contains(t, eventsSeen, testRolePrefill)
 	assert.Contains(t, eventsSeen, "while retiring revision hashB for slice 0")
+	assert.Equal(t, 1.0, testutil.ToFloat64(fallbacks)-fallbacksBefore, "recovery steps AvailabilityFallback")
+}
+
+// TestCanaryRestorationCountsRecoverySteps checks that a canary restoration
+// counts its bootstrap surge and its availability fallback.
+func TestCanaryRestorationCountsRecoverySteps(t *testing.T) {
+	desired := [2]int32{1, 4}
+	ds := newTwoRoleTestDisaggregatedSet(desired, [2]int{1, 1}, [2]int{})
+	setCanaryPercent(ds, 0)
+	objects := revisionLWSObjects("stable", [2]int32{1, 1}, [2]int32{0, 1}, desired, time.Unix(0, 0))
+	objects = append(objects, revisionLWSObjects("previous", [2]int32{1, 3}, [2]int32{1, 3}, desired, time.Unix(1, 0))...)
+	objects = append(objects, revisionLWSObjects("current", [2]int32{1, 1}, [2]int32{1, 1}, desired, time.Unix(2, 0))...)
+	pod := podWithSchedulingCondition(corev1.PodPending, corev1.ConditionFalse, corev1.PodReasonUnschedulable, metav1.Now())
+	pod.Name, pod.Namespace = "restoring-prefill", testNamespace
+	pod.Labels = map[string]string{leaderworkersetv1.SetNameLabelKey: "test-0-stable-prefill"}
+	fakeClient := newTestClient(append(objects, pod)...)
+	executor := newTestExecutor(fakeClient)
+	surges := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonBootstrapSurge)
+	fallbacks := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback)
+	surgesBefore, fallbacksBefore := testutil.ToFloat64(surges), testutil.ToFloat64(fallbacks)
+
+	// The first reconcile grows stable Decode past its surge. Once the scheduler
+	// has rejected stable Prefill for the grace period, the second retires the
+	// current revision; the third has no step left.
+	for _, persistent := range []bool{false, true, true} {
+		if persistent {
+			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			pod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod - time.Second))
+			require.NoError(t, fakeClient.Status().Update(t.Context(), pod))
+		}
+		reconcileExistingForTest(t, executor, ds, "current")
+	}
+	assertRevisionReplicas(t, fakeClient, "stable", [2]int32{1, 2})
+	assertRevisionReplicas(t, fakeClient, "current", [2]int32{})
+	assert.Equal(t, 1.0, testutil.ToFloat64(surges)-surgesBefore, "recovery steps BootstrapSurge")
+	assert.Equal(t, 1.0, testutil.ToFloat64(fallbacks)-fallbacksBefore, "recovery steps AvailabilityFallback")
+}
+
+// TestCanaryRestorationCountsZeroTargetRelease checks that a canary restoration
+// that releases only a zero-target role of an older canary records and counts a
+// ZeroTargetRelease, not an AvailabilityFallback without roles. Demand moved from
+// Prefill to Decode during the canary, and stable Decode cannot be scheduled.
+func TestCanaryRestorationCountsZeroTargetRelease(t *testing.T) {
+	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 1}, [2]int{})
+	setCanaryPercent(ds, 0)
+	allowCanaryScaling(ds)
+	initial := [2]int32{1, 0}
+	objects := revisionLWSObjects("stable", [2]int32{0, 1}, [2]int32{}, initial, time.Unix(0, 0))
+	objects = append(objects, revisionLWSObjects("previous", [2]int32{1, 0}, [2]int32{1, 0}, initial, time.Unix(1, 0))...)
+	objects = append(objects, revisionLWSObjects("current", [2]int32{}, [2]int32{}, initial, time.Unix(2, 0))...)
+	fakeClient := newTestClient(objects...)
+	markTargetRoleUnschedulable(t, fakeClient, "test-0-stable-decode")
+	executor := newTestExecutor(fakeClient)
+	releases := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	fallbacks := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonAvailabilityFallback)
+	releasesBefore, fallbacksBefore := testutil.ToFloat64(releases), testutil.ToFloat64(fallbacks)
+
+	reconcileExistingForTest(t, executor, ds, "current")
+
+	assertRevisionReplicas(t, fakeClient, "previous", [2]int32{})
+	emitted := drainZeroTargetEvents(executor.Record.(*events.FakeRecorder))
+	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
+	assert.Contains(t, emitted, "[prefill]")
+	assert.NotContains(t, emitted, EventReasonAvailabilityFallback)
+	assert.Equal(t, 1.0, testutil.ToFloat64(releases)-releasesBefore, "recovery steps ZeroTargetRelease")
+	assert.Equal(t, 0.0, testutil.ToFloat64(fallbacks)-fallbacksBefore, "recovery steps AvailabilityFallback")
 }
 
 func TestPodIsPersistentlyUnschedulable(t *testing.T) {
@@ -5615,17 +5811,14 @@ func drainZeroTargetEvents(recorder *events.FakeRecorder) string {
 
 // markTargetRoleUnschedulable creates a persistently unschedulable Pending Pod
 // for a target-role LWS so targetUnschedulableRoles reports the role after the
-// grace period. A child selects one sub-role.
-func markTargetRoleUnschedulable(t *testing.T, c client.Client, lwsName, child string) {
+// grace period.
+func markTargetRoleUnschedulable(t *testing.T, c client.Client, lwsName string) {
 	t.Helper()
 	pod := podWithSchedulingCondition(corev1.PodPending, corev1.ConditionFalse,
 		corev1.PodReasonUnschedulable, metav1.NewTime(time.Now().Add(-unschedulablePodGracePeriod-time.Second)))
 	pod.Name = lwsName + "-unschedulable"
 	pod.Namespace = testNamespace
 	pod.Labels = map[string]string{leaderworkersetv1.SetNameLabelKey: lwsName}
-	if child != "" {
-		pod.Labels[disaggregatedsetv1.SubRoleLabelKey] = child
-	}
 	require.NoError(t, c.Create(context.Background(), pod))
 }
 
@@ -5701,6 +5894,8 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	executor := newTestExecutor(fakeClient)
 	recorder := executor.Record.(*events.FakeRecorder)
 	ds := newTwoRoleTestDisaggregatedSet([2]int32{0, 2}, [2]int{1, 0}, [2]int{0, 1})
+	releases := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	releasesBefore := testutil.ToFloat64(releases)
 
 	_, complete := reconcileExistingForTest(t, executor, ds, "new")
 	require.False(t, complete)
@@ -5709,13 +5904,14 @@ func TestZeroTargetOrdinaryRoleRollout(t *testing.T) {
 	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease,
 		"the first step bootstraps the peer without releasing the zero-target role")
 
-	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]))
 	_, complete = reconcileExistingForTest(t, executor, ds, "new")
 	require.False(t, complete)
 	assertRevisionReplicas(t, fakeClient, "old", [2]int32{})
 	emitted := drainZeroTargetEvents(recorder)
 	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
 	assert.Contains(t, emitted, testRoleNames()[0])
+	assert.Equal(t, 1.0, testutil.ToFloat64(releases)-releasesBefore, "recovery steps ZeroTargetRelease")
 
 	for tick := 0; tick < 12 && !complete; tick++ {
 		simulateAllReady(fakeClient)
@@ -5743,7 +5939,7 @@ func TestZeroTargetReleaseAtFloorOfOne(t *testing.T) {
 	}
 	assert.NotContains(t, drainZeroTargetEvents(recorder), EventReasonZeroTargetRelease)
 
-	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]), "")
+	markTargetRoleUnschedulable(t, fakeClient, fmt.Sprintf("test-0-new-%s", testRoleNames()[1]))
 	reconcileExistingForTest(t, executor, ds, "new")
 	assertRevisionReplicas(t, fakeClient, "old", [2]int32{0, 0})
 	assertRevisionReplicas(t, fakeClient, "new", [2]int32{0, 1})
@@ -5810,7 +6006,9 @@ func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
 		makeRoleSpec("w", 0, corev1.PodSpec{}, intstr.FromInt(1), intstr.FromInt(0)),
 		makeRoleSpec("y", 2, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1)),
 	)
-	markTargetRoleUnschedulable(t, fakeClient, "test-0-new-y", "")
+	markTargetRoleUnschedulable(t, fakeClient, "test-0-new-y")
+	releases := metrics.DisaggregatedSetRolloutRecoveryStepsTotal.WithLabelValues(ds.Namespace, ds.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	releasesBefore := testutil.ToFloat64(releases)
 
 	old, target, err := executor.LWSManager.GetRevisionRolesList(t.Context(), ds, 0, "new")
 	require.NoError(t, err)
@@ -5821,6 +6019,7 @@ func TestZeroTargetReleaseEventSurvivesPartialDrain(t *testing.T) {
 	emitted := drainZeroTargetEvents(recorder)
 	assert.Contains(t, emitted, EventReasonZeroTargetRelease)
 	assert.Contains(t, emitted, "[x w]")
+	assert.Equal(t, 0.0, testutil.ToFloat64(releases)-releasesBefore, "recovery steps ZeroTargetRelease after a failed drain")
 }
 
 func TestPendingReplacementIsReportedWithoutDraining(t *testing.T) {
