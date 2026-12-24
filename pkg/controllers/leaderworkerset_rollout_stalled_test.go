@@ -240,20 +240,25 @@ func TestUpdateConditionsReportsStalledRollout(t *testing.T) {
 	}
 }
 
-// A rollback of a stalled rollout emits Available only. Progressing is already
-// False, so it must drop the RolloutStalled reason and message.
-func TestStalledReasonIsClearedWhenAvailable(t *testing.T) {
-	lws := stalledRolloutLWS(1, 0)
-	setCondition(lws, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, RolloutStalled, "stalled"))
-	transition := metav1.NewTime(time.Now().Add(-time.Hour))
-	lws.Status.Conditions[0].LastTransitionTime = transition
-	if !setCondition(lws, makeCondition(leaderworkerset.LeaderWorkerSetAvailable, lws)) {
-		t.Fatal("setCondition() = false, want true")
-	}
-	want := makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
-	c := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing))
-	if c.Status != metav1.ConditionFalse || c.Reason != want.Reason || c.Message != want.Message || !c.LastTransitionTime.Equal(&transition) {
-		t.Errorf("Progressing = %#v, want False with the default reason and message and no transition", c)
+// A rollback of a stalled rollout, or a scale-down that removes the exhausted
+// group, emits Available only. Progressing is already False, so it must drop the
+// failure reason and message.
+func TestFailureReasonIsClearedWhenAvailable(t *testing.T) {
+	for _, reason := range []string{RolloutStalled, "ReplicaRestartBudgetExceeded"} {
+		t.Run(reason, func(t *testing.T) {
+			lws := stalledRolloutLWS(1, 0)
+			setCondition(lws, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, reason, "failed"))
+			transition := metav1.NewTime(time.Now().Add(-time.Hour))
+			lws.Status.Conditions[0].LastTransitionTime = transition
+			if !setCondition(lws, makeCondition(leaderworkerset.LeaderWorkerSetAvailable, lws)) {
+				t.Fatal("setCondition() = false, want true")
+			}
+			want := makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
+			c := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing))
+			if c.Status != metav1.ConditionFalse || c.Reason != want.Reason || c.Message != want.Message || !c.LastTransitionTime.Equal(&transition) {
+				t.Errorf("Progressing = %#v, want False with the default reason and message and no transition", c)
+			}
+		})
 	}
 }
 

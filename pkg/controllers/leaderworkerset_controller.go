@@ -2955,18 +2955,18 @@ func setCondition(lws *leaderworkerset.LeaderWorkerSet, newCondition metav1.Cond
 				}
 				shouldUpdate = true
 			}
-			// Recovery from InvalidTemplate or RolloutStalled: when Available
-			// becomes True (the operator rolled back to the running revision, or
-			// fixed a template at zero replicas), updateConditions emits Available
-			// only, so a Progressing=False left behind by the failure would keep
-			// the stale reason and message forever. Reset both to the
-			// defaults, matching the normal steady state (Progressing=False
-			// with the default text alongside Available=True).
+			// Recovery from a failure: when Available becomes True (the operator
+			// rolled back to the running revision, fixed a template at zero
+			// replicas, or scaled down past an exhausted group), updateConditions
+			// emits Available only, so a Progressing=False left behind by the
+			// failure would keep the stale reason and message forever. Reset both
+			// to the defaults, matching the normal steady state
+			// (Progressing=False with the default text alongside Available=True).
 			if newCondition.Type == string(leaderworkerset.LeaderWorkerSetAvailable) &&
 				newCondition.Status == metav1.ConditionTrue &&
 				curCondition.Type == string(leaderworkerset.LeaderWorkerSetProgressing) &&
 				curCondition.Status == metav1.ConditionFalse &&
-				(curCondition.Reason == InvalidTemplate || curCondition.Reason == RolloutStalled) {
+				slices.Contains([]string{InvalidTemplate, RolloutStalled, "ReplicaRestartBudgetExceeded"}, curCondition.Reason) {
 				defaults := makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
 				lws.Status.Conditions[i].Reason = defaults.Reason
 				lws.Status.Conditions[i].Message = defaults.Message
