@@ -118,6 +118,12 @@ const (
 	// GroupRestartBackoff indicates that group recreation is delayed by restart backoff.
 	GroupRestartBackoff = "GroupRestartBackoff"
 
+	// RolloutStalled is the Progressing=False reason for a rolling update that
+	// cannot take another step: every group is Ready or has exhausted its restart
+	// budget, and maxSurge and maxUnavailable allow no further change.
+	// DisaggregatedSet reports a stalled rollout with the same reason.
+	RolloutStalled = "RolloutStalled"
+
 	// GroupFrozen indicates that group recreation was skipped because the group
 	// is frozen for inspection.
 	GroupFrozen = "GroupFrozen"
@@ -280,7 +286,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// replicas is the target of the rollout, which includes the surge
 			// replicas, so a scheduling error during a rollout keeps them.
 			scaleDown = func() error { return r.scaleDownLeaderStatefulSet(ctx, leaderSts, replicas, partition) }
-			updateStatus = func() (bool, error) { return r.updateStatus(ctx, lws, targetRevisionKey) }
+			updateStatus = func() (bool, error) { return r.updateStatus(ctx, lws, targetRevisionKey, plan.stalled) }
 		}
 		return r.handleWorkloadSchedulingError(ctx, err, scaleDown, updateStatus)
 	}
@@ -349,7 +355,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	updateDone, err := r.updateStatus(ctx, lws, revisionutils.GetRevisionKey(revision))
+	updateDone, err := r.updateStatus(ctx, lws, revisionutils.GetRevisionKey(revision), plan.stalled)
 	if err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
@@ -726,6 +732,9 @@ type rollingUpdatePlan struct {
 	baseline *int32
 	floor    int32
 	requeue  bool
+	// stalled explains an active rollout that this plan holds in place and
+	// that nothing but a spec change or an intervention can move again.
+	stalled string
 }
 
 func parseNonNegativeInt32(raw string) (int32, error) {
@@ -1177,12 +1186,49 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 	if rolloutActive && (rolloutBaselineActive(states, nextPartition, userPartition, lwsReplicas) || targetReplicas > rawTarget) {
 		nextBaseline = ptr.To(baseline)
 	}
+	var stalled string
+	if rolloutActive && nextPartition == partition && targetReplicas == stsReplicas {
+		settled, staleReady := rolloutSettled(states, partition, statefulSetMaxUnavailable(int32(maxSurge), int32(maxUnavailable), targetReplicas, nextBaseline))
+		// At the user partition the rollout is unfinished only while a group at
+		// or above it still runs an older revision.
+		if settled && (partition > userPartition || staleReady) {
+			stalled = fmt.Sprintf("Rolling update cannot progress at partition %d: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable", partition)
+		}
+	}
 	return rollingUpdatePlan{
 		partition: nextPartition,
 		replicas:  targetReplicas,
 		baseline:  nextBaseline,
 		floor:     floor,
+		stalled:   stalled,
 	}, nil
+}
+
+// rolloutSettled reports whether no group of a rollout can still change on
+// its own, so a plan that holds it in place would hold it on every later pass
+// too. Every group must be Ready or have exhausted its restart budget. A group
+// that is starting or terminating can unblock the rollout, and so can a
+// degraded group on an older revision at or above the partition, which the
+// pod controller tears down. A Ready group at or above the partition that
+// still runs an older revision waits for the StatefulSet controller, which
+// replaces it only while fewer than stsMaxUnavailable leaders are unavailable.
+// staleReady reports whether such a group exists.
+func rolloutSettled(states []replicaState, partition, stsMaxUnavailable int32) (settled, staleReady bool) {
+	var degraded int32
+	for idx, state := range states {
+		switch {
+		case state.degraded:
+			if int32(idx) >= partition && state.staleRevision {
+				return false, staleReady
+			}
+			degraded++
+		case !state.ready:
+			return false, staleReady
+		case int32(idx) >= partition && !state.updated:
+			staleReady = true
+		}
+	}
+	return !staleReady || degraded >= stsMaxUnavailable, staleReady
 }
 
 func (r *LeaderWorkerSetReconciler) applyLeaderStatefulSet(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, partition, replicas int32, rolloutBaseline *int32, revisionKey string) error {
@@ -1392,8 +1438,9 @@ func (r *LeaderWorkerSetReconciler) dryRunWorkerTemplate(ctx context.Context, lw
 
 // updates the condition of the leaderworkerset to either Progressing or Available.
 // leaderReplicas is the replica count of the leader StatefulSet, which exceeds
-// spec.replicas while a rolling update surges.
-func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, leaderReplicas int) (bool, bool, error) {
+// spec.replicas while a rolling update surges. stalled is the rollout plan's
+// explanation of a rolling update that cannot progress, or empty.
+func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, leaderReplicas int, stalled string) (bool, bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	podSelector := client.MatchingLabels(map[string]string{
 		leaderworkerset.SetNameLabelKey:     lws.Name,
@@ -1513,7 +1560,13 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 	// A missing or unready non-degraded group can still make progress, even
 	// though Degraded remains true for the exhausted group.
 	progressing := rolloutInProgress || readyNonDegradedCount+desiredDegradedGroupCount < int(*lws.Spec.Replicas)
-	if rolloutInProgress {
+	if rolloutInProgress && stalled != "" {
+		// The rollout is unfinished, but it does not progress.
+		conditions = append(conditions,
+			makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, RolloutStalled, stalled),
+			makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws),
+		)
+	} else if rolloutInProgress {
 		// upgradeInProgress is true when the upgrade replicas is smaller than the expected
 		// number of total replicas not including the burst replicas
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws))
@@ -1553,7 +1606,8 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 }
 
 // Updates status and condition of LeaderWorkerSet and returns whether or not an update actually occurred.
-func (r *LeaderWorkerSetReconciler) updateStatus(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (bool, error) {
+// stalled is passed to updateConditions.
+func (r *LeaderWorkerSetReconciler) updateStatus(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, stalled string) (bool, error) {
 	updateStatus := false
 	log := ctrl.LoggerFrom(ctx)
 
@@ -1584,7 +1638,7 @@ func (r *LeaderWorkerSetReconciler) updateStatus(ctx context.Context, lws *leade
 	updateStatus = updateStatus || selectorUpdated
 
 	// check if an update is needed
-	updateConditions, updateDone, err := r.updateConditions(ctx, lws, revisionKey, int(ptr.Deref(sts.Spec.Replicas, 1)))
+	updateConditions, updateDone, err := r.updateConditions(ctx, lws, revisionKey, int(ptr.Deref(sts.Spec.Replicas, 1)), stalled)
 	if err != nil {
 		return false, err
 	}
@@ -1628,6 +1682,9 @@ type replicaState struct {
 	// degraded indicates that the group exhausted its restart budget. It is
 	// never ready, and stays that way until someone intervenes.
 	degraded bool
+	// staleRevision marks a degraded group whose leader runs an older revision.
+	// The pod controller tears it down once the partition reaches it.
+	staleRevision bool
 }
 
 func podGroupSize(pod *corev1.Pod, defaultSize int32) int {
@@ -1764,8 +1821,9 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		// for it.
 		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
 			states[idx] = replicaState{
-				degraded: true,
-				updated:  leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+				degraded:      true,
+				updated:       leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+				staleRevision: revisionutils.GetRevisionKey(leaderPod) != revisionKey,
 			}
 			continue
 		}
@@ -2637,6 +2695,33 @@ func leaderMetadata(lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (m
 	return labels, annotations
 }
 
+// leaderStatefulSetMaxUnavailable is statefulSetMaxUnavailable with the budgets
+// resolved from lws.
+func leaderStatefulSetMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, replicas int32, rolloutBaseline *int32) (int32, error) {
+	lwsReplicas := int(*lws.Spec.Replicas)
+	lwsMaxSurge, lwsMaxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, lwsReplicas)
+	if err != nil {
+		return 0, err
+	}
+	if lwsMaxSurge > lwsReplicas {
+		lwsMaxSurge = lwsReplicas
+	}
+	return statefulSetMaxUnavailable(int32(lwsMaxSurge), int32(lwsMaxUnavailable), replicas, rolloutBaseline), nil
+}
+
+// statefulSetMaxUnavailable returns how many leader Pods the StatefulSet
+// controller may have unavailable while it updates them: maxUnavailable plus
+// the slots above the rollout baseline.
+func statefulSetMaxUnavailable(maxSurge, maxUnavailable, replicas int32, rolloutBaseline *int32) int32 {
+	extraSlots := maxSurge
+	if rolloutBaseline != nil {
+		extraSlots = max(extraSlots, replicas-*rolloutBaseline)
+	}
+	// resolveRollingUpdateBudget keeps the budget nonzero; this clamp still covers
+	// spec.replicas=0, where capping maxSurge at the replicas can drop it to 0.
+	return max(1, maxUnavailable+extraSlots)
+}
+
 // constructLeaderStatefulSetApplyConfigurationWithBaseline constructs the
 // applied configuration for the leader StatefulSet. A non-nil rolloutBaseline
 // marks an active rollout: it is recorded in rolloutBaselineAnnotationKey, and
@@ -2647,23 +2732,9 @@ func constructLeaderStatefulSetApplyConfigurationWithBaseline(lws *leaderworkers
 		return nil, err
 	}
 
-	lwsReplicas := int(*lws.Spec.Replicas)
-	lwsMaxSurge, lwsMaxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, lwsReplicas)
+	stsMaxUnavailableInt, err := leaderStatefulSetMaxUnavailable(lws, replicas, rolloutBaseline)
 	if err != nil {
 		return nil, err
-	}
-	if lwsMaxSurge > lwsReplicas {
-		lwsMaxSurge = lwsReplicas
-	}
-	extraSlots := int32(lwsMaxSurge)
-	if rolloutBaseline != nil {
-		extraSlots = max(extraSlots, replicas-*rolloutBaseline)
-	}
-	stsMaxUnavailableInt := int32(lwsMaxUnavailable) + extraSlots
-	// resolveRollingUpdateBudget keeps the budget nonzero; this clamp still covers
-	// lws.Spec.Replicas=0, where the cap above can drop a nonzero maxSurge to 0.
-	if stsMaxUnavailableInt < 1 {
-		stsMaxUnavailableInt = 1
 	}
 	stsMaxUnavailable := intstr.FromInt32(stsMaxUnavailableInt)
 
@@ -2772,7 +2843,7 @@ type conditionEvent struct {
 
 // conditionEvents returns the events to record after conditions changed from
 // previous. The primary condition is reported as before, as a warning when it
-// says that groups cannot be scheduled. During a rolling update the primary
+// says that groups cannot be scheduled or that a rollout stalled. During a rolling update the primary
 // condition is UpdateInProgress, so a Progressing condition that starts
 // reporting unschedulable groups, or a different number of them, gets a warning
 // of its own, and the primary condition is repeated only if it changed too.
@@ -2781,12 +2852,12 @@ func conditionEvents(previous, conditions []metav1.Condition, degraded bool) []c
 	if degraded {
 		primary = conditions[len(conditions)-1]
 	}
-	if primary.Reason == GroupUnschedulable {
+	if warningReason(primary.Reason) {
 		return []conditionEvent{{condition: primary, eventType: corev1.EventTypeWarning}}
 	}
 	var warnings []conditionEvent
 	for _, condition := range conditions {
-		if condition.Reason == GroupUnschedulable && conditionChanged(previous, condition) {
+		if warningReason(condition.Reason) && conditionChanged(previous, condition) {
 			warnings = append(warnings, conditionEvent{condition: condition, eventType: corev1.EventTypeWarning})
 		}
 	}
@@ -2794,6 +2865,10 @@ func conditionEvents(previous, conditions []metav1.Condition, degraded bool) []c
 		return warnings
 	}
 	return append([]conditionEvent{{condition: primary, eventType: corev1.EventTypeNormal}}, warnings...)
+}
+
+func warningReason(reason string) bool {
+	return reason == GroupUnschedulable || reason == RolloutStalled
 }
 
 // conditionChanged reports whether the condition differs from the one of its
@@ -2880,18 +2955,18 @@ func setCondition(lws *leaderworkerset.LeaderWorkerSet, newCondition metav1.Cond
 				}
 				shouldUpdate = true
 			}
-			// Recovery from InvalidTemplate: when Available becomes True (the
-			// operator rolled back to the running revision, or fixed a template
-			// at zero replicas), updateConditions emits Available only, so a
-			// Progressing=False left behind by recordInvalidTemplate would keep
-			// the stale failure reason and message forever. Reset both to the
-			// defaults, matching the normal steady state (Progressing=False
-			// with the default text alongside Available=True).
+			// Recovery from a failure: when Available becomes True (the operator
+			// rolled back to the running revision, fixed a template at zero
+			// replicas, or scaled down past an exhausted group), updateConditions
+			// emits Available only, so a Progressing=False left behind by the
+			// failure would keep the stale reason and message forever. Reset both
+			// to the defaults, matching the normal steady state
+			// (Progressing=False with the default text alongside Available=True).
 			if newCondition.Type == string(leaderworkerset.LeaderWorkerSetAvailable) &&
 				newCondition.Status == metav1.ConditionTrue &&
 				curCondition.Type == string(leaderworkerset.LeaderWorkerSetProgressing) &&
 				curCondition.Status == metav1.ConditionFalse &&
-				curCondition.Reason == InvalidTemplate {
+				slices.Contains([]string{InvalidTemplate, RolloutStalled, "ReplicaRestartBudgetExceeded"}, curCondition.Reason) {
 				defaults := makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
 				lws.Status.Conditions[i].Reason = defaults.Reason
 				lws.Status.Conditions[i].Message = defaults.Message

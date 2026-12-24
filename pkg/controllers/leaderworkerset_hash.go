@@ -505,6 +505,30 @@ func leaderDeploymentMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, rollou
 	return maxUnavailable, nil
 }
 
+// deploymentBudgetExhausted reports whether the Deployment controller has
+// observed the current spec and has no rolling update step left while old
+// leaders remain: maxSurge allows no new leader, and every available leader is
+// needed for maxUnavailable. It reads the budgets from the Deployment because
+// they include the rollout baseline.
+func deploymentBudgetExhausted(deploy *appsv1.Deployment) (bool, error) {
+	status := deploy.Status
+	if status.ObservedGeneration < deploy.Generation || status.UpdatedReplicas >= status.Replicas {
+		return false, nil
+	}
+	var config *leaderworkerset.RollingUpdateConfiguration
+	if rollingUpdate := deploy.Spec.Strategy.RollingUpdate; rollingUpdate != nil && rollingUpdate.MaxSurge != nil && rollingUpdate.MaxUnavailable != nil {
+		config = &leaderworkerset.RollingUpdateConfiguration{MaxSurge: *rollingUpdate.MaxSurge, MaxUnavailable: *rollingUpdate.MaxUnavailable}
+	}
+	replicas := ptr.Deref(deploy.Spec.Replicas, 1)
+	maxSurge, maxUnavailable, err := resolveRollingUpdateBudget(config, int(replicas))
+	if err != nil {
+		return false, err
+	}
+	canSurge := status.UpdatedReplicas < replicas && status.Replicas < replicas+int32(maxSurge)
+	canRetire := status.ReadyReplicas > replicas-int32(maxUnavailable)
+	return !canSurge && !canRetire, nil
+}
+
 // updateStatusHash computes LWS status and conditions from the leader Deployment and
 // its leader pods. Because leader pod readiness includes the group-ready gate, the
 // Deployment's readyReplicas already counts fully ready groups. Retained budget-exhausted
@@ -536,6 +560,7 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	deployRevision := revisionutils.GetRevisionKey(deploy)
 	degradedGroupCount := 0
 	degradedReadyCount := int32(0)
+	staleDegraded := false
 	currentRevisionPodCount := 0
 	oldRevisionPodCount := 0
 	terminatingOldRevisionPodCount := 0
@@ -566,6 +591,7 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		}
 		if pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
 			degradedGroupCount++
+			staleDegraded = staleDegraded || revisionutils.GetRevisionKey(pod) != revisionKey
 			if pod.DeletionTimestamp == nil && podutils.IsPodReady(pod) {
 				degradedReadyCount++
 			}
@@ -619,16 +645,26 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		readyNonDegradedCount == lwsReplicas &&
 		deploy.Status.UpdatedReplicas == lwsReplicas
 	targetReplicas := max(int(lwsReplicas), int(deploy.Status.Replicas))
-	progressing := (updateInProgress && !degraded) || int(readyNonDegradedCount)+degradedGroupCount < targetReplicas
+	settled := int(readyNonDegradedCount)+degradedGroupCount >= targetReplicas
+	stalled := false
+	if updateInProgress && degraded && settled && !staleDegraded && deployRevision == revisionKey {
+		exhausted, err := deploymentBudgetExhausted(deploy)
+		if err != nil {
+			return false, err
+		}
+		stalled = exhausted
+	}
 	if updateInProgress {
 		if degraded {
 			conditions = append(conditions, makeFalseCondition(leaderworkerset.LeaderWorkerSetAvailable, lws, "ReplicaRestartBudgetExceeded", "Not all replicas are ready"))
 		}
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws))
-		if progressing {
-			conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws))
+		if stalled {
+			// Degraded reports the exhausted budget. Progressing reports that
+			// the rollout it blocks cannot finish, as for Ordinal groups.
+			conditions = append(conditions, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, RolloutStalled, "Rolling update cannot progress: every group is Ready or has exhausted its restart budget, and no step fits maxSurge and maxUnavailable"))
 		} else {
-			conditions = append(conditions, makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, "ReplicaRestartBudgetExceeded", "Automatic recovery is stopped for one or more replicas"))
+			conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws))
 		}
 	} else if available {
 		conditions = append(conditions, makeCondition(leaderworkerset.LeaderWorkerSetAvailable, lws))
@@ -638,7 +674,7 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 			makeFalseCondition(leaderworkerset.LeaderWorkerSetProgressing, lws, "ReplicaRestartBudgetExceeded", "Automatic recovery is stopped for one or more replicas"),
 			makeFalseCondition(leaderworkerset.LeaderWorkerSetUpdateInProgress, lws, "ReplicaRestartBudgetExceeded", "No rolling update is in progress"),
 		)
-		if progressing {
+		if !settled {
 			conditions[len(conditions)-2] = makeCondition(leaderworkerset.LeaderWorkerSetProgressing, lws)
 		}
 	} else {

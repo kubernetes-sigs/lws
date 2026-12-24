@@ -1237,66 +1237,107 @@ func TestUpdateStatusHashScaleUp(t *testing.T) {
 	}
 }
 
+// An exhausted group blocks a Hash rollout only when the Deployment observed the
+// revision and has no maxSurge or maxUnavailable left to replace an old leader.
 func TestUpdateStatusHashDegradedRolloutHalted(t *testing.T) {
 	ctx := context.Background()
-	lws := lwsStatusHashLWS(2)
-	lws.Generation = 2
-	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       lws.Name,
-			Namespace:  lws.Namespace,
-			Generation: 2,
-			Labels: map[string]string{
-				leaderworkerset.RevisionKey: "rev-2",
-			},
+	cases := map[string]struct {
+		maxSurge, maxUnavailable int32
+		status                   appsv1.DeploymentStatus
+		deployRevision           string
+		degradedRevision         string
+		wantStalled              bool
+	}{
+		"the exhausted surge group holds the only surge slot": {
+			maxSurge: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1}, wantStalled: true,
 		},
-		Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](2)},
-		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 2,
-			Replicas:           3,
-			ReadyReplicas:      2,
-			UpdatedReplicas:    1,
+		"the exhausted group uses the only unavailable slot": {
+			maxUnavailable: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, ReadyReplicas: 1, UpdatedReplicas: 1}, wantStalled: true,
 		},
-	}
-	exhaustedSurgeLeader := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sample-exhausted-surge",
-			Namespace: lws.Namespace,
-			Labels: map[string]string{
-				leaderworkerset.SetNameLabelKey:     lws.Name,
-				leaderworkerset.WorkerIndexLabelKey: "0",
-				leaderworkerset.GroupIndexLabelKey:  "hash-surge",
-				leaderworkerset.RevisionKey:         "rev-2",
-			},
-			Annotations: map[string]string{
-				leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey: "true",
-			},
+		"maxSurge has room": {
+			maxSurge: 2, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
+		},
+		"maxUnavailable has room": {
+			maxSurge: 1, maxUnavailable: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
+		},
+		"another group is starting": {
+			maxSurge: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 1, UpdatedReplicas: 1},
+		},
+		"the Deployment has not observed the revision": {
+			maxSurge: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1},
+		},
+		"the Deployment still carries the previous revision": {
+			maxSurge: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1}, deployRevision: "rev-1",
+		},
+		"the exhausted group runs the old revision": {
+			maxSurge: 1, status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 2, UpdatedReplicas: 1}, degradedRevision: "rev-1",
 		},
 	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			lws := lwsStatusHashLWS(2)
+			lws.Generation = 2
+			deployRevision, degradedRevision := "rev-2", "rev-2"
+			if tc.deployRevision != "" {
+				deployRevision = tc.deployRevision
+			}
+			if tc.degradedRevision != "" {
+				degradedRevision = tc.degradedRevision
+			}
+			deploy := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: lws.Name, Namespace: lws.Namespace, Generation: 2,
+					Labels: map[string]string{leaderworkerset.RevisionKey: deployRevision},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To[int32](2),
+					Strategy: appsv1.DeploymentStrategy{RollingUpdate: &appsv1.RollingUpdateDeployment{
+						MaxSurge: ptr.To(intstr.FromInt32(tc.maxSurge)), MaxUnavailable: ptr.To(intstr.FromInt32(tc.maxUnavailable)),
+					}},
+				},
+				Status: tc.status,
+			}
+			exhausted := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: "test-sample-exhausted", Namespace: lws.Namespace,
+				Labels: map[string]string{
+					leaderworkerset.SetNameLabelKey:     lws.Name,
+					leaderworkerset.WorkerIndexLabelKey: "0",
+					leaderworkerset.GroupIndexLabelKey:  "hash-exhausted",
+					leaderworkerset.RevisionKey:         degradedRevision,
+				},
+				Annotations: map[string]string{leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey: "true"},
+			}}
 
-	reconciler, k8sClient := lwsStatusNewReconciler(t, lws, deploy, exhaustedSurgeLeader)
-	available, err := reconciler.updateStatusHash(ctx, lws, "rev-2", false)
-	if err != nil {
-		t.Fatalf("updateStatusHash() unexpected error: %v", err)
-	}
-	if available {
-		t.Fatal("updateStatusHash() = true, want false when degraded during rollout")
-	}
-
-	var updated leaderworkerset.LeaderWorkerSet
-	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
-		t.Fatal(err)
-	}
-	wantConditions := map[string]metav1.ConditionStatus{
-		string(leaderworkerset.LeaderWorkerSetAvailable):        metav1.ConditionFalse,
-		string(leaderworkerset.LeaderWorkerSetProgressing):      metav1.ConditionFalse,
-		string(leaderworkerset.LeaderWorkerSetUpdateInProgress): metav1.ConditionTrue,
-		string(leaderworkerset.LeaderWorkerSetDegraded):         metav1.ConditionTrue,
-	}
-	for _, cond := range updated.Status.Conditions {
-		if want, ok := wantConditions[cond.Type]; ok && cond.Status != want {
-			t.Errorf("condition %s = %s, want %s", cond.Type, cond.Status, want)
-		}
+			reconciler, k8sClient := lwsStatusNewReconciler(t, lws, deploy, exhausted)
+			available, err := reconciler.updateStatusHash(ctx, lws, "rev-2", false)
+			if err != nil {
+				t.Fatalf("updateStatusHash() unexpected error: %v", err)
+			}
+			if available {
+				t.Fatal("updateStatusHash() = true, want false when degraded during rollout")
+			}
+			var updated leaderworkerset.LeaderWorkerSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), &updated); err != nil {
+				t.Fatal(err)
+			}
+			wantProgressing, wantReason := metav1.ConditionTrue, GroupsProgressing
+			if tc.wantStalled {
+				wantProgressing, wantReason = metav1.ConditionFalse, RolloutStalled
+			}
+			for conditionType, want := range map[leaderworkerset.LeaderWorkerSetConditionType]metav1.ConditionStatus{
+				leaderworkerset.LeaderWorkerSetAvailable:        metav1.ConditionFalse,
+				leaderworkerset.LeaderWorkerSetProgressing:      wantProgressing,
+				leaderworkerset.LeaderWorkerSetUpdateInProgress: metav1.ConditionTrue,
+				leaderworkerset.LeaderWorkerSetDegraded:         metav1.ConditionTrue,
+			} {
+				if c := apimeta.FindStatusCondition(updated.Status.Conditions, string(conditionType)); c == nil || c.Status != want {
+					t.Errorf("%s = %#v, want %s", conditionType, c, want)
+				}
+			}
+			if c := apimeta.FindStatusCondition(updated.Status.Conditions, string(leaderworkerset.LeaderWorkerSetProgressing)); c != nil && c.Reason != wantReason {
+				t.Errorf("Progressing reason = %s, want %s", c.Reason, wantReason)
+			}
+		})
 	}
 }
 
