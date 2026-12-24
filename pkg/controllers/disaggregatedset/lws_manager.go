@@ -56,6 +56,76 @@ type LeaderWorkerSetManager struct {
 	scaleMu          sync.Mutex
 	scaleWindows     map[types.UID]subRoleScaleWindow
 	observeReadiness func(context.Context, []*leaderworkersetv1.LeaderWorkerSet) (rolloutReadiness, error)
+	counted          countedRollouts
+}
+
+// countedRolloutEvent identifies a rollout event that was counted for a slice.
+type countedRolloutEvent struct {
+	uid      types.UID
+	reason   string
+	revision string
+}
+
+// countedRollouts remembers the last rollout event counted for each rolling
+// slice: a reconcile on a stale cache repeats the event, the count must not.
+// A slice has no entry at steady state.
+type countedRollouts struct {
+	mu   sync.Mutex
+	sets map[types.NamespacedName]map[int]countedRolloutEvent
+}
+
+// first reports whether the event differs from the last one counted for the
+// slice, and records it.
+func (c *countedRollouts) first(ds *disaggregatedsetv1.DisaggregatedSet, slice int, reason, revision string) bool {
+	set, event := client.ObjectKeyFromObject(ds), countedRolloutEvent{uid: ds.UID, reason: reason, revision: revision}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sets[set][slice] == event {
+		return false
+	}
+	if c.sets == nil {
+		c.sets = make(map[types.NamespacedName]map[int]countedRolloutEvent)
+	}
+	if c.sets[set] == nil {
+		c.sets[set] = make(map[int]countedRolloutEvent)
+	}
+	c.sets[set][slice] = event
+	return true
+}
+
+// retarget reports whether the last event counted for the slice was for
+// another revision, and records a start of revision if so.
+func (c *countedRollouts) retarget(ds *disaggregatedsetv1.DisaggregatedSet, slice int, revision string) bool {
+	set := client.ObjectKeyFromObject(ds)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	slices := c.sets[set]
+	last, found := slices[slice]
+	if !found || last.uid != ds.UID || last.revision == revision {
+		return false
+	}
+	slices[slice] = countedRolloutEvent{uid: ds.UID, reason: EventReasonRollingUpdateStarted, revision: revision}
+	return true
+}
+
+// forget drops the slice's entry, so that its next rollout counts even when
+// it repeats the last counted event.
+func (c *countedRollouts) forget(set types.NamespacedName, slice int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slices := c.sets[set]; slices != nil {
+		delete(slices, slice)
+		if len(slices) == 0 {
+			delete(c.sets, set)
+		}
+	}
+}
+
+// forgetSet drops every entry of a deleted DisaggregatedSet.
+func (c *countedRollouts) forgetSet(set types.NamespacedName) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.sets, set)
 }
 
 func NewLeaderWorkerSetManager(c client.Client) *LeaderWorkerSetManager {

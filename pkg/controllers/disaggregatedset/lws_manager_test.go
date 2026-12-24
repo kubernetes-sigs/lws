@@ -51,6 +51,7 @@ import (
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	"sigs.k8s.io/lws/pkg/metrics"
 	"sigs.k8s.io/lws/pkg/replicagroups"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	"sigs.k8s.io/lws/pkg/webhooks"
@@ -815,6 +816,20 @@ func TestDisaggregatedSetDeletingClearsPerSetCaches(t *testing.T) {
 			o.initialized[types.UID("other-child-uid")] = otherKey
 			r.LWSManager.pending = o
 
+			// Populate the counted rollout events.
+			other := ds.DeepCopy()
+			other.Name = otherKey.Name
+			require.True(t, r.LWSManager.counted.first(ds, 0, EventReasonRollingUpdateStarted, "B"))
+			require.True(t, r.LWSManager.counted.first(other, 0, EventReasonRollingUpdateStarted, "B"))
+
+			// Populate the metric series.
+			metrics.InitDisaggregatedSet(key.Namespace, key.Name)
+			metrics.InitDisaggregatedSet(otherKey.Namespace, otherKey.Name)
+			t.Cleanup(func() {
+				metrics.ClearDisaggregatedSet(key.Namespace, key.Name)
+				metrics.ClearDisaggregatedSet(otherKey.Namespace, otherKey.Name)
+			})
+
 			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 			require.NoError(t, err)
 			require.Equal(t, ctrl.Result{}, res)
@@ -835,8 +850,61 @@ func TestDisaggregatedSetDeletingClearsPerSetCaches(t *testing.T) {
 			require.Len(t, o.initialized, 1, "pending initialized must be cleared for target DisaggregatedSet")
 			require.Contains(t, o.initialized, types.UID("other-child-uid"))
 			o.mu.Unlock()
+
+			require.NotContains(t, r.LWSManager.counted.sets, key, "counted rollout events must be cleared for target DisaggregatedSet")
+			require.Contains(t, r.LWSManager.counted.sets, otherKey, "other DisaggregatedSet counted rollout events must be preserved")
+
+			// DeleteLabelValues reports whether the series existed.
+			require.False(t, metrics.DisaggregatedSetSliceRolloutsStartedTotal.DeleteLabelValues(key.Namespace, key.Name), "metric series must be cleared for target DisaggregatedSet")
+			require.True(t, metrics.DisaggregatedSetSliceRolloutsStartedTotal.DeleteLabelValues(otherKey.Namespace, otherKey.Name), "other DisaggregatedSet metric series must be preserved")
 		})
 	}
+}
+
+func TestCountedRolloutsSkipOnlyRepeats(t *testing.T) {
+	var counted countedRollouts
+	ds := testManagerDS("test")
+	set := client.ObjectKeyFromObject(ds)
+	for i, step := range []struct {
+		uid      types.UID
+		slice    int
+		reason   string
+		revision string
+		want     bool
+	}{
+		{"uid", 0, EventReasonRollingUpdateStarted, "B", true},
+		{"uid", 0, EventReasonRollingUpdateStarted, "B", false},
+		{"uid", 1, EventReasonRollingUpdateStarted, "B", true},
+		{"uid", 0, EventReasonRollingUpdateCompleted, "B", true},
+		{"uid", 0, EventReasonRollingUpdateCompleted, "B", false},
+		// Rolling back to A and forward to B again counts B again.
+		{"uid", 0, EventReasonRollingUpdateStarted, "A", true},
+		{"uid", 0, EventReasonRollingUpdateCompleted, "A", true},
+		{"uid", 0, EventReasonRollingUpdateStarted, "B", true},
+		// A DisaggregatedSet recreated with the same name repeats nothing.
+		{"new-uid", 0, EventReasonRollingUpdateStarted, "B", true},
+		{"new-uid", 0, EventReasonRollingUpdateStarted, "B", false},
+	} {
+		ds.UID = step.uid
+		assert.Equal(t, step.want, counted.first(ds, step.slice, step.reason, step.revision), "step %d", i)
+	}
+
+	counted.forget(set, 0)
+	assert.True(t, counted.first(ds, 0, EventReasonRollingUpdateStarted, "B"), "a forgotten slice counts a repeat")
+	counted.forget(set, 0)
+	counted.forget(set, 1)
+	assert.Empty(t, counted.sets, "a set without entries is dropped")
+}
+
+func TestRetargetNeedsACountedEvent(t *testing.T) {
+	var counted countedRollouts
+	ds := testManagerDS("test")
+	ds.UID = ""
+	assert.False(t, counted.retarget(ds, 0, "B"), "nothing was counted for the set")
+	require.True(t, counted.first(ds, 0, EventReasonRollingUpdateStarted, "A"))
+	assert.False(t, counted.retarget(ds, 1, "B"), "nothing was counted for slice 1")
+	assert.True(t, counted.retarget(ds, 0, "B"))
+	assert.False(t, counted.retarget(ds, 0, "B"), "a repeated start is not counted")
 }
 
 func TestCleanupDrainedLWSRetainsAtMostOneMarker(t *testing.T) {
@@ -1168,6 +1236,22 @@ func TestRemovedSliceRetriesStaleDeletion(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}))
 		})
 	}
+}
+
+func TestRemovedSliceForgetsItsCountedEvent(t *testing.T) {
+	ds := newTestDisaggregatedSet()
+	lws := revisionLWS("old", testRolePrefill, 2, 2, time.Time{}, 2)
+	lws.Labels[disaggregatedsetv1.SliceLabelKey] = "1"
+	r := newTestReconciler(newTestClient(ds, lws))
+	for slice := range 2 {
+		require.True(t, r.LWSManager.counted.first(ds, slice, EventReasonRollingUpdateStarted, "new"))
+	}
+
+	require.NoError(t, r.cleanupRemovedSlices(t.Context(), ds, []*leaderworkersetv1.LeaderWorkerSet{lws}, 1))
+
+	counted := r.LWSManager.counted.sets[client.ObjectKeyFromObject(ds)]
+	assert.Len(t, counted, 1, "the removed slice keeps its counted event")
+	assert.Contains(t, counted, 0)
 }
 
 func TestConditionalWritesDistinguishStaleObjectsFromOtherErrors(t *testing.T) {

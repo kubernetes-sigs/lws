@@ -1800,7 +1800,7 @@ func TestPodEventHandlerKeepsDeletedPodIdentity(t *testing.T) {
 	)
 	defer queue.ShutDown()
 
-	handler := podEventHandler()
+	handler := (&PodReconciler{}).podEventHandler()
 	handler.Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: oldPod}, queue)
 	handler.Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: replacementPod}, queue)
 	oldPod.Labels[leaderworkerset.SetNameLabelKey] = "mutated-after-enqueue"

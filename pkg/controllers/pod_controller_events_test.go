@@ -1542,6 +1542,51 @@ func TestPodCtrlControllerOwnerReference(t *testing.T) {
 	})
 }
 
+func TestUnfreezeEnqueuesOnlyFailedGroupWorkers(t *testing.T) {
+	leader := workerUIDLeader()
+	failed := workerUIDPod(leader, workerUIDOld)
+	failed.Status.ContainerStatuses = []corev1.ContainerStatus{{RestartCount: 1}}
+	healthy := workerUIDPod(leader, "healthy")
+	healthy.Name += "-healthy"
+	stale := failed.DeepCopy()
+	stale.Name += "-stale"
+	stale.OwnerReferences[0].UID = "previous-leader"
+	r := workerUIDReconciler(t, nil, leader, failed, healthy, stale)
+	counter := &workerUIDListCounter{Client: r.Client}
+	r.Client = counter
+	for _, tc := range []struct {
+		name, before, after string
+		unfreeze            bool
+	}{
+		{"ordinary update", "", "", false},
+		{"freeze", "", "true", false},
+		{"still frozen", "true", "true", false},
+		{"removed", "true", "", true},
+		{"explicit false", "true", "false", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, current := leader.DeepCopy(), leader.DeepCopy()
+			old.Annotations[leaderworkerset.GroupFreezeAnnotationKey] = tc.before
+			delete(current.Annotations, leaderworkerset.GroupFreezeAnnotationKey)
+			if tc.after != "" {
+				current.Annotations[leaderworkerset.GroupFreezeAnnotationKey] = tc.after
+			}
+			queue := podCtrlNewQueue(t)
+			counter.lists = 0
+			r.podEventHandler().Update(t.Context(), event.TypedUpdateEvent[client.Object]{ObjectOld: old, ObjectNew: current}, queue)
+			want := []podReconcileRequest{podReconcileRequestForPod(current, false)}
+			wantLists := 0
+			if tc.unfreeze {
+				want = append(want, podReconcileRequestForPod(failed, false))
+				wantLists = 1
+			}
+			if diff := cmp.Diff(want, podCtrlDrainQueue(t, queue)); diff != "" || counter.lists != wantLists {
+				t.Fatalf("worker lists = %d, want %d; requests (-want,+got):\n%s", counter.lists, wantLists, diff)
+			}
+		})
+	}
+}
+
 func TestPodCtrlPodEventHandlerEnqueuesLivePods(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name:      "test-lws-0",
@@ -1575,7 +1620,7 @@ func TestPodCtrlPodEventHandlerEnqueuesLivePods(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			queue := podCtrlNewQueue(t)
-			tc.emit(podEventHandler(), queue)
+			tc.emit((&PodReconciler{}).podEventHandler(), queue)
 			if diff := cmp.Diff(want, podCtrlDrainQueue(t, queue)); diff != "" {
 				t.Errorf("unexpected requests (-want,+got):\n%s", diff)
 			}
@@ -1596,7 +1641,7 @@ func TestPodCtrlPodEventHandlerIgnoresNonPods(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			queue := podCtrlNewQueue(t)
-			handler := podEventHandler()
+			handler := (&PodReconciler{}).podEventHandler()
 			handler.Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: tc.object}, queue)
 			handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectNew: tc.object}, queue)
 			handler.Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: tc.object}, queue)
