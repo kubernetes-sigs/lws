@@ -216,6 +216,19 @@ runtimeConfig:
   scheduling.k8s.io/v1beta1: true
 ```
 
+To use [topology constraints](../concepts/leaderworkerset/gang-scheduling/#topology-constraints)
+(`schedulingConstraints.topology`), also enable the
+`TopologyAwareWorkloadScheduling` feature gate on the same three components.
+It is alpha and disabled by default in Kubernetes 1.37. Keep it consistent
+across components, as with `GenericWorkload`. In a Kind cluster
+configuration, add it next to `GenericWorkload`:
+
+```yaml
+featureGates:
+  GenericWorkload: true
+  TopologyAwareWorkloadScheduling: true
+```
+
 ### Configure LeaderWorkerSet
 
 Enable the LWS `WorkloadAwareScheduling` feature gate and select the native
@@ -255,7 +268,7 @@ kubectl api-resources --api-group=scheduling.k8s.io | grep -E 'workloads|podgrou
 ```
 
 The output must include `workloads` and `podgroups` at version `v1beta1`.
-Then follow the [native gang scheduling quickstart](../examples/leaderworkerset/gang-scheduling/).
+Then follow the [native gang scheduling quickstart](../examples/leaderworkerset/gang-scheduling/#gang-scheduling-was).
 
 > **Operational notes:**
 > - When `gangSchedulingManagement.schedulerProvider` is set to `kubernetes`, `lws-controller-manager` indexes and watches `scheduling.k8s.io/v1beta1` `Workload` and `PodGroup` at startup and exits if those APIs are not served (for example, if `GenericWorkload` or the `scheduling.k8s.io/v1beta1` runtime config is disabled), even for `LeaderWorkerSet` objects that do not set `spec.scheduling`. Remove the `gangSchedulingManagement` block before disabling the upstream Kubernetes APIs.

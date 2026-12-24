@@ -51,6 +51,7 @@ import (
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
+	"sigs.k8s.io/lws/pkg/metrics"
 	"sigs.k8s.io/lws/pkg/replicagroups"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	"sigs.k8s.io/lws/pkg/webhooks"
@@ -560,13 +561,7 @@ func testManagerDSWithRole(name string) (*disaggregatedsetv1.DisaggregatedSet, *
 // ownerRefFor builds the controller OwnerReference this package's own
 // LeaderWorkerSetManager.Create sets, so fixtures match real objects.
 func ownerRefFor(ds *disaggregatedsetv1.DisaggregatedSet) metav1.OwnerReference {
-	return metav1.OwnerReference{
-		APIVersion: disaggregatedsetv1.GroupVersion.String(),
-		Kind:       "DisaggregatedSet",
-		Name:       ds.Name,
-		UID:        ds.UID,
-		Controller: ptr.To(true),
-	}
+	return *metav1.NewControllerRef(ds, disaggregatedsetv1.GroupVersion.WithKind("DisaggregatedSet"))
 }
 
 // buildOwnedManagerTestLWS is buildManagerTestLWS plus a controller
@@ -821,6 +816,20 @@ func TestDisaggregatedSetDeletingClearsPerSetCaches(t *testing.T) {
 			o.initialized[types.UID("other-child-uid")] = otherKey
 			r.LWSManager.pending = o
 
+			// Populate the counted rollout events.
+			other := ds.DeepCopy()
+			other.Name = otherKey.Name
+			require.True(t, r.LWSManager.counted.first(ds, 0, EventReasonRollingUpdateStarted, "B"))
+			require.True(t, r.LWSManager.counted.first(other, 0, EventReasonRollingUpdateStarted, "B"))
+
+			// Populate the metric series.
+			metrics.InitDisaggregatedSet(key.Namespace, key.Name)
+			metrics.InitDisaggregatedSet(otherKey.Namespace, otherKey.Name)
+			t.Cleanup(func() {
+				metrics.ClearDisaggregatedSet(key.Namespace, key.Name)
+				metrics.ClearDisaggregatedSet(otherKey.Namespace, otherKey.Name)
+			})
+
 			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 			require.NoError(t, err)
 			require.Equal(t, ctrl.Result{}, res)
@@ -841,8 +850,61 @@ func TestDisaggregatedSetDeletingClearsPerSetCaches(t *testing.T) {
 			require.Len(t, o.initialized, 1, "pending initialized must be cleared for target DisaggregatedSet")
 			require.Contains(t, o.initialized, types.UID("other-child-uid"))
 			o.mu.Unlock()
+
+			require.NotContains(t, r.LWSManager.counted.sets, key, "counted rollout events must be cleared for target DisaggregatedSet")
+			require.Contains(t, r.LWSManager.counted.sets, otherKey, "other DisaggregatedSet counted rollout events must be preserved")
+
+			// DeleteLabelValues reports whether the series existed.
+			require.False(t, metrics.DisaggregatedSetSliceRolloutsStartedTotal.DeleteLabelValues(key.Namespace, key.Name), "metric series must be cleared for target DisaggregatedSet")
+			require.True(t, metrics.DisaggregatedSetSliceRolloutsStartedTotal.DeleteLabelValues(otherKey.Namespace, otherKey.Name), "other DisaggregatedSet metric series must be preserved")
 		})
 	}
+}
+
+func TestCountedRolloutsSkipOnlyRepeats(t *testing.T) {
+	var counted countedRollouts
+	ds := testManagerDS("test")
+	set := client.ObjectKeyFromObject(ds)
+	for i, step := range []struct {
+		uid      types.UID
+		slice    int
+		reason   string
+		revision string
+		want     bool
+	}{
+		{"uid", 0, EventReasonRollingUpdateStarted, "B", true},
+		{"uid", 0, EventReasonRollingUpdateStarted, "B", false},
+		{"uid", 1, EventReasonRollingUpdateStarted, "B", true},
+		{"uid", 0, EventReasonRollingUpdateCompleted, "B", true},
+		{"uid", 0, EventReasonRollingUpdateCompleted, "B", false},
+		// Rolling back to A and forward to B again counts B again.
+		{"uid", 0, EventReasonRollingUpdateStarted, "A", true},
+		{"uid", 0, EventReasonRollingUpdateCompleted, "A", true},
+		{"uid", 0, EventReasonRollingUpdateStarted, "B", true},
+		// A DisaggregatedSet recreated with the same name repeats nothing.
+		{"new-uid", 0, EventReasonRollingUpdateStarted, "B", true},
+		{"new-uid", 0, EventReasonRollingUpdateStarted, "B", false},
+	} {
+		ds.UID = step.uid
+		assert.Equal(t, step.want, counted.first(ds, step.slice, step.reason, step.revision), "step %d", i)
+	}
+
+	counted.forget(set, 0)
+	assert.True(t, counted.first(ds, 0, EventReasonRollingUpdateStarted, "B"), "a forgotten slice counts a repeat")
+	counted.forget(set, 0)
+	counted.forget(set, 1)
+	assert.Empty(t, counted.sets, "a set without entries is dropped")
+}
+
+func TestRetargetNeedsACountedEvent(t *testing.T) {
+	var counted countedRollouts
+	ds := testManagerDS("test")
+	ds.UID = ""
+	assert.False(t, counted.retarget(ds, 0, "B"), "nothing was counted for the set")
+	require.True(t, counted.first(ds, 0, EventReasonRollingUpdateStarted, "A"))
+	assert.False(t, counted.retarget(ds, 1, "B"), "nothing was counted for slice 1")
+	assert.True(t, counted.retarget(ds, 0, "B"))
+	assert.False(t, counted.retarget(ds, 0, "B"), "a repeated start is not counted")
 }
 
 func TestCleanupDrainedLWSRetainsAtMostOneMarker(t *testing.T) {
@@ -1174,6 +1236,22 @@ func TestRemovedSliceRetriesStaleDeletion(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}))
 		})
 	}
+}
+
+func TestRemovedSliceForgetsItsCountedEvent(t *testing.T) {
+	ds := newTestDisaggregatedSet()
+	lws := revisionLWS("old", testRolePrefill, 2, 2, time.Time{}, 2)
+	lws.Labels[disaggregatedsetv1.SliceLabelKey] = "1"
+	r := newTestReconciler(newTestClient(ds, lws))
+	for slice := range 2 {
+		require.True(t, r.LWSManager.counted.first(ds, slice, EventReasonRollingUpdateStarted, "new"))
+	}
+
+	require.NoError(t, r.cleanupRemovedSlices(t.Context(), ds, []*leaderworkersetv1.LeaderWorkerSet{lws}, 1))
+
+	counted := r.LWSManager.counted.sets[client.ObjectKeyFromObject(ds)]
+	assert.Len(t, counted, 1, "the removed slice keeps its counted event")
+	assert.Contains(t, counted, 0)
 }
 
 func TestConditionalWritesDistinguishStaleObjectsFromOtherErrors(t *testing.T) {
@@ -2181,7 +2259,7 @@ func TestScalerSeedsShareOneLazyObservation(t *testing.T) {
 func TestScalerSeedDistinguishesBootstrapFromDrainedCapacity(t *testing.T) {
 	for _, identity := range []leaderworkersetv1.GroupIdentityType{leaderworkersetv1.GroupIdentityOrdinal, leaderworkersetv1.GroupIdentityHash} {
 		for _, children := range []bool{false, true} {
-			for _, stage := range []string{"created", "takeover", "policy write", "rejected growth", "grown then zero", "zero intent", "old empty", "running old", "other slice", "unmarked zero"} {
+			for _, stage := range []string{"created", "takeover", "policy write", "rejected growth", "grown then zero", "zero intent", "old empty", "running old", "other slice", "removed slice", "unmarked zero"} {
 				t.Run(fmt.Sprintf("%s/children=%t/%s", identity, children, stage), func(t *testing.T) {
 					ds, role := testManagerDSWithRole("bootstrap")
 					role.Spec.GroupIdentity = identity
@@ -2235,15 +2313,20 @@ func TestScalerSeedDistinguishesBootstrapFromDrainedCapacity(t *testing.T) {
 						}
 						require.NoError(t, base.Update(t.Context(), current))
 						want, wantA, wantB = 0, 0, 0
-					case "running old", "other slice":
+					case "running old", "other slice", "removed slice":
 						old := current.DeepCopy()
 						old.Name, old.UID, old.ResourceVersion = "old", "old-uid", ""
 						old.Labels[disaggregatedsetv1.RevisionLabelKey] = "old"
 						old.Spec.Replicas = ptr.To[int32](2)
-						if stage == "other slice" {
+						switch stage {
+						case "other slice":
+							ds.Spec.Slices = ptr.To[int32](2)
 							old.Labels[disaggregatedsetv1.SliceLabelKey] = "1"
 							want, wantA, wantB = 6, 2, 4
-						} else {
+						case "removed slice":
+							// Slice 1 is beyond spec.slices and is being deleted.
+							old.Labels[disaggregatedsetv1.SliceLabelKey] = "1"
+						default:
 							want, wantA, wantB = 2, 1, 1
 						}
 						require.NoError(t, base.Create(t.Context(), old))
@@ -2264,6 +2347,100 @@ func TestScalerSeedDistinguishesBootstrapFromDrainedCapacity(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMixedSubRoleSeedPreservesRunningCapacity(t *testing.T) {
+	for _, external := range []string{"api", "interactive"} {
+		t.Run(external, func(t *testing.T) {
+			role := makeRoleSpec(testRolePrefill, 8, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1))
+			ds := newTestDisaggregatedSet(role)
+			ds.Spec.Slices = ptr.To[int32](1)
+			ds.Annotations = map[string]string{disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion}
+			revision := disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds)
+			retained := sliceRevisionLWS(0, revision, testRolePrefill, 8, 8, time.Time{}, 8)
+			c := newTestClient(ds, retained)
+			ds.Spec.Roles[0].SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+				{Name: "batch", Replicas: ptr.To[int32](2)},
+				{Name: external, Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
+			}
+			require.NoError(t, c.Update(t.Context(), ds))
+			r := NewDisaggregatedSetReconciler(c, c.Scheme(), events.NewFakeRecorder(100))
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, err)
+			key := childRoleKey(testRolePrefill, external)
+			scaler := &disaggregatedsetv1.DisaggregatedSetRoleScaler{}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: ds.Namespace, Name: ScalerName(ds.Name, key)}, scaler))
+			var stored disaggregatedsetv1.DisaggregatedSet
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(ds), &stored))
+			require.EqualValues(t, 6, scaler.Spec.Replicas)
+			require.Len(t, stored.Status.RoleStatuses, 1)
+			require.EqualValues(t, 8, ptr.Deref(stored.Status.RoleStatuses[0].DesiredReplicas, -1))
+
+			scaler.Spec.Replicas = 0
+			require.NoError(t, c.Update(t.Context(), scaler))
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+			require.NoError(t, err)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(scaler), scaler))
+			require.Zero(t, scaler.Spec.Replicas, "do not reseed a target set by the autoscaler")
+		})
+	}
+}
+
+func TestMixedSubRoleSeedAcrossRevisions(t *testing.T) {
+	role := makeRoleSpec(testRolePrefill, 8, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1))
+	role.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+		{Name: "batch", Replicas: ptr.To[int32](2)},
+		{Name: "interactive", Scaling: &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}},
+	}
+	ds := newTestDisaggregatedSet(role)
+	ds.Spec.Slices = ptr.To[int32](1)
+	unnamed := revisionLWS("old", role.Name, 2, 2, time.Time{}, 2)
+	setSubRoleJSON(unnamed, subRoleReplicasAnnotation, map[string]int{"": 2})
+	ordinary := revisionLWS("previous", role.Name, 3, 3, time.Time{}, 3)
+	assigned := revisionLWS("current", role.Name, 3, 3, time.Time{}, 3)
+	setSubRoleJSON(assigned, subRoleReplicasAnnotation, map[string]int{"batch": 1, "interactive": 2})
+	for _, tc := range []struct {
+		name    string
+		objects []client.Object
+		want    int32
+	}{
+		{"fresh role", nil, 1},
+		{"static target consumes all capacity", []client.Object{unnamed}, 0},
+		{"reserve static once across revisions", []client.Object{unnamed, ordinary, assigned}, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &DisaggregatedSetReconciler{LWSManager: NewLeaderWorkerSetManager(newTestClient(tc.objects...))}
+			got, err := r.seedForRole(t.Context(), ds, "current")(childRoleKey(role.Name, "interactive"))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestScalerSeedIgnoresRemovedSlices(t *testing.T) {
+	// One edit shrinks slices 2 -> 1 and flips the role Static -> External
+	// (External requires slices: 1). The removed slice is still terminating
+	// under foreground deletion when the new scaler is seeded.
+	role := makeRoleSpec(testRolePrefill, 4, corev1.PodSpec{}, intstr.FromInt(0), intstr.FromInt(1))
+	role.Scaling = &disaggregatedsetv1.RoleScaling{Mode: disaggregatedsetv1.RoleScalingExternal}
+	ds := newTestDisaggregatedSet(role)
+	ds.Spec.Slices = ptr.To[int32](1)
+	ds.Annotations = map[string]string{disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion}
+	revision := disaggregatedsetutils.ComputeDisaggregatedSetRevision(ds)
+	retained := sliceRevisionLWS(0, revision, testRolePrefill, 4, 4, time.Time{}, 4)
+	removed := sliceRevisionLWS(1, revision, testRolePrefill, 4, 4, time.Time{}, 4)
+	removed.Finalizers = []string{metav1.FinalizerDeleteDependents} // Keeps it until its pods are gone.
+	c := newTestClient(ds, retained, removed)
+	r := NewDisaggregatedSetReconciler(c, c.Scheme(), events.NewFakeRecorder(100))
+	for range 3 {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+		require.NoError(t, err)
+	}
+	require.False(t, readTestLWS(t, c, removed).DeletionTimestamp.IsZero(), "the removed slice must still be terminating")
+	scaler := &disaggregatedsetv1.DisaggregatedSetRoleScaler{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: ds.Namespace, Name: ScalerName(ds.Name, testRolePrefill)}, scaler))
+	require.EqualValues(t, 4, scaler.Spec.Replicas, "the seed is the retained slice's capacity")
+	require.EqualValues(t, 4, getLWSReplicas(readTestLWS(t, c, retained)), "the retained slice must not absorb the removed one")
 }
 
 func TestWriteReceiptRecovery(t *testing.T) {
@@ -2436,6 +2613,23 @@ func TestDeletionReceiptDoesNotWaitForPhysicalRemoval(t *testing.T) {
 	require.NoError(t, o.observed(t.Context(), owner, "0"))
 	current := readTestLWS(t, cached, lws)
 	require.False(t, current.DeletionTimestamp.IsZero())
+}
+
+// Foreground deletion removes the owner once every dependent with
+// blockOwnerDeletion=true is gone, so child LWS must block it like scalers do.
+func TestCreatedLWSOwnerReferenceBlocksOwnerDeletion(t *testing.T) {
+	ds, role := testManagerDSWithRole("block-owner-deletion")
+	ds.UID = "ds-uid"
+	manager := NewLeaderWorkerSetManager(admittingLWSClient())
+	revision := disaggregatedsetutils.ComputeRevision(ds.Spec.Roles)
+	require.NoError(t, manager.Create(t.Context(), ds, role, 0, revision, 1, nil))
+	got, err := manager.GetForRole(t.Context(), ds, 0, revision, role.Name)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	ref := metav1.GetControllerOf(got)
+	require.NotNil(t, ref)
+	require.Equal(t, ds.UID, ref.UID)
+	require.Equal(t, ptr.To(true), ref.BlockOwnerDeletion, "foreground deletion of the DisaggregatedSet must wait for its LWS")
 }
 
 func TestCreateDefersGrowthUntilObserved(t *testing.T) {

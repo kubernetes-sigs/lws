@@ -121,6 +121,28 @@ recover an exhausted group. LWS deletion, scale-down, and selecting the group
 for replacement during a rollout remove retained objects as normal lifecycle
 cleanup rather than starting recovery.
 
+## Freeze a Group for Inspection
+
+Budget exhaustion terminates the group before its Pods can be inspected. To keep
+a group running exactly as it is, freeze it by annotating its leader Pod:
+
+```shell
+kubectl annotate pod <leader-pod-name> leaderworkerset.sigs.k8s.io/freeze=true
+```
+
+While a group is frozen, LWS does not recreate it on failure, does not charge
+its restart budget, and does not start a backoff timer for it. Its processes,
+devices and network state stay in place, so they can be attached to with
+`kubectl exec`. Other replica groups are unaffected.
+
+Removing the annotation restores normal failure handling: a group that is still
+failing is recreated at that point, charging its budget as usual.
+
+Freezing only suppresses automatic failure recovery. It does not hold back
+deletions the user asked for, such as LWS deletion, scale-down, or a rollout
+replacing the group, and it does not resume a group that already exhausted its
+restart budget.
+
 ## Group Restart Backoff
 
 For `RecreateGroupOnPodRestart` and `RecreateGroupAfterStart`, set `restartBackoff` to space out tight recreation loops by applying an exponential backoff delay before recreating each replica group:

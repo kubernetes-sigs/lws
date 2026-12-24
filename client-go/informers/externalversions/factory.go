@@ -29,6 +29,7 @@ import (
 	wait "k8s.io/apimachinery/pkg/util/wait"
 	cache "k8s.io/client-go/tools/cache"
 	versioned "sigs.k8s.io/lws/client-go/clientset/versioned"
+	disaggregatedset "sigs.k8s.io/lws/client-go/informers/externalversions/disaggregatedset"
 	internalinterfaces "sigs.k8s.io/lws/client-go/informers/externalversions/internalinterfaces"
 	leaderworkerset "sigs.k8s.io/lws/client-go/informers/externalversions/leaderworkerset"
 )
@@ -324,7 +325,12 @@ type SharedInformerFactory interface {
 	// client.
 	InformerFor(obj runtime.Object, newFunc internalinterfaces.NewInformerFunc) cache.SharedIndexInformer
 
+	Disaggregatedset() disaggregatedset.Interface
 	Leaderworkerset() leaderworkerset.Interface
+}
+
+func (f *sharedInformerFactory) Disaggregatedset() disaggregatedset.Interface {
+	return disaggregatedset.New(f, f.namespace, f.tweakListOptions)
 }
 
 func (f *sharedInformerFactory) Leaderworkerset() leaderworkerset.Interface {

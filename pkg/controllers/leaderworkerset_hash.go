@@ -80,8 +80,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if deploy != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -141,7 +142,7 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		if deploy != nil {
 			// The Deployment controller adds the surge pods of a rollout itself.
 			scaleDown = func() error { return r.scaleDownLeaderDeployment(ctx, lws, deploy, converged) }
-			updateStatus = func() (bool, error) { return r.updateStatusHash(ctx, lws, targetRevisionKey) }
+			updateStatus = func() (bool, error) { return r.updateStatusHash(ctx, lws, targetRevisionKey, rolloutBaseline != nil) }
 		}
 		return r.handleWorkloadSchedulingError(ctx, err, scaleDown, updateStatus)
 	}
@@ -163,7 +164,9 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		}
 	}
 
-	if err := r.applyLeaderDeployment(ctx, lws, rolloutBaseline, targetRevisionKey); err != nil {
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
+
+	if err := r.applyLeaderDeployment(ctx, leaderLws, rolloutBaseline, targetRevisionKey); err != nil {
 		if deploy == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader deployment %s: %v", lws.Name, err)
 		} else {
@@ -185,7 +188,7 @@ func (r *LeaderWorkerSetReconciler) reconcileHash(ctx context.Context, lws *lead
 		return ctrl.Result{}, err
 	}
 
-	updateDone, err := r.updateStatusHash(ctx, lws, targetRevisionKey)
+	updateDone, err := r.updateStatusHash(ctx, lws, targetRevisionKey, rolloutBaseline != nil)
 	if err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
@@ -444,7 +447,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 
 	// The gate keeps a leader pod not-ready until its worker statefulset is ready,
 	// so the Deployment's maxUnavailable budget counts whole groups.
-	if *lws.Spec.LeaderWorkerTemplate.Size > 1 {
+	if ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1) > 1 {
 		podTemplateApplyConfiguration.Spec.WithReadinessGates(
 			coreapplyv1.PodReadinessGate().WithConditionType(leaderworkerset.GroupReadyConditionType))
 	}
@@ -457,7 +460,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 	if err != nil {
 		return nil, err
 	}
-	rollingUpdate := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	maxSurge := rollingUpdateConfigOrDefault(lws).MaxSurge
 
 	deploymentConfig := appsapplyv1.Deployment(lws.Name, lws.Namespace).
 		WithSpec(appsapplyv1.DeploymentSpec().
@@ -467,7 +470,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 				WithType(appsv1.RollingUpdateDeploymentStrategyType).
 				WithRollingUpdate(appsapplyv1.RollingUpdateDeployment().
 					WithMaxUnavailable(maxUnavailable).
-					WithMaxSurge(rollingUpdate.MaxSurge))).
+					WithMaxSurge(maxSurge))).
 			WithSelector(metaapplyv1.LabelSelector().
 				WithMatchLabels(map[string]string{
 					leaderworkerset.SetNameLabelKey:     lws.Name,
@@ -480,10 +483,7 @@ func constructLeaderDeploymentApplyConfiguration(lws *leaderworkerset.LeaderWork
 }
 
 func leaderDeploymentMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, rolloutBaseline *int32) (intstr.IntOrString, error) {
-	rollingUpdate := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
-	if rollingUpdate == nil {
-		return intstr.FromInt32(1), nil
-	}
+	rollingUpdate := rollingUpdateConfigOrDefault(lws)
 	maxUnavailable := rollingUpdate.MaxUnavailable
 	if *lws.Spec.Replicas == 0 {
 		// LWS permits two zero budgets at zero replicas; Deployments do not.
@@ -513,7 +513,8 @@ func leaderDeploymentMaxUnavailable(lws *leaderworkerset.LeaderWorkerSet, rollou
 // Deployment carries revisionKey and observed the current generation, all old-revision
 // pods have terminated, and all desired replicas are ready and non-degraded. Returns
 // true (updateDone) once the desired revision is fully rolled out and Available.
-func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (bool, error) {
+// rolloutActive reports whether a rollout of revisionKey has not converged yet.
+func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revisionKey string, rolloutActive bool) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	updateStatus := false
 
@@ -537,9 +538,20 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	degradedReadyCount := int32(0)
 	currentRevisionPodCount := 0
 	oldRevisionPodCount := 0
+	terminatingOldRevisionPodCount := 0
 	unschedulableGroupCount := 0
+	updatedReplicas := deploy.Status.UpdatedReplicas
+	// A stale Deployment count describes its previous template, not necessarily
+	// the LWS revision we are reporting. Use the already listed active leaders.
+	countUpdatedLeaders := revisionKey != "" && (deployRevision != revisionKey || deploy.Status.ObservedGeneration < deploy.Generation)
+	if countUpdatedLeaders {
+		updatedReplicas = 0
+	}
 	for i := range leaderPodList.Items {
 		pod := &leaderPodList.Items[i]
+		if countUpdatedLeaders && pod.DeletionTimestamp == nil && !podutils.PodTerminal(*pod) && revisionutils.GetRevisionKey(pod) == revisionKey {
+			updatedReplicas++
+		}
 		if pod.DeletionTimestamp == nil && podutils.PodUnschedulable(*pod) {
 			unschedulableGroupCount++
 		}
@@ -548,6 +560,8 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 				currentRevisionPodCount++
 			} else if pod.DeletionTimestamp == nil {
 				oldRevisionPodCount++
+			} else {
+				terminatingOldRevisionPodCount++
 			}
 		}
 		if pod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
@@ -566,8 +580,8 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 		lws.Status.ReadyReplicas = deploy.Status.ReadyReplicas
 		updateStatus = true
 	}
-	if lws.Status.UpdatedReplicas != deploy.Status.UpdatedReplicas {
-		lws.Status.UpdatedReplicas = deploy.Status.UpdatedReplicas
+	if lws.Status.UpdatedReplicas != updatedReplicas {
+		lws.Status.UpdatedReplicas = updatedReplicas
 		updateStatus = true
 	}
 	if lws.Status.ObservedGeneration != lws.Generation {
@@ -589,7 +603,17 @@ func (r *LeaderWorkerSetReconciler) updateStatusHash(ctx context.Context, lws *l
 	// before this reconcile applied revisionKey, with a status that looks done.
 	deploymentCurrent := deploy.Status.ObservedGeneration >= deploy.Generation &&
 		(deployRevision == "" || (deployRevision == revisionKey && oldRevisionPodCount == 0 && (len(leaderPodList.Items) == 0 || currentRevisionPodCount >= int(lwsReplicas))))
-	updateInProgress := !deploymentCurrent || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
+	// A rolling update is under way while the Deployment does not carry
+	// revisionKey yet or leader pods of an older revision remain. A replicas-only
+	// change keeps the revision, so missing new leader pods alone are not an update.
+	// Terminating old leaders keep an active rollout pending; after it has
+	// converged they are leftovers, not a new rollout.
+	rolloutPending := !deploymentCurrent
+	if deployRevision != "" {
+		rolloutPending = deployRevision != revisionKey || oldRevisionPodCount > 0 ||
+			(rolloutActive && terminatingOldRevisionPodCount > 0 && currentRevisionPodCount < int(lwsReplicas))
+	}
+	updateInProgress := rolloutPending || deploy.Status.UpdatedReplicas < deploy.Status.Replicas
 	available := deploymentCurrent && !degraded &&
 		deploy.Status.Replicas == lwsReplicas &&
 		readyNonDegradedCount == lwsReplicas &&

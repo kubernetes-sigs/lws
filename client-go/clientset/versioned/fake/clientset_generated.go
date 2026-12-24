@@ -26,6 +26,8 @@ import (
 	"k8s.io/client-go/testing"
 	applyconfiguration "sigs.k8s.io/lws/client-go/applyconfiguration"
 	clientset "sigs.k8s.io/lws/client-go/clientset/versioned"
+	disaggregatedsetv1 "sigs.k8s.io/lws/client-go/clientset/versioned/typed/disaggregatedset/v1"
+	fakedisaggregatedsetv1 "sigs.k8s.io/lws/client-go/clientset/versioned/typed/disaggregatedset/v1/fake"
 	leaderworkersetv1 "sigs.k8s.io/lws/client-go/clientset/versioned/typed/leaderworkerset/v1"
 	fakeleaderworkersetv1 "sigs.k8s.io/lws/client-go/clientset/versioned/typed/leaderworkerset/v1/fake"
 )
@@ -134,6 +136,11 @@ var (
 	_ clientset.Interface = &Clientset{}
 	_ testing.FakeClient  = &Clientset{}
 )
+
+// DisaggregatedsetV1 retrieves the DisaggregatedsetV1Client
+func (c *Clientset) DisaggregatedsetV1() disaggregatedsetv1.DisaggregatedsetV1Interface {
+	return &fakedisaggregatedsetv1.FakeDisaggregatedsetV1{Fake: &c.Fake}
+}
 
 // LeaderworkersetV1 retrieves the LeaderworkersetV1Client
 func (c *Clientset) LeaderworkersetV1() leaderworkersetv1.LeaderworkersetV1Interface {

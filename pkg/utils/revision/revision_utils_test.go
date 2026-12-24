@@ -629,3 +629,29 @@ func TestAutoComputeDomainRevisionTracking(t *testing.T) {
 		t.Fatalf("expected ApplyRevision with MNNVL revision to restore auto-compute-domain=enabled, got %q", got)
 	}
 }
+
+func TestNewRevisionSetsControllerRefKindWhenLWSKindEmpty(t *testing.T) {
+	client := fake.NewClientBuilder().Build()
+
+	lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+	lws.UID = types.UID("lws-uid")
+	lws.Kind = ""
+
+	rev, err := NewRevision(context.TODO(), client, lws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rev.OwnerReferences) != 1 {
+		t.Fatalf("expected 1 OwnerReference, got %d", len(rev.OwnerReferences))
+	}
+	ownerRef := rev.OwnerReferences[0]
+	if ownerRef.Kind != "LeaderWorkerSet" {
+		t.Fatalf("OwnerReferences[0].Kind = %q, want %q", ownerRef.Kind, "LeaderWorkerSet")
+	}
+	if ownerRef.APIVersion != leaderworkerset.GroupVersion.String() {
+		t.Fatalf("OwnerReferences[0].APIVersion = %q, want %q", ownerRef.APIVersion, leaderworkerset.GroupVersion.String())
+	}
+	if ownerRef.Controller == nil || !*ownerRef.Controller {
+		t.Fatalf("expected OwnerReferences[0].Controller to be true")
+	}
+}

@@ -10,7 +10,7 @@
 
 **[DisaggregatedSet (DS)](keps/766-DisaggregatedSet):** An API to support advanced multi-node inference. LWS forms the core API for multi-node while DisaggregatedSet builds on it to add advanced disaggregated workload deployment with support for autoscaling, rollouts and failure handling.
 
-Both APIs are being co-designed with [<img src="https://raw.githubusercontent.com/llm-d/llm-d/main/docs/assets/images/llm-d-logo.png" width="60" style="vertical-align: middle" alt="llm-d logo">](https://github.com/llm-d/llm-d) (CNCF sandbox project). llm-d is a high-performance distributed inference serving stack optimized for production deployments. This collaboration ensures that the APIs are optimized for real-world serving frameworks and disaggregated architectures, helping achieve state-of-the-art performance across hardware accelerators.
+Both APIs are being co-designed with <a href="https://github.com/llm-d/llm-d"><picture><source media="(prefers-color-scheme: dark)" srcset="https://llm-d.ai/img/llm-d-logotype-and-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="https://llm-d.ai/img/llm-d-logotype-and-icon.svg"><img src="https://llm-d.ai/img/llm-d-logotype-and-icon.svg" width="80" alt="llm-d"></picture></a> (CNCF sandbox project). llm-d is a high-performance distributed inference serving stack optimized for production deployments. This collaboration ensures that the APIs are optimized for real-world serving frameworks and disaggregated architectures, helping achieve state-of-the-art performance across hardware accelerators.
 
 Read the [documentation](https://lws.sigs.k8s.io/docs/) or watch the [related talks & presentations](https://lws.sigs.k8s.io/docs/adoption/#talks-and-presentations) to learn more.
 
@@ -73,9 +73,15 @@ Also discover adopters, integrations, and talks [here](https://lws.sigs.k8s.io/d
 
 Learn how to engage with the Kubernetes community on the [community page](http://kubernetes.io/community/).
 
-You can reach the maintainers of this project at:
+LWS and DisaggregatedSet can both be used independently of llm-d. Much of the
+current API design and use-case discussion happens with the llm-d community, so
+we use one shared channel to keep users and contributors in the same conversation.
+You are welcome to join regardless of the serving stack you use.
 
-- [Slack](https://kubernetes.slack.com/messages/sig-apps)
+You can reach the maintainers and other contributors at:
+
+- **Slack:** [#sig-lws-disaggregatedset](https://lws.sigs.k8s.io/docs/community/) in the llm-d workspace
+  ([join llm-d Slack](https://llm-d.ai/slack)).
 - [Mailing List](https://groups.google.com/g/kubernetes-sig-apps)
 
 ### Code of conduct

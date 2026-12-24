@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -37,6 +38,7 @@ import (
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/metrics"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	podutils "sigs.k8s.io/lws/pkg/utils/pod"
 )
@@ -48,6 +50,8 @@ const (
 	EventReasonScalingDown            = "ScalingDown"
 	EventReasonBootstrapSurge         = "BootstrapSurge"
 	EventReasonAvailabilityFallback   = "AvailabilityFallback"
+	EventReasonZeroTargetRelease      = "ZeroTargetRelease"
+	EventReasonReplacementPending     = "ReplacementPending"
 	EventReasonRevisionDrainBlocked   = "RevisionDrainBlocked"
 	EventReasonCanaryHeld             = "CanaryHeld"
 	EventReasonInitialReplicasMissing = "InitialReplicasMissing"
@@ -58,6 +62,9 @@ const (
 	EventReasonUnexpectedComputeDomainOwner = "UnexpectedComputeDomainOwner"
 	unschedulablePodGracePeriod             = time.Minute
 	idleRolloutRetry                        = 10 * time.Second
+	// Bounds the memory of reported pending replacements, not supported Pods.
+	maxReportedReplacements = 4096
+	reportedReplacementTTL  = 24 * time.Hour
 )
 
 type RollingUpdateExecutor struct {
@@ -70,6 +77,8 @@ type RollingUpdateExecutor struct {
 	canaryMessage             string
 	canaryMessageBlocking     bool
 	prefetchedReadiness       cachedReadiness
+	// Pending replacements already reported, shared across reconciles.
+	reportedReplacements *utilcache.LRUExpireCache
 }
 
 // A later slice may defer demand or retain a singleton pair, but that must not
@@ -130,6 +139,11 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 	if len(oldRevisions) == 0 {
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
+	// A rollback to a revision that still has its LWS objects records no
+	// RollingUpdateStarted event, but it is a new rollout of the slice.
+	if newRevision != nil && executor.LWSManager.counted.retarget(disaggregatedSet, slice, revision) {
+		metrics.DisaggregatedSetSliceRolloutStarted(disaggregatedSet.Namespace, disaggregatedSet.Name)
+	}
 	executor.rollingSlices++
 	// Guardrail: old LWS objects should already have their initial-replicas
 	// baseline. Recover it before planning if that annotation is unexpectedly
@@ -147,7 +161,12 @@ func (executor *RollingUpdateExecutor) ReconcileRevisionTransition(
 	if created || newRevision == nil {
 		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
-	return executor.reconcileExistingRollout(ctx, disaggregatedSet, slice, oldRevisions, *newRevision, desiredReplicasByRole)
+	result, complete, err := executor.reconcileExistingRollout(ctx, disaggregatedSet, slice, oldRevisions, *newRevision, desiredReplicasByRole)
+	// complete comes with the RollingUpdateCompleted event; count it once per slice.
+	if complete && executor.LWSManager.counted.first(disaggregatedSet, slice, EventReasonRollingUpdateCompleted, revision) {
+		metrics.DisaggregatedSetSliceRolloutCompleted(disaggregatedSet.Namespace, disaggregatedSet.Name)
+	}
+	return result, complete, err
 }
 
 // sliceEventRelated returns a deterministic LeaderWorkerSet from the slice so
@@ -200,6 +219,9 @@ func (executor *RollingUpdateExecutor) ensureDesiredRevision(
 		log.Info("Initiating new rolling update", "revision", revision, "slice", slice)
 		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roleNames, oldRevisions...), corev1.EventTypeNormal, EventReasonRollingUpdateStarted,
 			"Update", "Started rolling update to revision %s for slice %d", revision, slice)
+		if executor.LWSManager.counted.first(disaggregatedSet, slice, EventReasonRollingUpdateStarted, revision) {
+			metrics.DisaggregatedSetSliceRolloutStarted(disaggregatedSet.Namespace, disaggregatedSet.Name)
+		}
 	}
 
 	created := false
@@ -299,6 +321,11 @@ func (executor *RollingUpdateExecutor) reconcileExistingRollout(
 	selectedRevision, selectedState, selectedStep, err := executor.selectNextRolloutStep(ctx, candidates, oldRevisions, targetRevision, inputs)
 	if err != nil {
 		return ctrl.Result{}, false, err
+	}
+	if selectedStep == nil {
+		if err := executor.reportPendingReplacements(ctx, disaggregatedSet, slice, targetRevision, inputs); err != nil {
+			return ctrl.Result{}, false, err
+		}
 	}
 	if selectedStep == nil && inputs.proportionalCanary {
 		// No step can also mean groups are still starting. The status records
@@ -532,6 +559,7 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		return executor.scaleRevision(ctx, disaggregatedSet, selectedRevision, inputs.allRoleNames, selectedStep.Past, scaleDown)
 	}
 	growFirst := slices.ContainsFunc(inputs.allRoleNames, func(name string) bool { return strings.Contains(name, "/") })
+	zeroTargetRelease := executor.recordZeroTargetRelease(ctx, disaggregatedSet, slice, inputs.allRoleNames, selectedRevision, targetRevision, selectedState, selectedStep)
 	if !growFirst {
 		if err := drain(); err != nil {
 			return err
@@ -549,16 +577,24 @@ func (executor *RollingUpdateExecutor) applyRolloutStep(
 		roles := bootstrapSurgeRoleNames(inputs.allRoleNames, selectedState, selectedStep)
 		log.Info("Used bootstrap surge to unblock rolling update", "slice", slice, "roles", roles)
 		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, targetRevision), corev1.EventTypeWarning, EventReasonBootstrapSurge, "Bootstrap", "Created one bootstrap replica for roles %v without a free maxSurge slot to preserve revision completeness for slice %d", roles, slice)
+		metrics.DisaggregatedSetRolloutRecoveryStep(disaggregatedSet.Namespace, disaggregatedSet.Name, metrics.RecoveryStepReasonBootstrapSurge)
 	}
 	if growFirst {
 		if err := drain(); err != nil {
 			return err
 		}
 	}
+	// Unlike its Warning, count the release only after the step's writes,
+	// which a reconcile on a stale cache cannot repeat.
+	if zeroTargetRelease {
+		metrics.DisaggregatedSetRolloutRecoveryStep(disaggregatedSet.Namespace, disaggregatedSet.Name, metrics.RecoveryStepReasonZeroTargetRelease)
+	}
 	if selectedStep.Kind == UnavailableFallbackStep {
-		roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep)
-		log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
-		executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+		if roles := unavailableFallbackRoleNames(inputs.allRoleNames, selectedState, selectedStep); len(roles) > 0 {
+			log.Info("Used availability fallback for scheduler-unschedulable target Pods", "slice", slice, "roles", roles)
+			executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, selectedRevision, targetRevision), corev1.EventTypeWarning, EventReasonAvailabilityFallback, "ReleaseCapacity", "Temporarily relaxed availability by at most one replica per role while retiring revision %s for slice %d to release excess bootstrap capacity for scheduler-unschedulable target roles %v", selectedRevision.Revision, slice, roles)
+			metrics.DisaggregatedSetRolloutRecoveryStep(disaggregatedSet.Namespace, disaggregatedSet.Name, metrics.RecoveryStepReasonAvailabilityFallback)
+		}
 	}
 	return nil
 }
@@ -609,6 +645,106 @@ func podIsPersistentlyUnschedulable(pod *corev1.Pod, now time.Time) bool {
 		condition.Reason == corev1.PodReasonUnschedulable &&
 		!condition.LastTransitionTime.IsZero() &&
 		!condition.LastTransitionTime.Add(unschedulablePodGracePeriod).After(now)
+}
+
+// Pending reasons that never authorize the availability fallback.
+const (
+	replacementGated   = "held by scheduling gates"
+	replacementPending = "Pending without a scheduling result"
+)
+
+// pendingReplacement is a target Pod that has stayed Pending for the grace
+// period without a scheduler rejection. Only rejection relaxes availability,
+// so a blocked rollout cannot recover from this on its own.
+type pendingReplacement struct {
+	role, pod, reason string
+	uid               string
+}
+
+// podPendingReason reports a Pending Pod that the scheduler has not rejected:
+// one held by scheduling gates, such as Kueue admission, or one that has no
+// scheduling result. A rejected, bound or recently created Pod is not reported.
+func podPendingReason(pod *corev1.Pod, now time.Time) (string, bool) {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodPending || pod.Spec.NodeName != "" {
+		return "", false
+	}
+	since, reason := pod.CreationTimestamp, replacementPending
+	_, condition := podutils.GetPodCondition(&pod.Status, corev1.PodScheduled)
+	switch {
+	case len(pod.Spec.SchedulingGates) > 0 || condition != nil && condition.Reason == corev1.PodReasonSchedulingGated:
+		reason = replacementGated
+		if condition != nil && condition.Reason == corev1.PodReasonSchedulingGated {
+			since = condition.LastTransitionTime
+		}
+	case condition != nil:
+		return "", false
+	}
+	return reason, !since.IsZero() && !since.Add(unschedulablePodGracePeriod).After(now)
+}
+
+// targetPendingReplacements finds, per target role with unready groups, the
+// first Pod that podPendingReason reports.
+func (executor *RollingUpdateExecutor) targetPendingReplacements(
+	ctx context.Context,
+	target disaggregatedsetutils.RevisionRoles,
+	roleNames []string,
+	readiness rolloutReadiness,
+) ([]pendingReplacement, error) {
+	var pending []pendingReplacement
+	now := time.Now()
+	for _, roleName := range roleNames {
+		parent, child := roleParts(roleName)
+		lws := target.Roles[parent]
+		if lws == nil {
+			continue
+		}
+		if observed := readiness.role(target, roleName); observed.spec <= observed.committed {
+			continue
+		}
+		pods, err := executor.LWSManager.listPods(ctx, lws)
+		if err != nil {
+			return nil, err
+		}
+		for j := range pods {
+			if child != "" && pods[j].Labels[disaggregatedsetv1.SubRoleLabelKey] != child {
+				continue
+			}
+			if reason, ok := podPendingReason(&pods[j], now); ok {
+				pending = append(pending, pendingReplacement{role: roleName, pod: pods[j].Name, reason: reason, uid: string(pods[j].UID)})
+				break
+			}
+		}
+	}
+	return pending, nil
+}
+
+// reportPendingReplacements records one Warning per pending replacement while
+// the rollout has no step, instead of leaving only RevisionDrainBlocked.
+func (executor *RollingUpdateExecutor) reportPendingReplacements(
+	ctx context.Context,
+	disaggregatedSet *disaggregatedsetv1.DisaggregatedSet,
+	slice int,
+	targetRevision disaggregatedsetutils.RevisionRoles,
+	inputs rolloutInputs,
+) error {
+	pending, err := executor.targetPendingReplacements(ctx, targetRevision, inputs.allRoleNames, inputs.readiness)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if executor.reportedReplacements == nil {
+		executor.reportedReplacements = utilcache.NewLRUExpireCache(maxReportedReplacements)
+	}
+	log := logf.FromContext(ctx)
+	for _, replacement := range pending {
+		key := fmt.Sprintf("%s/%d/%s/%s/%s", disaggregatedSet.UID, slice, replacement.role, replacement.uid, replacement.reason)
+		if _, reported := executor.reportedReplacements.Get(key); reported {
+			continue
+		}
+		executor.reportedReplacements.Add(key, struct{}{}, reportedReplacementTTL)
+		log.Info("Rolling update is blocked by a pending replacement", "slice", slice, "role", replacement.role, "pod", replacement.pod, "reason", replacement.reason)
+		executor.Record.Eventf(disaggregatedSet, sliceEventRelated([]string{replacement.role}, targetRevision), corev1.EventTypeWarning, EventReasonReplacementPending, "Wait", "Rolling update for slice %d is blocked: Pod %s of target role %s has been %s for over %s. Only a scheduler rejection relaxes availability, so old capacity is kept until the Pod is scheduled", slice, replacement.pod, replacement.role, replacement.reason, unschedulablePodGracePeriod)
+	}
+	return nil
 }
 
 // --- Helpers ---
@@ -1041,7 +1177,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 				revision.Roles[parent] = state.lws
 				log.Info(action, "lws", lws.Name, "subrole_targets", current)
 				if executor.Record != nil {
-					executor.Record.Eventf(ds, nil, corev1.EventTypeNormal, eventReason,
+					executor.Record.Eventf(ds, lws, corev1.EventTypeNormal, eventReason,
 						"Update", "Accepted scaling %s for subroles of LWS %s: %v; physical scale-down waits for group assignment", direction, lws.Name, current)
 				}
 			}
@@ -1060,7 +1196,7 @@ func (executor *RollingUpdateExecutor) scaleRevisionWithStrategy(
 		if err := executor.LWSManager.scaleForRollout(ctx, ds, lws, desiredSpec, strategy); err != nil {
 			return fmt.Errorf("failed to scale %s: %w", lws.Name, err)
 		}
-		executor.Record.Eventf(ds, nil, corev1.EventTypeNormal, eventReason,
+		executor.Record.Eventf(ds, lws, corev1.EventTypeNormal, eventReason,
 			"Update", "%s %s LWS %s from %d to %d replicas", action, name, lws.Name, currentSpec, desiredSpec)
 	}
 	return nil
@@ -1138,14 +1274,14 @@ func (plan rolloutPlan) boundsForStep(step *UpdateStep) (rolloutSnapshot, RoleRe
 		return bootstrap, hardNewReplicaLimits(bootstrap), nil
 	}
 	if plan.bootstrapStep() != nil {
-		return snapshot, nil, fmt.Errorf("availability fallback used while bootstrap surge is available")
+		return snapshot, nil, fmt.Errorf("availability relaxed while bootstrap surge is available")
 	}
-	fallback := snapshotWithUnavailableFallback(snapshot)
+	fallback := snapshotWithUnavailableFallback(snapshot, snapshot.Target.UnschedulableRoles)
 	if !slices.Equal(step.Past, furthestOldTargets(fallback)) || !slices.Equal(step.New, snapshot.Target.SpecReplicas) {
 		return snapshot, nil, fmt.Errorf("availability fallback does not match the bounded planner target")
 	}
-	if !drainsOverSurgeUnschedulableRole(fallback, step.Past, snapshot.Target.UnschedulableRoles) {
-		return snapshot, nil, fmt.Errorf("availability fallback does not release excess surge for an unschedulable target role")
+	if !authorizesUnavailableFallback(snapshot, step.Past, snapshot.Target.UnschedulableRoles) {
+		return snapshot, nil, fmt.Errorf("availability fallback does not serve a scheduler-unschedulable target role")
 	}
 	return fallback, limits, nil
 }
@@ -1196,6 +1332,41 @@ func bootstrapSurgeRoleNames(roleNames []string, state RolloutState, step *Updat
 	return roles
 }
 
+func zeroTargetReleaseRoleNames(roleNames []string, state RolloutState, step *UpdateStep) []string {
+	roles := make([]string, 0, len(roleNames))
+	for i, name := range roleNames {
+		if state.Target.DesiredReplicas[i] == 0 && step.Past[i] < state.ActiveOld.SpecReplicas[i] {
+			roles = append(roles, name)
+		}
+	}
+	return roles
+}
+
+// recordZeroTargetRelease records the Warning of a step that releases groups of
+// zero-target roles beyond maxUnavailable, and reports whether step does. Call
+// it before any drain write: a drain that fails after releasing an earlier role
+// is retried without that role in the step.
+func (executor *RollingUpdateExecutor) recordZeroTargetRelease(
+	ctx context.Context,
+	disaggregatedSet *disaggregatedsetv1.DisaggregatedSet,
+	slice int,
+	roleNames []string,
+	draining, growing disaggregatedsetutils.RevisionRoles,
+	state RolloutState,
+	step *UpdateStep,
+) bool {
+	if step.Kind != UnavailableFallbackStep {
+		return false
+	}
+	roles := zeroTargetReleaseRoleNames(roleNames, state, step)
+	if len(roles) == 0 {
+		return false
+	}
+	logf.FromContext(ctx).Info("Releasing a group of a zero-target role beyond maxUnavailable", "slice", slice, "roles", roles)
+	executor.Record.Eventf(disaggregatedSet, sliceEventRelated(roles, draining, growing), corev1.EventTypeWarning, EventReasonZeroTargetRelease, "ReleaseCapacity", "Releasing one group of roles %v beyond maxUnavailable while retiring revision %s for slice %d, because their target is 0 and a scheduler-unschedulable peer cannot otherwise progress", roles, draining.Revision, slice)
+	return true
+}
+
 func unavailableFallbackRoleNames(roleNames []string, state RolloutState, step *UpdateStep) []string {
 	roles := make([]string, 0, len(roleNames))
 	for i, name := range roleNames {
@@ -1225,7 +1396,7 @@ func (executor *RollingUpdateExecutor) ensureOldInitialReplicas(
 				continue
 			}
 			initial := int(getLWSReplicas(lws))
-			executor.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonInitialReplicasMissing,
+			executor.Record.Eventf(ds, lws, corev1.EventTypeWarning, EventReasonInitialReplicasMissing,
 				"Recover", "LWS %s has no valid %s annotation; restoring it from current spec.replicas (%d)",
 				lws.Name, disaggregatedsetv1.InitialReplicasAnnotationKey, initial)
 			if err := executor.LWSManager.UpdateInitialReplicas(ctx, ds, lws, initial); err != nil {
