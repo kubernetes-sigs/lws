@@ -126,6 +126,10 @@ func (w *DisaggregatedSetWebhook) validate(obj, oldObj *disaggv1.DisaggregatedSe
 				oldSpec = &oldRole.Spec
 			}
 			allErrs = append(allErrs, webhooks.ValidateTPUSubGroupOnWrite(rolePath.Child("spec"), oldSpec, &role.Spec)...)
+			// A role whose templates already fail stays writable, like the TPU check above.
+			if oldSpec == nil || len(webhooks.ValidateVolumeClaimTemplateDataSources(rolePath.Child("spec"), oldSpec)) == 0 {
+				allErrs = append(allErrs, webhooks.ValidateVolumeClaimTemplateDataSources(rolePath.Child("spec"), &role.Spec)...)
+			}
 		}
 		if len(role.SubRoles) > 0 {
 			if role.Scaling != nil && !unchanged {

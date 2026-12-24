@@ -4359,7 +4359,7 @@ func TestUserSuppliedBaselineAnnotationIsNotPropagated(t *testing.T) {
 	// rollout baseline.
 	workloads := map[string]func(baseline *int32) (map[string]string, error){
 		"leader StatefulSet": func(baseline *int32) (map[string]string, error) {
-			config, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(newLWS(leaderworkerset.GroupIdentityOrdinal), 0, 4, baseline, "rev-1")
+			config, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(newLWS(leaderworkerset.GroupIdentityOrdinal), nil, 0, 4, baseline, "rev-1")
 			if err != nil {
 				return nil, err
 			}

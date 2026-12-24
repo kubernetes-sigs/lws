@@ -298,7 +298,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	if err := r.applyLeaderStatefulSet(ctx, lws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
+	if err := r.applyLeaderStatefulSet(ctx, lws, leaderSts, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader statefulset %s: %v", lws.Name, err)
 		} else {
@@ -1145,29 +1145,19 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 	}, nil
 }
 
-func (r *LeaderWorkerSetReconciler) applyLeaderStatefulSet(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, partition, replicas int32, rolloutBaseline *int32, revisionKey string) error {
+func (r *LeaderWorkerSetReconciler) applyLeaderStatefulSet(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leaderSts *appsv1.StatefulSet, partition, replicas int32, rolloutBaseline *int32, revisionKey string) error {
 	log := ctrl.LoggerFrom(ctx)
 
-	leaderStatefulSetApplyConfig, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, partition, replicas, rolloutBaseline, revisionKey)
+	// volumeClaimTemplates are immutable on the StatefulSet. Keep the templates
+	// of a leader StatefulSet created before every claim field was copied.
+	var live *appsv1.StatefulSet
+	if leaderSts != nil && metav1.IsControlledBy(leaderSts, lws) {
+		live = leaderSts
+	}
+	leaderStatefulSetApplyConfig, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, live, partition, replicas, rolloutBaseline, revisionKey)
 	if err != nil {
 		log.Error(err, "Constructing StatefulSet apply configuration.")
 		return err
-	}
-	// volumeClaimTemplates are immutable on the StatefulSet. Keep the templates
-	// of a leader StatefulSet created before every claim field was copied.
-	// Without templates there is nothing to keep, so skip the read.
-	if len(lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates) > 0 {
-		var live appsv1.StatefulSet
-		if err := r.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &live); err == nil {
-			if metav1.IsControlledBy(&live, lws) {
-				leaderStatefulSetApplyConfig.Spec.VolumeClaimTemplates = nil
-				if pvcs := controllerutils.StatefulSetPVCApplyConfiguration(lws, &live); len(pvcs) > 0 {
-					leaderStatefulSetApplyConfig.Spec.WithVolumeClaimTemplates(pvcs...)
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return err
-		}
 	}
 	if err := setControllerReferenceWithStatefulSet(lws, leaderStatefulSetApplyConfig, r.Scheme); err != nil {
 		log.Error(err, "Setting controller reference.")
@@ -2608,7 +2598,7 @@ func leaderMetadata(lws *leaderworkerset.LeaderWorkerSet, revisionKey string) (m
 // applied configuration for the leader StatefulSet. A non-nil rolloutBaseline
 // marks an active rollout: it is recorded in rolloutBaselineAnnotationKey, and
 // maxUnavailable covers the replicas above it.
-func constructLeaderStatefulSetApplyConfigurationWithBaseline(lws *leaderworkerset.LeaderWorkerSet, partition, replicas int32, rolloutBaseline *int32, revisionKey string) (*appsapplyv1.StatefulSetApplyConfiguration, error) {
+func constructLeaderStatefulSetApplyConfigurationWithBaseline(lws *leaderworkerset.LeaderWorkerSet, live *appsv1.StatefulSet, partition, replicas int32, rolloutBaseline *int32, revisionKey string) (*appsapplyv1.StatefulSetApplyConfiguration, error) {
 	podTemplateApplyConfiguration, err := buildLeaderPodTemplateApplyConfiguration(lws, revisionKey)
 	if err != nil {
 		return nil, err
@@ -2656,7 +2646,7 @@ func constructLeaderStatefulSetApplyConfigurationWithBaseline(lws *leaderworkers
 		WithLabels(statefulSetLabels).
 		WithAnnotations(statefulSetAnnotations)
 
-	pvcApplyConfiguration := controllerutils.GetPVCApplyConfiguration(lws)
+	pvcApplyConfiguration := controllerutils.StatefulSetPVCApplyConfiguration(lws, live)
 	if len(pvcApplyConfiguration) > 0 {
 		statefulSetConfig.Spec.WithVolumeClaimTemplates(pvcApplyConfiguration...)
 	}

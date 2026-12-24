@@ -190,6 +190,19 @@ func withoutLateCopiedFields(configs []*coreapplyv1.PersistentVolumeClaimApplyCo
 	return stripped
 }
 
+// hasLateCopiedFields reports whether any claim template sets a field that
+// earlier releases did not copy to the StatefulSets.
+func hasLateCopiedFields(templates []corev1.PersistentVolumeClaim) bool {
+	for _, pvc := range templates {
+		if len(pvc.Labels) > 0 || len(pvc.Annotations) > 0 ||
+			pvc.Spec.Selector != nil || pvc.Spec.DataSource != nil ||
+			pvc.Spec.DataSourceRef != nil || pvc.Spec.VolumeAttributesClassName != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // StatefulSetPVCApplyConfiguration returns the claim templates to apply to an
 // existing StatefulSet. volumeClaimTemplates are immutable on a StatefulSet. A
 // StatefulSet created by an older release carries the templates without the
@@ -199,14 +212,14 @@ func withoutLateCopiedFields(configs []*coreapplyv1.PersistentVolumeClaimApplyCo
 // LeaderWorkerSet templates are returned.
 func StatefulSetPVCApplyConfiguration(lws *leaderworkerset.LeaderWorkerSet, live *appsv1.StatefulSet) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
 	desired := GetPVCApplyConfiguration(lws)
-	if lws == nil || live == nil {
+	if lws == nil || live == nil ||
+		len(live.Spec.VolumeClaimTemplates) != len(lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates) ||
+		!hasLateCopiedFields(lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates) ||
+		hasLateCopiedFields(live.Spec.VolumeClaimTemplates) {
 		return desired
 	}
 	liveTemplates := NormalizedPVCApplyConfiguration(lws.Namespace, live.Spec.VolumeClaimTemplates)
 	normalizedDesired := NormalizedPVCApplyConfiguration(lws.Namespace, lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates)
-	if apiequality.Semantic.DeepEqual(normalizedDesired, liveTemplates) {
-		return desired
-	}
 	if apiequality.Semantic.DeepEqual(withoutLateCopiedFields(normalizedDesired), liveTemplates) {
 		return liveTemplates
 	}
