@@ -1,0 +1,26 @@
+# Example alerts on the counters the LWS controller manager serves. Add the
+# labels your Prometheus ruleSelector expects.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: lws-controller-alerts
+spec:
+  groups:
+    - name: leaderworkerset-controller
+      rules:
+        - alert: LeaderWorkerSetGroupsKeepRestarting
+          expr: increase(lws_group_recreations_total{reason="PodRestart"}[1h]) >= 3
+          labels:
+            severity: warning
+          annotations:
+            summary: Groups of a LeaderWorkerSet keep restarting.
+            description: "The restart policy recreated groups of {{ $labels.namespace }}/{{ $labels.name }} {{ $value | printf \"%.0f\" }} times in the last hour."
+    - name: disaggregatedset-controller
+      rules:
+        - alert: DisaggregatedSetRolloutPastMaxUnavailable
+          expr: increase(lws_disaggregatedset_rollout_recovery_steps_total{reason=~"AvailabilityFallback|ZeroTargetRelease"}[30m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: A DisaggregatedSet rollout went past maxUnavailable for lack of capacity.
+            description: "The scheduler cannot place new Pods of {{ $labels.namespace }}/{{ $labels.name }}, so its rollout released running groups past maxUnavailable."

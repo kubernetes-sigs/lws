@@ -126,3 +126,14 @@ Besides the [controller-runtime metrics](https://book.kubebuilder.io/reference/m
 `namespace` and `name` identify the LeaderWorkerSet, or the DisaggregatedSet for the `lws_disaggregatedset_*` counters. An object's series start at 0 when its controller first reconciles it and are removed when the object is deleted. `rate()` and `increase()` see the first event only if Prometheus scraped the 0 before it.
 
 A slice's rollout counts once when it starts and once when it completes, even if the controller emits its `RollingUpdateStarted` or `RollingUpdateCompleted` event again. It starts when the controller creates the slice's target revision, also while a canary holds the slice's groups on the old one. A rollback to a revision whose LeaderWorkerSets still exist counts as a start too, without a `RollingUpdateStarted` event.
+
+### Example alerts
+
+{{< include file="examples/monitoring/controller-alerts.yaml" lang="yaml" >}}
+
+`LeaderWorkerSetGroupsKeepRestarting` counts the restarts of all groups of a
+LeaderWorkerSet, so set its threshold above the number of groups that one node
+failure restarts.
+
+For alerts on the status of both resources, such as a group that used up its
+restart budget, see [Monitor status with kube-state-metrics](../kube_state_metrics/#example-alerts).
