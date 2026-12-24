@@ -325,6 +325,66 @@ func TestMaxConcurrentSlicesIgnoresTerminatingLWS(t *testing.T) {
 	require.NotContains(t, bySlice[2], rev1, "slice 2 must still wait while slice 1 holds the single slot")
 }
 
+func TestWaitingGroupsCanaryResumesAfterScaleToZero(t *testing.T) {
+	t.Parallel()
+	counts := [2]int32{4, 4}
+	ds := newMultiSliceDS(2, counts, [2]int{1, 1}, [2]int{}, "img:a")
+	setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+	setCanaryPercent(ds, 25)
+	allowCanaryScaling(ds)
+	old := disaggutils.ComputeDisaggregatedSetRevision(ds)
+	objects := seedMultiSliceLWS(ds, old, counts, time.Unix(1, 0))
+	target := setDSImage(ds, "img:b")
+	c := newTestClient(append(objects, ds)...)
+	r := newTestReconciler(c)
+	r.Record = &events.FakeRecorder{}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
+	tick := func() {
+		t.Helper()
+		_, err := r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+	}
+	setDemand := func(n int32) {
+		t.Helper()
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, ds))
+		for i := range ds.Spec.Roles {
+			ds.Spec.Roles[i].Spec.Replicas = ptr.To(n)
+		}
+		require.Equal(t, target, disaggutils.ComputeDisaggregatedSetRevision(ds))
+		require.NoError(t, c.Update(t.Context(), ds))
+	}
+
+	// Keep the first slice's new groups unready so the other slice has not started.
+	for range 16 {
+		tick()
+		lws := lwsRevisionsBySlice(t, c)[0][target][testRolePrefill]
+		if lws != nil && getLWSReplicas(lws) > 0 {
+			break
+		}
+	}
+	bySlice := lwsRevisionsBySlice(t, c)
+	require.NotNil(t, bySlice[0][target][testRolePrefill])
+	require.Positive(t, getLWSReplicas(bySlice[0][target][testRolePrefill]))
+	require.NotContains(t, bySlice[1], target)
+
+	for _, n := range []int32{0, 4} {
+		setDemand(n)
+		for range 40 {
+			tick()
+			syncAllLWSReady(t, c)
+		}
+		bySlice = lwsRevisionsBySlice(t, c)
+		for s := range 2 {
+			for _, role := range testRoleNames() {
+				a, b := bySlice[s][old][role], bySlice[s][target][role]
+				require.NotNil(t, a, "slice %d role %s lost its baseline at demand %d", s, role, n)
+				require.NotNil(t, b)
+				require.Equal(t, [2]int32{n * 3 / 4, n / 4}, [2]int32{getLWSReplicas(a), getLWSReplicas(b)}, "slice %d role %s", s, role)
+			}
+		}
+	}
+}
+
 func TestMaxConcurrentSlicesWaitingScalingPolicy(t *testing.T) {
 	t.Parallel()
 	type policyCase struct {
@@ -542,6 +602,33 @@ func TestMaxConcurrentSlicesWaitingSubRolesLayoutFreezeAndScaling(t *testing.T) 
 		}
 		return c, ds, rev0, slice1
 	}
+
+	t.Run("draining sub-roles before admission does not start the target", func(t *testing.T) {
+		c, ds, _, _ := newSubRoleSliceSetup(t, true, map[string]int{"a": 2, "b": 2})
+		setCanaryPercent(ds, 25)
+		allowCanaryScaling(ds)
+		for i := range ds.Spec.Roles[0].SubRoles {
+			ds.Spec.Roles[0].SubRoles[i].Replicas = ptr.To[int32](0)
+		}
+		target := setDSImage(ds, "img:new")
+		desired := resolveDesiredReplicasByRole(ds, nil)
+		r := newTestReconciler(c)
+		exec := r.createRollingUpdateExecutor()
+		ctx := t.Context()
+		for range 4 {
+			objects, err := r.LWSManager.ListForSlice(ctx, ds, 1, "")
+			require.NoError(t, err)
+			w := groupLWSBySlice(objects, 2, target)[1]
+			require.Nil(t, w.new)
+			require.Equal(t, sliceWaiting, r.classifySlice(ctx, exec, ds, 1, w, desired, nil), "a local resize must not claim a rollout slot")
+			_, err = r.reconcileWaitingSlice(ctx, exec, ds, 1, target, w, desired)
+			require.NoError(t, err)
+		}
+		stored, err := r.LWSManager.ListForSlice(ctx, ds, 1, "")
+		require.NoError(t, err)
+		require.Len(t, stored, 1)
+		require.Equal(t, "true", stored[0].Annotations[canaryStableAnnotation])
+	})
 
 	t.Run("same subRoles layout scales in Immediate direction on waiting slice", func(t *testing.T) {
 		t.Parallel()

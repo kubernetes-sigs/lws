@@ -279,6 +279,11 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 			}
 			return sliceWaiting
 		}
+		// With only the baseline present, its local resize (including a sub-role
+		// plan) is not a rollout step toward the next Groups canary revision.
+		if _, partial := canaryPercent(ds); partial && !unselected && len(workloads.old) == 1 && nonStableOld == 0 && canaryDimension(ds) == disaggregatedsetv1.CanaryDimensionGroups {
+			return sliceWaiting
+		}
 		// Multiple non-stable old revisions (e.g. A(stable)+B+C targeting D)
 		// means this slice was already mid-rollout.
 		if nonStableOld > 1 {
@@ -575,6 +580,15 @@ func (r *DisaggregatedSetReconciler) reconcileWaitingSlice(
 	if !ok {
 		return ctrl.Result{}, nil
 	}
+	// Before first admission the executor has not recorded a baseline. Preserve
+	// the live revision before scaling it to zero, not an already drained history.
+	_, partial := canaryPercent(ds)
+	if partial && canaryDimension(ds) == disaggregatedsetv1.CanaryDimensionGroups && scaleDownAllowed &&
+		newRevision == nil && len(oldRevisions) == 1 && revisionHasPositiveSpec(activeOld) && allRolesRequestedZero(ds, desiredReplicasByRole) {
+		if err := executor.recordCanaryStable(ctx, ds, activeOld, true, nil); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 
 	result := ctrl.Result{}
 	for i := range ds.Spec.Roles {
@@ -593,6 +607,15 @@ func (r *DisaggregatedSetReconciler) reconcileWaitingSlice(
 		result = earliestRequeue(result, roleResult)
 	}
 	return result, nil
+}
+
+func allRolesRequestedZero(ds *disaggregatedsetv1.DisaggregatedSet, desired map[string]int) bool {
+	for i := range ds.Spec.Roles {
+		if count, known := desired[ds.Spec.Roles[i].Name]; !known || count != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // singleActiveWaitingRevision returns the single old revision carrying replicas
