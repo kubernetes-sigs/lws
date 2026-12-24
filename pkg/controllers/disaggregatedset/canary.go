@@ -392,7 +392,7 @@ func (executor *RollingUpdateExecutor) reconcileCanaryRestoration(
 	if selectedStep == nil {
 		// Match forward recovery: only persistent scheduler rejection may spend
 		// the bounded availability fallback, after ordinary and bootstrap work.
-		unschedulable, err := executor.targetUnschedulableRoles(ctx, stable, inputs.allRoleNames, inputs.readiness)
+		unschedulable, err := targetUnschedulableRoles(ctx, stable, inputs.allRoleNames, inputs.readiness, inputs.pods)
 		if err != nil {
 			return ctrl.Result{}, true, err
 		}

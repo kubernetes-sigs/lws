@@ -1488,6 +1488,7 @@ func TestReconcileExistingRolloutBootstrapsThenWaitsForReadiness(t *testing.T) {
 		event := <-recorder.Events
 		assert.Contains(t, event, EventReasonRevisionDrainBlocked)
 		assert.Contains(t, event, "Waiting to retire an old revision for slice 0:")
+		assert.Empty(t, executor.stalledMessages, "a starting group is a wait, not a stall")
 	}
 	assert.Equal(t, 1.0, testutil.ToFloat64(surges)-surgesBefore, "recovery steps BootstrapSurge")
 }
@@ -1686,9 +1687,9 @@ func TestTargetUnschedulableRolesSkipsReadyRoles(t *testing.T) {
 		testRoleDecode:  pending,
 	}}
 
-	roles, err := executor.targetUnschedulableRoles(context.Background(), target, testRoleNames(), rolloutReadiness{
+	roles, err := targetUnschedulableRoles(context.Background(), target, testRoleNames(), rolloutReadiness{
 		ready.Name: {raw: 1, committed: 1},
-	})
+	}, newPodCache(executor.LWSManager))
 	require.NoError(t, err)
 	assert.Equal(t, []bool{false, true}, roles)
 	assert.Equal(t, 1, podListCalls)
@@ -3235,7 +3236,7 @@ func TestSubRoleMixedHistoricalLayouts(t *testing.T) {
 	assert.Equal(t, replicaReadiness{}, observed.role(old[0], "model/a"))
 	assert.Equal(t, replicaReadiness{}, observed.role(old[0], "model/b"))
 	assert.Equal(t, replicaReadiness{}, observed.role(old[1], "model"))
-	flags, err := newTestExecutor(partitioned.manager.client).targetUnschedulableRoles(t.Context(), old[1], []string{"model/a", "model/b"}, observed)
+	flags, err := targetUnschedulableRoles(t.Context(), old[1], []string{"model/a", "model/b"}, observed, newPodCache(partitioned.manager))
 	require.NoError(t, err)
 	require.Equal(t, []bool{false, true}, flags)
 	writes := 0

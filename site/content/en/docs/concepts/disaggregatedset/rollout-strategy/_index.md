@@ -149,6 +149,12 @@ A scale-up is judged against the new target. Raising Decode from 4 to 6 with `ma
 
 These checks govern ordinary rollout steps; they cannot prevent unrelated Pod or node failures or guarantee enough GPU capacity. For changing replica counts, see [Scaling during a rollout](../#scaling-during-a-rollout). The [design proposal](https://github.com/kubernetes-sigs/lws/tree/main/keps/766-DisaggregatedSet#n-dimensional-rolling-update-algorithm) also covers interrupted rollouts and bounded recovery.
 
+### When a rollout cannot progress
+
+A rollout can reach a state with no valid next step while old groups still wait for their replacements. For example, the scheduler keeps rejecting a replacement after the availability fallback spent its extra group, or a replacement group exhausts its `maxGroupRestarts`. When no replica change fits the budgets and every other group is Ready, `Progressing` becomes False with reason `RolloutStalled`. The message names each blocked slice, its roles and the held replacements, for example `for slice 0` and `model/x, model/y`. The controller records one `RolloutStalled` Warning event when the stall starts.
+
+Groups that are still starting or terminating can unblock the rollout, so the reason stays `RolloutInProgress` while they settle. Replacements that only wait for the scheduler after every old group has drained are a capacity wait, not a stall. To continue a stalled rollout, add capacity, recover the exhausted group, or change a blocked role's `maxSurge`, `maxUnavailable` or replicas. With `maxConcurrentSlices`, a stalled slice keeps its slot. A canary hold is a requested pause and keeps `Progressing` True. LeaderWorkerSet reports a rolling update that cannot progress the same way, so one alert on `Progressing` False with reason `RolloutStalled` covers both.
+
 ## Pace rollouts across slices
 
 For a multi-slice `DisaggregatedSet`, per-role `maxSurge` and `maxUnavailable` govern updates inside each slice. By default, every slice rolls in parallel.

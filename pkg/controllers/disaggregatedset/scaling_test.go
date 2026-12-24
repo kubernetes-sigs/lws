@@ -1173,7 +1173,7 @@ func assertMovingRolloutConverges(t *testing.T, executor *RollingUpdateExecutor,
 			readiness[lws.Name] = observed
 		}
 		inputs := rolloutInputs{allRoleNames: roleNames, targetReplicas: state.Target.DesiredReplicas,
-			config: state.Config, readiness: readiness, scaleUpDuringRollout: state.ScaleUpDuringRollout, scaleDownDuringRollout: state.ScaleDownDuringRollout}
+			config: state.Config, readiness: readiness, scaleUpDuringRollout: state.ScaleUpDuringRollout, scaleDownDuringRollout: state.ScaleDownDuringRollout, pods: newPodCache(executor.LWSManager)}
 		selected := disaggregatedsetutils.RevisionRoles{}
 		var observed RolloutState
 		var step *UpdateStep

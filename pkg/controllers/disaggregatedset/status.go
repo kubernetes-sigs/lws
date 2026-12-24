@@ -46,7 +46,8 @@ import (
 // canaryHeld reports that the rollout executor found every rolling slice
 // settled at the canary percentage in this reconcile. Nil means observation
 // is pending, so only an unchanged, previously verified hold can be retained.
-func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int, scalers map[string]*disaggregatedsetv1.DisaggregatedSetRoleScaler, canaryHeld *bool, canaryMessage string) error {
+// stalledMessages name the slices whose rollout cannot progress.
+func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int, scalers map[string]*disaggregatedsetv1.DisaggregatedSetRoleScaler, canaryHeld *bool, canaryMessage string, stalledMessages []string) error {
 	observed, err := r.LWSManager.collectRoleStatuses(ctx, ds, roleNames, revision, desiredReplicasByRole)
 	if err != nil {
 		return err
@@ -76,6 +77,11 @@ func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disag
 		condition.Type = string(disaggregatedsetv1.DisaggregatedSetProgressing)
 		condition.Reason, condition.Message = "RolloutInProgress", canaryMessage
 	}
+	if len(stalledMessages) > 0 && len(unresolvedRoles) == 0 {
+		condition.Type = string(disaggregatedsetv1.DisaggregatedSetProgressing)
+		condition.Status = metav1.ConditionFalse
+		condition.Reason, condition.Message = reasonRolloutStalled, joinStalledMessages(stalledMessages)
+	}
 	if canary != nil {
 		canary.Settled = condition.Reason == reasonCanaryHeld
 	}
@@ -84,6 +90,7 @@ func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disag
 		changed = true
 	}
 	holdStarted := condition.Reason == reasonCanaryHeld && progressingReason(ds) != reasonCanaryHeld
+	stallStarted := condition.Reason == reasonRolloutStalled && !rolloutStalled(ds)
 	changed = setDisaggregatedSetCondition(ds, condition) || changed
 	changed = setDisaggregatedSetCondition(ds, minimumReplicasAvailableCondition(ds, roleStatuses)) || changed
 	if ds.Status.TargetRevision != revision {
@@ -113,6 +120,9 @@ func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disag
 		// Once per hold, after the condition is written: not on every requeue
 		// while it lasts, nor again from a stale read of the previous status.
 		r.Record.Eventf(ds, nil, corev1.EventTypeNormal, EventReasonCanaryHeld, "Wait", "%s", condition.Message)
+	}
+	if err == nil && stallStarted {
+		r.Record.Eventf(ds, nil, corev1.EventTypeWarning, EventReasonRolloutStalled, "Update", "%s", condition.Message)
 	}
 	if errors.Is(err, errStatusPending) && scalerErr != nil {
 		// A normal status retry must not hide a scaler failure.
@@ -670,6 +680,16 @@ func listRoles(names []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(names[:maxConditionRoles], ", "), len(names)-maxConditionRoles)
 }
 
+// joinStalledMessages keeps the condition message within the API's length
+// limit when many slices stall together.
+func joinStalledMessages(messages []string) string {
+	const maxSlices = 3
+	if len(messages) <= maxSlices {
+		return strings.Join(messages, "; ")
+	}
+	return fmt.Sprintf("%s; and %d more slices", strings.Join(messages[:maxSlices], "; "), len(messages)-maxSlices)
+}
+
 // summarizeRoleStatuses projects public nested status into scaler keys and
 // checks that every parent and child has reached its published target.
 func summarizeRoleStatuses(statuses []disaggregatedsetv1.RoleStatus) (map[string]int32, bool) {
@@ -793,7 +813,14 @@ func setRoleStatuses(disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, role
 	return true
 }
 
-const reasonCanaryHeld = "CanaryHeld"
+const (
+	reasonCanaryHeld = "CanaryHeld"
+	// reasonRolloutStalled is the reason of Progressing=False while a rollout
+	// cannot progress, like ProgressDeadlineExceeded on a Deployment. A canary
+	// hold is a requested pause and keeps Progressing True. LeaderWorkerSet
+	// reports a stalled rolling update with the same status and reason.
+	reasonRolloutStalled = "RolloutStalled"
+)
 
 func disaggregatedSetCondition(disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, roleStatuses []disaggregatedsetv1.RoleStatus, available bool, unresolvedRoles []string, canaryHeld bool) metav1.Condition {
 	condType := disaggregatedsetv1.DisaggregatedSetProgressing
@@ -841,6 +868,13 @@ func canaryHold(roleStatuses []disaggregatedsetv1.RoleStatus) (string, bool) {
 		return "", false
 	}
 	return "groups on the current revision: " + strings.Join(counts, ", "), true
+}
+
+// rolloutStalled reports whether the status already says that the rollout
+// cannot progress.
+func rolloutStalled(ds *disaggregatedsetv1.DisaggregatedSet) bool {
+	c := meta.FindStatusCondition(ds.Status.Conditions, string(disaggregatedsetv1.DisaggregatedSetProgressing))
+	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == reasonRolloutStalled
 }
 
 func progressingReason(ds *disaggregatedsetv1.DisaggregatedSet) string {
@@ -894,13 +928,18 @@ func setDisaggregatedSetCondition(disaggregatedSet *disaggregatedsetv1.Disaggreg
 		if !exclusiveConditionTypes(cond.Type, newCondition.Type) {
 			continue
 		}
-		if cond.Status == metav1.ConditionTrue {
+		if cond.Status == metav1.ConditionTrue || (newCondition.Status == metav1.ConditionTrue && cond.Reason == reasonRolloutStalled) {
+			// A stalled Progressing condition is False already, and must not
+			// keep that reason once the set is Available.
+			//
 			// newCondition becoming true is exactly why this mutually-exclusive
 			// condition is now false, so it explains the flip with the same
 			// Reason/Message rather than leaving this condition's old (now
 			// contradictory) ones in place.
+			if cond.Status != metav1.ConditionFalse {
+				disaggregatedSet.Status.Conditions[i].LastTransitionTime = now
+			}
 			disaggregatedSet.Status.Conditions[i].Status = metav1.ConditionFalse
-			disaggregatedSet.Status.Conditions[i].LastTransitionTime = now
 			disaggregatedSet.Status.Conditions[i].ObservedGeneration = newCondition.ObservedGeneration
 			disaggregatedSet.Status.Conditions[i].Reason = newCondition.Reason
 			disaggregatedSet.Status.Conditions[i].Message = newCondition.Message
