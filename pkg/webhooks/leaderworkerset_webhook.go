@@ -153,6 +153,7 @@ var _ admission.Validator[*v1.LeaderWorkerSet] = &LeaderWorkerSetWebhook{}
 // ValidateCreate implements admission.Validator[*v1.LeaderWorkerSet] so a webhook will be registered for the type
 func (r *LeaderWorkerSetWebhook) ValidateCreate(ctx context.Context, lws *v1.LeaderWorkerSet) (admission.Warnings, error) {
 	allErrs := r.generalValidate(lws)
+	allErrs = append(allErrs, ValidateVolumeClaimTemplateDataSources(field.NewPath("spec"), &lws.Spec)...)
 	allErrs = append(allErrs, ValidateTPUSubGroupOnWrite(field.NewPath("spec"), nil, &lws.Spec)...)
 	allErrs = append(allErrs, r.validateScheduling(ctx, nil, lws)...)
 	allErrs = append(allErrs, r.validateVolcanoTopology(nil, lws)...)
@@ -240,16 +241,7 @@ func (r *LeaderWorkerSetWebhook) validateVolumeClaimTemplatesUpdate(ctx context.
 // to the StatefulSets, with the defaults the API server fills in, so that
 // writing a default explicitly does not count as a change.
 func normalizedPVCApplyConfigs(namespace string, templates []corev1.PersistentVolumeClaim) []*coreapplyv1.PersistentVolumeClaimApplyConfiguration {
-	lws := &v1.LeaderWorkerSet{}
-	lws.Namespace = namespace
-	lws.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = templates
-	configs := controllerutils.GetPVCApplyConfiguration(lws)
-	for _, cfg := range configs {
-		if cfg.Spec != nil && cfg.Spec.VolumeMode == nil {
-			cfg.Spec.WithVolumeMode(corev1.PersistentVolumeFilesystem)
-		}
-	}
-	return configs
+	return controllerutils.NormalizedPVCApplyConfiguration(namespace, templates)
 }
 
 func (r *LeaderWorkerSetWebhook) validateVolcanoTopology(oldLws, lws *v1.LeaderWorkerSet) field.ErrorList {
@@ -443,6 +435,33 @@ func (r *LeaderWorkerSetWebhook) generalValidate(lws *v1.LeaderWorkerSet) field.
 	if normalizeGroupIdentity(lws.Spec.GroupIdentity) == v1.GroupIdentityHash {
 		if maxLen := utilvalidation.DNS1035LabelMaxLength - HashNameSuffixLen(&lws.Spec); len(lws.Name) > maxLen {
 			allErrs = append(allErrs, field.Invalid(metadataPath.Child("name"), lws.Name, fmt.Sprintf("must be no more than %d characters with groupIdentity Hash", maxLen)))
+		}
+	}
+	return allErrs
+}
+
+// ValidateVolumeClaimTemplateDataSources rejects claim templates whose
+// dataSource and dataSourceRef are both set but point at different objects,
+// or whose dataSourceRef sets a namespace next to dataSource. Kubernetes
+// rejects such a PersistentVolumeClaim, and volumeClaimTemplates cannot be
+// changed after creation, so the LeaderWorkerSet would be stuck. It runs on
+// create only: the templates are immutable, so an update cannot introduce
+// the combination, and an object stored by an earlier release (which dropped
+// both fields) must stay updatable.
+func ValidateVolumeClaimTemplateDataSources(specPath *field.Path, spec *v1.LeaderWorkerSetSpec) field.ErrorList {
+	var allErrs field.ErrorList
+	for i, pvc := range spec.LeaderWorkerTemplate.VolumeClaimTemplates {
+		ds, ref := pvc.Spec.DataSource, pvc.Spec.DataSourceRef
+		if ds == nil || ref == nil {
+			continue
+		}
+		path := specPath.Child("leaderWorkerTemplate", "volumeClaimTemplates").Index(i).Child("spec")
+		if ptr.Deref(ref.Namespace, "") != "" {
+			allErrs = append(allErrs, field.Invalid(path.Child("dataSourceRef", "namespace"), *ref.Namespace, "may not be specified when dataSource is set"))
+			continue
+		}
+		if ptr.Deref(ds.APIGroup, "") != ptr.Deref(ref.APIGroup, "") || ds.Kind != ref.Kind || ds.Name != ref.Name {
+			allErrs = append(allErrs, field.Invalid(path.Child("dataSource"), ds, "must match dataSourceRef"))
 		}
 	}
 	return allErrs

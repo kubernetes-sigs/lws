@@ -2247,3 +2247,59 @@ func TestDisaggregatedSetTPUSubGroup(t *testing.T) {
 		require.ErrorContains(t, err, divergeDetail)
 	})
 }
+
+func TestDisaggregatedSetVolumeClaimTemplateDataSources(t *testing.T) {
+	webhook := &DisaggregatedSetWebhook{}
+	ctx := context.Background()
+	build := func(dsName, refName string) *disaggv1.DisaggregatedSet {
+		claim := corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "weights"}}
+		if dsName != "" {
+			claim.Spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: dsName}
+		}
+		if refName != "" {
+			claim.Spec.DataSourceRef = &corev1.TypedObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: refName}
+		}
+		return &disaggv1.DisaggregatedSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: "default"},
+			Spec: disaggv1.DisaggregatedSetSpec{
+				Roles: []disaggv1.DisaggregatedRoleSpec{{
+					Name: "prefill",
+					LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{
+						Spec: leaderworkerset.LeaderWorkerSetSpec{
+							Replicas: ptr.To(int32(1)),
+							LeaderWorkerTemplate: leaderworkerset.LeaderWorkerTemplate{
+								VolumeClaimTemplates: []corev1.PersistentVolumeClaim{claim},
+							},
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	if _, err := webhook.ValidateCreate(ctx, build("a", "a")); err != nil {
+		t.Errorf("ValidateCreate() with matching data sources error = %v, want nil", err)
+	}
+	_, err := webhook.ValidateCreate(ctx, build("a", "b"))
+	if err == nil || !strings.Contains(err.Error(), "must match dataSourceRef") {
+		t.Errorf("ValidateCreate() with mismatched data sources error = %v, want a data source match error", err)
+	}
+
+	// A role stored with the mismatch stays updatable when its template is unchanged.
+	legacy := build("a", "b")
+	same := legacy.DeepCopy()
+	same.Annotations = map[string]string{"note": "still updatable"}
+	if _, err := webhook.ValidateUpdate(ctx, legacy, same); err != nil {
+		t.Errorf("ValidateUpdate() of a legacy role with unchanged templates error = %v, want nil", err)
+	}
+	// The same holds when the legacy role is scaled.
+	scaled := legacy.DeepCopy()
+	scaled.Spec.Roles[0].Spec.Replicas = ptr.To(int32(2))
+	if _, err := webhook.ValidateUpdate(ctx, legacy, scaled); err != nil {
+		t.Errorf("ValidateUpdate() scaling a legacy role error = %v, want nil", err)
+	}
+	// A valid role cannot be updated to a mismatch.
+	if _, err := webhook.ValidateUpdate(ctx, build("a", "a"), build("a", "b")); err == nil {
+		t.Errorf("ValidateUpdate() introducing mismatched data sources error = nil, want a data source match error")
+	}
+}

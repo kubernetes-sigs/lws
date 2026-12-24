@@ -3100,7 +3100,7 @@ func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
 				t.Fatalf("updateConditions() unexpected error: %v", err)
 			}
 
-			stsConfig, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, 0, 2, nil, "rev-1")
+			stsConfig, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, nil, 0, 2, nil, "rev-1")
 			if err != nil {
 				t.Fatalf("constructLeaderStatefulSetApplyConfigurationWithBaseline() unexpected error: %v", err)
 			}

@@ -44,8 +44,11 @@ func (r *LeaderWorkerSetReconciler) rollingUpdateParameters(ctx context.Context,
 }
 
 // SSAWithStatefulset applies the leader StatefulSet with no rollout baseline.
+// SSAWithStatefulset applies the leader StatefulSet with no rollout baseline.
+// It passes no leader StatefulSet, so the claim templates of the LeaderWorkerSet
+// are applied as they are.
 func (r *LeaderWorkerSetReconciler) SSAWithStatefulset(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, partition, replicas int32, revisionKey string) error {
-	return r.applyLeaderStatefulSet(ctx, lws, partition, replicas, nil, revisionKey)
+	return r.applyLeaderStatefulSet(ctx, lws, nil, partition, replicas, nil, revisionKey)
 }
 
 // SSAWithDeployment applies the leader Deployment with no rollout baseline.
@@ -72,5 +75,5 @@ func rollingUpdatePartition(states []replicaState, stsReplicas int32, rollingSte
 // constructLeaderStatefulSetApplyConfiguration constructs the applied
 // configuration for the leader StatefulSet with no rollout baseline.
 func constructLeaderStatefulSetApplyConfiguration(lws *leaderworkerset.LeaderWorkerSet, partition, replicas int32, revisionKey string) (*appsapplyv1.StatefulSetApplyConfiguration, error) {
-	return constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, partition, replicas, nil, revisionKey)
+	return constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, nil, partition, replicas, nil, revisionKey)
 }
