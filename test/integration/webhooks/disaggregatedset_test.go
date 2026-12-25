@@ -366,6 +366,26 @@ var _ = ginkgo.Describe("disaggregatedset External role rollout budgets", func()
 	)
 })
 
+var _ = ginkgo.Describe("disaggregatedset role scheduling", func() {
+	ginkgo.It("rejects roles[].spec.scheduling that the child LeaderWorkerSet webhook would reject", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-ns-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+		// The suite runs without the WorkloadAwareScheduling gate and without a
+		// scheduler provider, so the child LeaderWorkerSet could not be created.
+		disagg := wrappers.BuildDisaggregatedSet("role-scheduling", ns.Name).
+			WithRole("prefill", 1, "nginx:1.14.2").
+			WithRole("decode", 1, "nginx:1.14.2").Obj()
+		for i := range disagg.Spec.Roles {
+			disagg.Spec.Roles[i].Spec.RolloutStrategy.Type = leaderworkerset.RollingUpdateStrategyType
+			disagg.Spec.Roles[i].Spec.StartupPolicy = leaderworkerset.LeaderCreatedStartupPolicy
+		}
+		disagg.Spec.Roles[0].Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{}
+		err := k8sClient.Create(ctx, disagg)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")))
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.scheduling: Required value: requires a configured scheduler provider")))
+	})
+})
+
 var _ = ginkgo.Describe("disaggregatedset group identity", func() {
 
 	var ns *corev1.Namespace

@@ -737,6 +737,200 @@ func TestKubernetesProviderDoesNotCreatePodGroupsWhenWorkloadCreationFails(t *te
 	assert.False(t, podGroupCreated, "PodGroup must not be created before its Workload")
 }
 
+// dropSchedulingConstraints mimics an API server with the
+// TopologyAwareWorkloadScheduling feature gate disabled, which drops the field
+// from Workload templates on create.
+func dropSchedulingConstraints(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	if workload, ok := obj.(*schedulingv1beta1.Workload); ok {
+		for i := range workload.Spec.PodGroupTemplates {
+			workload.Spec.PodGroupTemplates[i].SchedulingConstraints = nil
+		}
+	}
+	return createWithGeneratedUID(ctx, c, obj, opts...)
+}
+
+func TestKubernetesProviderReportsDroppedSchedulingConstraints(t *testing.T) {
+	ctx := context.Background()
+	topology := &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+		Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		template string
+		lws      func() *leaderworkerset.LeaderWorkerSet
+	}{
+		{
+			name:     "whole LWS",
+			template: lwsWorkloadTemplateName,
+			lws: func() *leaderworkerset.LeaderWorkerSet {
+				l := testScheduledLWS()
+				l.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+					SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+						Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+					},
+					SchedulingConstraints: topology,
+				}
+				return l
+			},
+		},
+		{
+			name:     "replica",
+			template: replicaWorkloadTemplateName,
+			lws: func() *leaderworkerset.LeaderWorkerSet {
+				l := testScheduledLWS()
+				l.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{SchedulingConstraints: topology}
+				return l
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := tc.lws()
+			podGroupCreated := false
+			fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*schedulingv1beta1.PodGroup); ok {
+						podGroupCreated = true
+					}
+					return dropSchedulingConstraints(ctx, c, obj, opts...)
+				},
+			}).Build()
+			provider := NewKubernetesProvider(fakeClient)
+
+			// The first reconcile creates the Workload and sees the field dropped.
+			// It stops before any PodGroup, so nothing is scheduled without the
+			// constraint the user asked for.
+			err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+			require.Error(t, err)
+			assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+			assert.Contains(t, err.Error(), "TopologyAwareWorkloadScheduling")
+			assert.Contains(t, err.Error(), fmt.Sprintf("%q", tc.template))
+			assert.False(t, podGroupCreated, "no PodGroup may be created from a Workload that lost its constraints")
+
+			// Later reconciles find the stored Workload and report the same
+			// reason instead of generic immutable drift.
+			err = provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+			require.Error(t, err)
+			assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+			assert.NotContains(t, err.Error(), "drift")
+			assert.False(t, podGroupCreated)
+		})
+	}
+
+	// Role mode is the only shape with more than one template, and the worker
+	// leaf is the second one. A check that stops at the first template reports
+	// nothing for a Workload that kept the leader constraints and dropped the
+	// worker ones.
+	t.Run("worker leaf only", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+			Leader: &leaderworkerset.LeaderWorkerSetLeaderScheduling{},
+			Worker: &leaderworkerset.LeaderWorkerSetWorkerScheduling{SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{
+				Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+			}},
+		}
+		podGroupCreated := false
+		fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*schedulingv1beta1.PodGroup); ok {
+					podGroupCreated = true
+				}
+				return dropSchedulingConstraints(ctx, c, obj, opts...)
+			},
+		}).Build()
+		provider := NewKubernetesProvider(fakeClient)
+
+		err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err)
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+		assert.Contains(t, err.Error(), fmt.Sprintf("%q", workerWorkloadTemplateName))
+		assert.False(t, podGroupCreated)
+	})
+
+	// The provider reads through the manager's cache, so between a failed
+	// reconcile and the next one the informer can still be missing the
+	// Workload: the UID-indexed list comes back empty, Create reports
+	// AlreadyExists, and the Get after it is the only place the stored object
+	// is seen. Without the check there, that reconcile returns success and
+	// creates PodGroups from a Workload that lost its constraints.
+	t.Run("AlreadyExists with a stale ownership index", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling.SchedulingPolicy = &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+			Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+		}
+		lws.Spec.Scheduling.SchedulingConstraints = topology
+		podGroupCreated := false
+		hideFromList := false
+		var lists, gets int
+		fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := obj.(*schedulingv1beta1.WorkloadList); !ok || !hideFromList {
+					return c.List(ctx, obj, opts...)
+				}
+				lists++
+				return nil
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*schedulingv1beta1.Workload); ok {
+					gets++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*schedulingv1beta1.PodGroup); ok {
+					podGroupCreated = true
+				}
+				return dropSchedulingConstraints(ctx, c, obj, opts...)
+			},
+		}).Build()
+		provider := NewKubernetesProvider(fakeClient)
+
+		err := provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err)
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+
+		hideFromList = true
+		err = provider.ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err, "the Workload is only reachable through the Get after AlreadyExists")
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+		assert.Positive(t, lists)
+		assert.Positive(t, gets)
+		assert.False(t, podGroupCreated)
+	})
+
+	t.Run("empty constraints count as dropped", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{SchedulingConstraints: topology}
+		fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if workload, ok := obj.(*schedulingv1beta1.Workload); ok {
+					for i := range workload.Spec.PodGroupTemplates {
+						workload.Spec.PodGroupTemplates[i].SchedulingConstraints = &schedulingv1beta1.PodGroupSchedulingConstraints{}
+					}
+				}
+				return createWithGeneratedUID(ctx, c, obj, opts...)
+			},
+		}).Build()
+		err := NewKubernetesProvider(fakeClient).ReconcileScheduling(ctx, lws, 2, "revision-1")
+		require.Error(t, err)
+		assert.Equal(t, ReasonSchedulingConstraintsDropped, ReconcileErrorReason(err))
+	})
+
+	t.Run("constraints kept by the API server", func(t *testing.T) {
+		lws := testScheduledLWS()
+		lws.Spec.Scheduling.Replica = &leaderworkerset.LeaderWorkerSetReplicaScheduling{SchedulingConstraints: topology}
+		provider := NewKubernetesProvider(newKubernetesFakeClientBuilder().Build())
+		require.NoError(t, provider.ReconcileScheduling(ctx, lws, 2, "revision-1"))
+		require.NoError(t, provider.ReconcileScheduling(ctx, lws, 2, "revision-1"))
+	})
+
+	t.Run("templates without constraints are not checked", func(t *testing.T) {
+		lws := testScheduledLWS()
+		fakeClient := newKubernetesFakeClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Create: dropSchedulingConstraints}).Build()
+		provider := NewKubernetesProvider(fakeClient)
+		require.NoError(t, provider.ReconcileScheduling(ctx, lws, 2, "revision-1"))
+	})
+}
+
 func TestKubernetesProviderIdempotentReconcileDoesNotWrite(t *testing.T) {
 	ctx := context.Background()
 	lws := testScheduledLWS()
@@ -1210,6 +1404,100 @@ func TestUpdateMutablePodGroupFieldsMinCountPolicy(t *testing.T) {
 			got := &schedulingv1beta1.PodGroup{}
 			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(stored), got))
 			assert.Equal(t, tc.wantMinCount, got.Spec.SchedulingPolicy.Gang.MinCount)
+		})
+	}
+}
+
+func TestUpdateMutableWorkloadFields(t *testing.T) {
+	ctx := context.Background()
+	lws := testScheduledLWS()
+	lws.Spec.Scheduling = &leaderworkerset.LeaderWorkerSetScheduling{
+		Replica: &leaderworkerset.LeaderWorkerSetReplicaScheduling{
+			SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{
+				Gang: &schedulingv1alpha3.WorkloadCompositePodGroupGangSchedulingPolicy{},
+			},
+			SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+				Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+			},
+		},
+	}
+	desired, err := buildFlatWorkload(lws)
+	require.NoError(t, err)
+	require.Len(t, desired.Spec.PodGroupTemplates, 1)
+	require.NotNil(t, desired.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang)
+	require.Equal(t, int32(3), desired.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount)
+
+	const drift = "immutable scheduling configuration drift"
+	for _, tc := range []struct {
+		name string
+		// edit makes the stored Workload differ from the desired one.
+		edit       func(*schedulingv1beta1.Workload)
+		wantErr    string
+		wantWrites int
+	}{
+		{name: "matching Workload is not written", edit: func(*schedulingv1beta1.Workload) {}},
+		{name: "gang minCount is updated", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = 2
+		}, wantWrites: 1},
+		{name: "missing set name label is restored", edit: func(w *schedulingv1beta1.Workload) { w.Labels = nil }, wantWrites: 1},
+		{name: "other controller owner", edit: func(w *schedulingv1beta1.Workload) {
+			w.OwnerReferences[0].UID = "other-uid"
+		}, wantErr: "not controlled by the expected LeaderWorkerSet UID"},
+		{name: "controllerRef names another LeaderWorkerSet", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.ControllerRef.Name = "other-lws"
+		}, wantErr: "not controlled by the expected LeaderWorkerSet UID"},
+		{name: "extra PodGroup template", edit: func(w *schedulingv1beta1.Workload) {
+			extra := *w.Spec.PodGroupTemplates[0].DeepCopy()
+			extra.Name = "extra"
+			w.Spec.PodGroupTemplates = append(w.Spec.PodGroupTemplates, extra)
+		}, wantErr: "immutable PodGroup template set drift"},
+		{name: "renamed PodGroup template", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].Name = "renamed"
+		}, wantErr: "immutable PodGroup template set drift"},
+		{name: "gang policy switched to basic", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingPolicy = schedulingv1beta1.PodGroupSchedulingPolicy{Basic: &schedulingv1beta1.BasicSchedulingPolicy{}}
+		}, wantErr: drift},
+		{name: "scheduling constraints changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingConstraints.Topology[0].Key = "kubernetes.io/hostname"
+		}, wantErr: drift},
+		{name: "resource claims changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].ResourceClaims = []schedulingv1beta1.PodGroupResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("gpu")}}
+		}, wantErr: drift},
+		{name: "disruption mode changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].DisruptionMode = &schedulingv1beta1.DisruptionMode{All: &schedulingv1beta1.AllDisruptionMode{}}
+		}, wantErr: drift},
+		{name: "priorityClassName changed", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].PriorityClassName = "other-priority"
+		}, wantErr: drift},
+		{name: "minCount change does not hide drift", edit: func(w *schedulingv1beta1.Workload) {
+			w.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = 2
+			w.Spec.PodGroupTemplates[0].PriorityClassName = "other-priority"
+		}, wantErr: drift},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := desired.DeepCopy()
+			tc.edit(stored)
+			writes := 0
+			fakeClient := newKubernetesFakeClientBuilder().WithObjects(stored).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					writes++
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			current := &schedulingv1beta1.Workload{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(stored), current))
+
+			err := updateMutableWorkloadFields(ctx, fakeClient, current, desired.DeepCopy())
+			assert.Equal(t, tc.wantWrites, writes)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			got := &schedulingv1beta1.Workload{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(stored), got))
+			assert.Equal(t, int32(3), got.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount)
+			assert.Equal(t, lws.Name, got.Labels[leaderworkerset.SetNameLabelKey])
 		})
 	}
 }

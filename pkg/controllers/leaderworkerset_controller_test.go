@@ -1546,7 +1546,7 @@ func TestGetUpdatedRevision(t *testing.T) {
 				tc.modifyRevision(revision)
 			}
 
-			updatedRevision, err := reconciler.getUpdatedRevision(context.TODO(), tc.lws, revision)
+			updatedRevision, _, err := reconciler.getUpdatedRevision(context.TODO(), tc.lws, revision)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1681,14 +1681,14 @@ func TestGetUpdatedRevisionRecordsPlacementInLegacyRevision(t *testing.T) {
 			}
 
 			// A later reconcile of the unchanged object keeps the revision.
-			if updated, err := reconciler.getUpdatedRevision(ctx, tc.live, migrated); err != nil || updated != nil {
+			if updated, _, err := reconciler.getUpdatedRevision(ctx, tc.live, migrated); err != nil || updated != nil {
 				t.Errorf("unchanged object after re-recording: update = %v, err = %v; want no update", updated != nil, err)
 			}
 
 			// A placement change now creates a new revision, so it rolls out.
 			next := tc.next.DeepCopy()
 			next.Generation = tc.live.Generation
-			updated, err := reconciler.getUpdatedRevision(ctx, next, migrated)
+			updated, _, err := reconciler.getUpdatedRevision(ctx, next, migrated)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1776,7 +1776,7 @@ func TestRecordPlacementInLegacyRevisionBeforeComparing(t *testing.T) {
 			if got, want := revisionutils.GetRevisionKey(migrated), revisionutils.GetRevisionKey(legacy); got != want {
 				t.Fatalf("re-recorded revision key = %q, want %q", got, want)
 			}
-			updated, err := reconciler.getUpdatedRevision(ctx, live, migrated)
+			updated, _, err := reconciler.getUpdatedRevision(ctx, live, migrated)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2510,6 +2510,25 @@ func TestCalculateLWSUnreadyReplicas(t *testing.T) {
 		want          int32
 	}{
 		{
+			name:          "Degraded replicas count as unready during a rollout",
+			states:        []replicaState{{degraded: true, updated: true}, {ready: true, updated: true}},
+			lwsReplicas:   2,
+			rolloutActive: true,
+			want:          1,
+		},
+		{
+			name:        "Degraded replicas are left out without a rollout",
+			states:      []replicaState{{degraded: true, updated: true}, {ready: true, updated: true}},
+			lwsReplicas: 2,
+			want:        0,
+		},
+		{
+			name:        "other unready replicas still count without a rollout",
+			states:      []replicaState{{degraded: true, updated: true}, {ready: false, updated: true}},
+			lwsReplicas: 3,
+			want:        2,
+		},
+		{
 			name:        "all desired replicas ready and updated",
 			states:      []replicaState{{ready: true, updated: true}, {ready: true, updated: true}},
 			lwsReplicas: 2,
@@ -3032,5 +3051,145 @@ func TestRolloutFloorPercentageRoundsToZero(t *testing.T) {
 	states := []replicaState{{ready: true}, {ready: true}, {ready: true}, {ready: true}}
 	if partition := rollingUpdatePartitionWithFloor(states, floor, 4, 0); partition != 3 {
 		t.Fatalf("rollingUpdatePartitionWithFloor() = %d, want 3", partition)
+	}
+}
+
+func TestNilTemplateSizeDefaultsToOne(t *testing.T) {
+	ctx := context.Background()
+	lws := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		Replica(1).
+		RolloutStrategy(leaderworkerset.RolloutStrategy{
+			Type: leaderworkerset.RollingUpdateStrategyType,
+			RollingUpdateConfiguration: &leaderworkerset.RollingUpdateConfiguration{
+				MaxUnavailable: intstr.FromInt32(1),
+				MaxSurge:       intstr.FromInt32(0),
+				Partition:      ptr.To[int32](0),
+			},
+		}).
+		Obj()
+	lws.Spec.LeaderWorkerTemplate.Size = nil
+
+	template, err := buildLeaderPodTemplateApplyConfiguration(lws, "rev-1")
+	if err != nil {
+		t.Fatalf("buildLeaderPodTemplateApplyConfiguration() unexpected error: %v", err)
+	}
+	if got := template.Annotations[leaderworkerset.SizeAnnotationKey]; got != "1" {
+		t.Fatalf("leader size annotation = %q, want %q", got, "1")
+	}
+
+	scheme := runtime.NewScheme()
+	_ = leaderworkerset.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws).Build()
+	reconciler := &LeaderWorkerSetReconciler{
+		Client: k8sClient,
+		Scheme: scheme,
+		Record: events.NewFakeRecorder(10),
+	}
+
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: lws.Name, Namespace: lws.Namespace},
+		Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)},
+	}
+	if _, _, _, err := reconciler.getReplicaStatesAndLeaders(ctx, lws, sts, 1, "rev-1"); err != nil {
+		t.Fatalf("getReplicaStatesAndLeaders() unexpected error: %v", err)
+	}
+	if _, _, err := reconciler.updateConditions(ctx, lws, "rev-1", 1); err != nil {
+		t.Fatalf("updateConditions() unexpected error: %v", err)
+	}
+}
+
+func TestNilRollingUpdateConfigDoesNotPanic(t *testing.T) {
+	ctx := context.Background()
+
+	lwsNilConfig := wrappers.BuildBasicLeaderWorkerSet("test-sample", "default").
+		Replica(2).
+		Size(1).
+		RolloutStrategy(leaderworkerset.RolloutStrategy{
+			Type:                       leaderworkerset.RollingUpdateStrategyType,
+			RollingUpdateConfiguration: nil,
+		}).Obj()
+
+	lwsNilPartition := lwsNilConfig.DeepCopy()
+	lwsNilPartition.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkerset.RollingUpdateConfiguration{
+		MaxUnavailable: intstr.FromInt32(1),
+		MaxSurge:       intstr.FromInt32(0),
+		Partition:      nil,
+	}
+
+	for name, lws := range map[string]*leaderworkerset.LeaderWorkerSet{
+		"nil rollingUpdateConfiguration": lwsNilConfig,
+		"nil partition":                  lwsNilPartition,
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = leaderworkerset.AddToScheme(scheme)
+			_ = appsv1.AddToScheme(scheme)
+			_ = corev1.AddToScheme(scheme)
+
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws).Build()
+			reconciler := &LeaderWorkerSetReconciler{
+				Client: k8sClient,
+				Scheme: scheme,
+				Record: events.NewFakeRecorder(10),
+			}
+
+			cfg := rollingUpdateConfigOrDefault(lws)
+			if cfg == nil || cfg.Partition == nil || *cfg.Partition != 0 {
+				t.Fatalf("rollingUpdateConfigOrDefault() Partition = %v, want 0", cfg)
+			}
+			if cfg.MaxUnavailable != intstr.FromInt32(1) || cfg.MaxSurge != intstr.FromInt32(0) {
+				t.Fatalf("rollingUpdateConfigOrDefault() = %+v, want MaxUnavailable=1, MaxSurge=0", cfg)
+			}
+			if name == "nil partition" && lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition != nil {
+				t.Fatalf("rollingUpdateConfigOrDefault() mutated lws Partition to %v", *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition)
+			}
+
+			surge, unavailable, err := scaleRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, 2)
+			if err != nil {
+				t.Fatalf("scaleRollingUpdateBudget() unexpected error: %v", err)
+			}
+			if surge != 0 || unavailable != 1 {
+				t.Fatalf("scaleRollingUpdateBudget() = (%d, %d), want (0, 1)", surge, unavailable)
+			}
+
+			floor, err := rolloutFloor(lws, 2, 2)
+			if err != nil {
+				t.Fatalf("rolloutFloor() unexpected error: %v", err)
+			}
+			if floor != 1 {
+				t.Fatalf("rolloutFloor() = %d, want 1", floor)
+			}
+
+			plan, err := reconciler.planRollingUpdate(ctx, lws, nil, "rev-1", false)
+			if err != nil {
+				t.Fatalf("planRollingUpdate(nil sts) unexpected error: %v", err)
+			}
+			if plan.partition != 0 || plan.replicas != 2 {
+				t.Fatalf("planRollingUpdate(nil sts) = %+v, want partition=0, replicas=2", plan)
+			}
+
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: lws.Name, Namespace: lws.Namespace},
+				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](2)},
+			}
+			if _, err := reconciler.planRollingUpdate(ctx, lws, sts, "rev-1", false); err != nil {
+				t.Fatalf("planRollingUpdate(nil sts.RollingUpdate) unexpected error: %v", err)
+			}
+
+			if _, _, err := reconciler.updateConditions(ctx, lws, "rev-1", 2); err != nil {
+				t.Fatalf("updateConditions() unexpected error: %v", err)
+			}
+
+			stsConfig, err := constructLeaderStatefulSetApplyConfigurationWithBaseline(lws, 0, 2, nil, "rev-1")
+			if err != nil {
+				t.Fatalf("constructLeaderStatefulSetApplyConfigurationWithBaseline() unexpected error: %v", err)
+			}
+			if stsConfig.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable.IntVal != 1 {
+				t.Fatalf("expected MaxUnavailable=1, got %+v", stsConfig.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable)
+			}
+		})
 	}
 }

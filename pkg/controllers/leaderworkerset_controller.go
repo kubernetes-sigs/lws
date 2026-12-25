@@ -118,6 +118,10 @@ const (
 	// GroupRestartBackoff indicates that group recreation is delayed by restart backoff.
 	GroupRestartBackoff = "GroupRestartBackoff"
 
+	// GroupFrozen indicates that group recreation was skipped because the group
+	// is frozen for inspection.
+	GroupFrozen = "GroupFrozen"
+
 	// InvalidTemplate is the condition reason recorded when the API server
 	// permanently rejects the rendered workload template, so retries can never
 	// succeed without a spec change.
@@ -241,8 +245,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	var updatedRevision *appsv1.ControllerRevision
+	var restoredTemplate *leaderworkerset.LeaderWorkerTemplate
 	if leaderSts != nil {
-		updatedRevision, err = r.getUpdatedRevision(ctx, lws, revision)
+		updatedRevision, restoredTemplate, err = r.getUpdatedRevision(ctx, lws, revision)
 		if err != nil {
 			log.Error(err, "Validating if LWS has been updated")
 			return ctrl.Result{}, err
@@ -298,7 +303,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	if err := r.applyLeaderStatefulSet(ctx, lws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
+	leaderLws := withRevisionPodTemplates(lws, restoredTemplate)
+
+	if err := r.applyLeaderStatefulSet(ctx, leaderLws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
 			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader statefulset %s: %v", lws.Name, err)
 		} else {
@@ -314,9 +321,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if leaderSts == nil {
 		// An event is logged to track sts creation.
 		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsProgressing, Create, "Created leader statefulset %s", lws.Name)
-	} else if !lwsUpdated && partition < *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition {
+	} else if !lwsUpdated && partition < statefulSetPartition(leaderSts) {
 		// An event is logged to track update progress.
-		oldPartition := *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition
+		oldPartition := statefulSetPartition(leaderSts)
 		var updateMsg string
 		if oldPartition-1 == partition {
 			updateMsg = fmt.Sprintf("Updating replica %d", partition)
@@ -767,9 +774,42 @@ func raiseBaselineToReady(baseline int32, states []replicaState, lwsReplicas int
 	return min(lwsReplicas, max(baseline, countReadyStates(states)))
 }
 
+func rollingUpdateConfigOrDefault(lws *leaderworkerset.LeaderWorkerSet) *leaderworkerset.RollingUpdateConfiguration {
+	if cfg := lws.Spec.RolloutStrategy.RollingUpdateConfiguration; cfg != nil {
+		if cfg.Partition != nil {
+			return cfg
+		}
+		copyCfg := *cfg
+		copyCfg.Partition = ptr.To[int32](0)
+		return &copyCfg
+	}
+	return &leaderworkerset.RollingUpdateConfiguration{
+		MaxUnavailable: intstr.FromInt32(1),
+		MaxSurge:       intstr.FromInt32(0),
+		Partition:      ptr.To[int32](0),
+	}
+}
+
+func desiredRollingUpdatePartition(lws *leaderworkerset.LeaderWorkerSet) int32 {
+	if lws.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
+		return 0
+	}
+	return ptr.Deref(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition, 0)
+}
+
+func statefulSetPartition(sts *appsv1.StatefulSet) int32 {
+	if sts.Spec.UpdateStrategy.RollingUpdate == nil {
+		return 0
+	}
+	return ptr.Deref(sts.Spec.UpdateStrategy.RollingUpdate.Partition, 0)
+}
+
 // scaleRollingUpdateBudget resolves maxSurge (rounded up) and maxUnavailable
 // (rounded down) against replicas, without the zero-budget fallback.
 func scaleRollingUpdateBudget(config *leaderworkerset.RollingUpdateConfiguration, replicas int) (maxSurge, maxUnavailable int, err error) {
+	if config == nil {
+		return 0, 1, nil
+	}
 	maxSurge, err = intstr.GetScaledValueFromIntOrPercent(&config.MaxSurge, replicas, true)
 	if err != nil {
 		return 0, 0, err
@@ -806,7 +846,7 @@ func resolveRollingUpdateBudget(config *leaderworkerset.RollingUpdateConfigurati
 // baseline while additions are still Pending.
 func rolloutFloor(lws *leaderworkerset.LeaderWorkerSet, baseline, lwsReplicas int32) (int32, error) {
 	effectiveBaseline := min(baseline, lwsReplicas)
-	config := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	config := rollingUpdateConfigOrDefault(lws)
 	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(&config.MaxUnavailable, int(effectiveBaseline), false)
 	if err != nil {
 		return 0, err
@@ -838,7 +878,7 @@ func (r *LeaderWorkerSetReconciler) supersedingRolloutBaseline(ctx context.Conte
 	}
 	// Check the previous revision with its own group size. The StatefulSet
 	// template still carries it, and it can differ from the spec.
-	previousSize := *lws.Spec.LeaderWorkerTemplate.Size
+	previousSize := ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1)
 	if size, err := parseNonNegativeInt32(sts.Spec.Template.Annotations[leaderworkerset.SizeAnnotationKey]); err == nil && size > 0 {
 		previousSize = size
 	}
@@ -865,7 +905,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 	log := ctrl.LoggerFrom(ctx).WithValues("leaderworkerset", klog.KObj(lws))
 	ctx = ctrl.LoggerInto(ctx, log)
 	lwsReplicas := *lws.Spec.Replicas
-	userPartition := *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition
+	userPartition := desiredRollingUpdatePartition(lws)
 
 	// readyGroups and updatedReadyGroups are filled by the cases that read
 	// replica states and logged with the plan, so a rollout that the floor
@@ -959,7 +999,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 		}, nil
 	}
 
-	partition := *sts.Spec.UpdateStrategy.RollingUpdate.Partition
+	partition := statefulSetPartition(sts)
 	hasRolloutBaseline := sts.Annotations[rolloutBaselineAnnotationKey] != ""
 	stsObserved := sts.Status.ObservedGeneration == 0 || sts.Status.ObservedGeneration >= sts.Generation
 	var (
@@ -1370,8 +1410,8 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 	readyNonDegradedCount, degradedGroupCount, desiredDegradedGroupCount := 0, 0, 0
 	unschedulableGroupCount := 0
 	partitionedUpdatedNonBurstCount, partitionedCurrentNonBurstCount, partitionedUpdatedAndReadyCount := 0, 0, 0
-	defaultSize := *lws.Spec.LeaderWorkerTemplate.Size
-	lwsPartition := *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition
+	defaultSize := ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1)
+	lwsPartition := desiredRollingUpdatePartition(lws)
 
 	// Iterate through all leaderPods.
 	for _, pod := range leaderPodList.Items {
@@ -1624,7 +1664,7 @@ func (r *LeaderWorkerSetReconciler) getReplicaStatesAndLeaders(
 	stsReplicas int32,
 	revisionKey string,
 ) ([]replicaState, []*corev1.Pod, bool, error) {
-	return r.readReplicaStatesAndLeaders(ctx, lws, leaderSts, stsReplicas, revisionKey, *lws.Spec.LeaderWorkerTemplate.Size, true)
+	return r.readReplicaStatesAndLeaders(ctx, lws, leaderSts, stsReplicas, revisionKey, ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1), true)
 }
 
 // readReplicaStatesAndLeaders computes replica states from the informer cache.
@@ -1719,12 +1759,13 @@ func (r *LeaderWorkerSetReconciler) readReplicaStatesAndLeaders(
 		}
 		// An exhausted group is unready until it is recovered, and keeps its
 		// terminated leader under the cleanup finalizer, so it is recorded as
-		// Degraded before the terminating and worker checks. A leader that is
-		// not terminating yet keeps its revision as on the other paths.
+		// Degraded before the terminating and worker checks. The retained leader
+		// still shows the group's revision, so a finished rollout does not wait
+		// for it.
 		if leaderPod.Annotations[leaderworkerset.GroupRestartBudgetExhaustedAnnotationKey] == "true" {
 			states[idx] = replicaState{
 				degraded: true,
-				updated:  leaderPod.DeletionTimestamp == nil && leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
+				updated:  leaderPodAtTargetRevision(leaderPod, leaderSts, revisionKey),
 			}
 			continue
 		}
@@ -2495,21 +2536,29 @@ func (r *LeaderWorkerSetReconciler) recordPlacementInRevision(ctx context.Contex
 	return migrated, nil
 }
 
-func (r *LeaderWorkerSetReconciler) getUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, error) {
+func (r *LeaderWorkerSetReconciler) getUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, revision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, *leaderworkerset.LeaderWorkerTemplate, error) {
 	currentRevision, err := revisionutils.NewRevision(ctx, r.Client, lws, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	if !revisionutils.EqualRevision(currentRevision, revision) {
-		// If raw bytes differ but the revision is semantically equivalent, avoid triggering a spurious rolling update.
-		if revisionutils.SetMatchesRevision(lws, currentRevision, revision, r.revisionEqualityCache) {
-			return nil, nil
-		}
-		return currentRevision, nil
+	if revisionutils.EqualRevision(currentRevision, revision) {
+		return nil, nil, nil
 	}
+	if match, template := revisionutils.MatchRevision(lws, currentRevision, revision, r.revisionEqualityCache); match {
+		return nil, template, nil
+	}
+	return currentRevision, nil, nil
+}
 
-	return nil, nil
+// Preserve the recorded pod order without rolling back live metadata or recovery settings.
+func withRevisionPodTemplates(lws *leaderworkerset.LeaderWorkerSet, template *leaderworkerset.LeaderWorkerTemplate) *leaderworkerset.LeaderWorkerSet {
+	if template == nil {
+		return lws
+	}
+	copied := *lws
+	copied.Spec.LeaderWorkerTemplate.LeaderTemplate = template.LeaderTemplate
+	copied.Spec.LeaderWorkerTemplate.WorkerTemplate = template.WorkerTemplate
+	return &copied
 }
 
 // buildLeaderPodTemplateApplyConfiguration constructs the leader pod template
@@ -2537,7 +2586,7 @@ func buildLeaderPodTemplateApplyConfiguration(lws *leaderworkerset.LeaderWorkerS
 		leaderworkerset.RevisionKey:         revisionKey,
 	})
 	podAnnotations := make(map[string]string)
-	podAnnotations[leaderworkerset.SizeAnnotationKey] = strconv.Itoa(int(*lws.Spec.LeaderWorkerTemplate.Size))
+	podAnnotations[leaderworkerset.SizeAnnotationKey] = strconv.Itoa(int(ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1)))
 	// The template may carry controller-managed placement annotations written
 	// before admission rejected them. A stale Own or Preferred value would
 	// otherwise survive the stamp below and make an All or Required policy run

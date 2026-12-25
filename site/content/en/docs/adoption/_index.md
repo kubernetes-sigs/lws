@@ -2,6 +2,8 @@
 title: "Adopters"
 linkTitle: "Adopters"
 weight: 30
+# This page stays current across all documentation versions.
+github_branch: main
 menu:
   main:
     weight: 30

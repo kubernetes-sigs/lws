@@ -23,6 +23,9 @@ import (
 	"fmt"
 	"hash"
 	"hash/fnv"
+	"reflect"
+	"sort"
+	"strconv"
 
 	"github.com/davecgh/go-spew/spew"
 	appsv1 "k8s.io/api/apps/v1"
@@ -33,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	jsonutil "k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/klog/v2"
@@ -78,7 +82,7 @@ func NewRevision(ctx context.Context, k8sClient client.Client, lws *leaderworker
 				leaderworkerset.SetNameLabelKey: lws.Name,
 			},
 			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind(lws.Kind)),
+				*metav1.NewControllerRef(lws, leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet")),
 			},
 			Annotations: map[string]string{
 				placementRecordedAnnotationKey: "true",
@@ -351,14 +355,100 @@ type revisionEqualityCacheKey struct {
 	autoComputeDomainEnabled bool
 }
 
+// env is order-sensitive ($(VAR) can refer to earlier entries); tolerations is atomic.
+var unorderedListKeys = map[string]string{
+	"volumes": "name",
+	"ports":   "containerPort",
+}
+
+func normalizeUnorderedLists(raw []byte) (map[string]interface{}, error) {
+	var obj map[string]interface{}
+	if err := jsonutil.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	sortUnorderedLists(obj)
+	return obj, nil
+}
+
+func sortUnorderedLists(node interface{}) {
+	switch typed := node.(type) {
+	case map[string]interface{}:
+		for key, value := range typed {
+			keyField, isUnordered := unorderedListKeys[key]
+			list, isList := value.([]interface{})
+			if !isUnordered || !isList {
+				sortUnorderedLists(value)
+				continue
+			}
+			if len(list) > 1 && sortableByKey(list, keyField) {
+				sort.SliceStable(list, func(i, j int) bool {
+					return keyOf(list[i], keyField) < keyOf(list[j], keyField)
+				})
+			}
+			for _, item := range list {
+				sortUnorderedLists(item)
+			}
+		}
+	case []interface{}:
+		for _, item := range typed {
+			sortUnorderedLists(item)
+		}
+	}
+}
+
+// sortableByKey reports whether every element carries a unique string form of
+// keyField, which is what makes sorting by it a stable canonical order.
+func sortableByKey(list []interface{}, keyField string) bool {
+	seen := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		key := keyOf(item, keyField)
+		if key == "" {
+			return false
+		}
+		if _, duplicated := seen[key]; duplicated {
+			return false
+		}
+		seen[key] = struct{}{}
+	}
+	return true
+}
+
+func keyOf(item interface{}, keyField string) string {
+	element, ok := item.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	if keyField == "containerPort" {
+		port, ok := element[keyField].(int64)
+		if !ok {
+			return ""
+		}
+		protocol, _ := element["protocol"].(string)
+		if protocol == "" {
+			protocol = "TCP"
+		}
+		return strconv.FormatInt(port, 10) + "/" + protocol
+	}
+	value, _ := element[keyField].(string)
+	return value
+}
+
 // SetMatchesRevision returns true if the proposedRevision (generated from the current LWS spec)
 // semantically matches the existingRevision, even when their raw bytes differ due to serialization
-// changes across LWS or client-go versions (e.g., "creationTimestamp": null vs omitted).
+// changes across LWS or client-go versions (e.g., "creationTimestamp": null vs omitted), or due to
+// the reordering of a Pod template list that Kubernetes models as a keyed set (e.g. volumes).
 // It works by applying the existing revision back to the LWS, re-generating a patch with the
-// current serialization format, and comparing the raw bytes.
+// current serialization format, and comparing the two after normalizing unordered lists.
 // Results are cached in the provided LRU cache to avoid expensive reconstruction on every reconcile.
 // This function adapts the approach in https://github.com/kubernetes/kubernetes/pull/135017.
 func SetMatchesRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision *appsv1.ControllerRevision, existingRevision *appsv1.ControllerRevision, cache *lru.Cache) bool {
+	match, _ := MatchRevision(lws, proposedRevision, existingRevision, cache)
+	return match
+}
+
+// MatchRevision also returns the read-only recorded template when rendering from
+// the live order would change the leader workload under an unchanged revision.
+func MatchRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision, existingRevision *appsv1.ControllerRevision, cache *lru.Cache) (bool, *leaderworkerset.LeaderWorkerTemplate) {
 	cacheKey := revisionEqualityCacheKey{
 		lwsUID:                   lws.UID,
 		lwsGeneration:            lws.Generation,
@@ -366,23 +456,32 @@ func SetMatchesRevision(lws *leaderworkerset.LeaderWorkerSet, proposedRevision *
 		revisionResourceVersion:  existingRevision.ResourceVersion,
 		autoComputeDomainEnabled: lws.Annotations[leaderworkerset.AutoComputeDomainAnnotationKey] == leaderworkerset.AutoComputeDomainEnabled,
 	}
-	if _, ok := cache.Get(cacheKey); ok {
-		return true
+	if cached, ok := cache.Get(cacheKey); ok {
+		return true, cached.(*leaderworkerset.LeaderWorkerTemplate)
 	}
 
 	latestLws, err := ApplyRevision(lws, existingRevision)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	reconstructedPatch, err := getPatch(latestLws)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	if bytes.Equal(proposedRevision.Data.Raw, reconstructedPatch) {
-		cache.Add(cacheKey, struct{}{})
-		return true
+	var template *leaderworkerset.LeaderWorkerTemplate
+	if !bytes.Equal(proposedRevision.Data.Raw, reconstructedPatch) {
+		proposed, err := normalizeUnorderedLists(proposedRevision.Data.Raw)
+		if err != nil {
+			return false, nil
+		}
+		reconstructed, err := normalizeUnorderedLists(reconstructedPatch)
+		if err != nil || !reflect.DeepEqual(proposed, reconstructed) {
+			return false, nil
+		}
+		template = &latestLws.Spec.LeaderWorkerTemplate
 	}
-	return false
+	cache.Add(cacheKey, template)
+	return true, template
 }
 
 // TruncateRevisions cleans up all other controller revisions except the currentRevision.

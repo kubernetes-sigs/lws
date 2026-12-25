@@ -85,6 +85,19 @@ func readSubRolePlan(lws *leaderv1.LeaderWorkerSet) (*subRolePlan, error) {
 }
 
 func subRoleCounts(lws *leaderv1.LeaderWorkerSet, key string) (map[string]int, error) {
+	counts, err := readSubRoleCounts(lws, key)
+	if err != nil {
+		return nil, err
+	}
+	if key == subRoleReplicasAnnotation && counts != nil && countSubRoles(counts) != int(getLWSReplicas(lws)) {
+		return nil, fmt.Errorf("issued sub-role counts must sum to physical replicas")
+	}
+	return counts, nil
+}
+
+// readSubRoleCounts validates a count annotation without comparing issued
+// counts to spec.replicas, which a foreign write can change.
+func readSubRoleCounts(lws *leaderv1.LeaderWorkerSet, key string) (map[string]int, error) {
 	if lws.Annotations[key] == "" {
 		return nil, nil
 	}
@@ -97,9 +110,6 @@ func subRoleCounts(lws *leaderv1.LeaderWorkerSet, key string) (map[string]int, e
 	}
 	if err := validateSubRoleCounts(counts); err != nil {
 		return nil, err
-	}
-	if key == subRoleReplicasAnnotation && countSubRoles(counts) != int(getLWSReplicas(lws)) {
-		return nil, fmt.Errorf("issued sub-role counts must sum to physical replicas")
 	}
 	return counts, nil
 }
@@ -300,7 +310,11 @@ func (m *LeaderWorkerSetManager) syncSubRoles(ctx context.Context, ds *disaggv1.
 		return state, fmt.Errorf("LeaderWorkerSet %s is not owned by DisaggregatedSet %s", lws.Name, ds.Name)
 	}
 	var err error
-	if state.issued, err = subRoleCounts(lws, subRoleReplicasAnnotation); err != nil {
+	// Every controller write keeps spec.replicas equal to the issued sum. Read the
+	// issued counts even when a foreign write (kubectl scale or an HPA on the LWS)
+	// changed spec.replicas, so saveSubRoles restores it, as scale does for an
+	// ordinary role.
+	if state.issued, err = readSubRoleCounts(lws, subRoleReplicasAnnotation); err != nil {
 		return state, err
 	}
 	if state.plan, err = readSubRolePlan(lws); err != nil {
@@ -313,6 +327,11 @@ func (m *LeaderWorkerSetManager) syncSubRoles(ctx context.Context, ds *disaggv1.
 	}
 	// Accepted assignments finish even if baseline metadata or new requests are invalid.
 	if state.pending != nil {
+		// Assignments wait for the issued physical count, so undo a foreign
+		// spec.replicas write first. saveSubRoles keeps the plan and Ready floor.
+		if state.issued != nil && countSubRoles(state.issued) != int(getLWSReplicas(lws)) {
+			return state, m.saveSubRoles(ctx, state)
+		}
 		return state, m.syncSubRoleAssignments(ctx, state)
 	}
 	if state.initial, err = subRoleCounts(lws, disaggv1.InitialSubRoleReplicasAnnotationKey); err != nil {

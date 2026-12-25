@@ -616,6 +616,44 @@ func TestMaxConcurrentSlicesWaitingSubRolesLayoutFreezeAndScaling(t *testing.T) 
 		require.Equal(t, map[string]int{"a": 3, "b": 1}, issued)
 	})
 
+	for _, policy := range []disaggv1.RolloutScalingPolicy{disaggv1.RolloutScalingImmediate, disaggv1.RolloutScalingDeferred} {
+		t.Run(fmt.Sprintf("external replica change on waiting slice under %s scaling", policy), func(t *testing.T) {
+			t.Parallel()
+			c, ds, rev0, slice1 := newSubRoleSliceSetup(t, true, map[string]int{"a": 2, "b": 2})
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(ds), ds))
+			ds.Spec.ScalingPolicy = &disaggv1.DisaggregatedSetScalingPolicy{ScaleUpDuringRollout: policy, ScaleDownDuringRollout: policy}
+			ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image = "img:v1"
+			rev1 := disaggutils.ComputeDisaggregatedSetRevision(ds)
+			require.NotEqual(t, rev0, rev1)
+			require.NoError(t, c.Update(t.Context(), ds))
+
+			got := &leaderv1.LeaderWorkerSet{}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(slice1.lws), got))
+			got.Spec.Replicas = ptr.To[int32](5)
+			require.NoError(t, c.Update(t.Context(), got))
+
+			r := newTestReconciler(c)
+			r.Record = &events.FakeRecorder{}
+			for range 2 {
+				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+				require.NoError(t, err)
+			}
+
+			bySlice := lwsRevisionsBySlice(t, c)
+			require.Contains(t, bySlice[0], rev1, "slice 0 must be admitted")
+			require.NotContains(t, bySlice[1], rev1, "slice 1 must wait")
+
+			// Like an ordinary role, a waiting role keeps its replicas while scaling is deferred.
+			want := int32(5)
+			if policy == disaggv1.RolloutScalingImmediate {
+				want = 4
+			}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(slice1.lws), got))
+			require.EqualValues(t, want, getLWSReplicas(got))
+			require.JSONEq(t, `{"a":2,"b":2}`, got.Annotations[subRoleReplicasAnnotation])
+		})
+	}
+
 	layoutChanges := []struct {
 		name         string
 		startSubRole bool

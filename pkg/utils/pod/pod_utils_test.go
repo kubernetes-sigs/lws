@@ -101,6 +101,32 @@ func TestContainerRestarted(t *testing.T) {
 	}
 }
 
+func TestPodFailedAndPodTerminal(t *testing.T) {
+	tests := []struct {
+		name         string
+		phase        corev1.PodPhase
+		wantFailed   bool
+		wantTerminal bool
+	}{
+		{name: "Pending", phase: corev1.PodPending},
+		{name: "Running", phase: corev1.PodRunning},
+		{name: "Failed", phase: corev1.PodFailed, wantFailed: true, wantTerminal: true},
+		{name: "Succeeded", phase: corev1.PodSucceeded, wantFailed: false, wantTerminal: true},
+		{name: "Unknown", phase: corev1.PodUnknown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := corev1.Pod{Status: corev1.PodStatus{Phase: tc.phase}}
+			if got := PodFailed(pod); got != tc.wantFailed {
+				t.Errorf("PodFailed() = %t, want %t", got, tc.wantFailed)
+			}
+			if got := PodTerminal(pod); got != tc.wantTerminal {
+				t.Errorf("PodTerminal() = %t, want %t", got, tc.wantTerminal)
+			}
+		})
+	}
+}
+
 func TestAddLWSVariables(t *testing.T) {
 	tests := []struct {
 		name                     string

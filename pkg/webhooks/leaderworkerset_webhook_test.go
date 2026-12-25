@@ -604,6 +604,37 @@ func TestLeaderWorkerSetValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("nil partition in rolling update configuration defaults to 0", func(t *testing.T) {
+		lws := &v1.LeaderWorkerSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-lws",
+				Namespace: "default",
+			},
+			Spec: v1.LeaderWorkerSetSpec{
+				Replicas: ptr.To[int32](2),
+				LeaderWorkerTemplate: v1.LeaderWorkerTemplate{
+					Size: ptr.To[int32](2),
+				},
+				RolloutStrategy: v1.RolloutStrategy{
+					Type: v1.RollingUpdateStrategyType,
+					RollingUpdateConfiguration: &v1.RollingUpdateConfiguration{
+						MaxUnavailable: intstr.FromInt32(1),
+						MaxSurge:       intstr.FromInt32(0),
+					},
+				},
+			},
+		}
+		if err := webhook.Default(ctx, lws); err != nil {
+			t.Fatalf("defaulting LeaderWorkerSet: %v", err)
+		}
+		if lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition == nil || *lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition != 0 {
+			t.Fatalf("expected partition to default to 0, got %v", lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition)
+		}
+		if _, err := webhook.ValidateCreate(ctx, lws); err != nil {
+			t.Errorf("validating defaulted LeaderWorkerSet: %v", err)
+		}
+	})
+
 	t.Run("missing subgroup size should return a validation error", func(t *testing.T) {
 		lws := &v1.LeaderWorkerSet{
 			ObjectMeta: metav1.ObjectMeta{

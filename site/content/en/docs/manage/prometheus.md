@@ -7,65 +7,108 @@ description: >
 ---
 
 
-This page shows how you configure LWS to use prometheus metrics.
+Use a Prometheus Operator ServiceMonitor to scrape metrics from the LWS controller manager.
 
 ## Before you begin
 
-Make sure you the following conditions are set:
-
 - A Kubernetes cluster is running.
 - The kubectl command-line tool has communication with your cluster.
-- Prometheus is [installed](https://prometheus-operator.dev/docs/getting-started/installation/)
-- Cert Manager can be optionally [installed](https://cert-manager.io/docs/installation/)
+- [Prometheus Operator](https://prometheus-operator.dev/docs/getting-started/installation/)
+  and the ServiceMonitor CRD are installed.
+- For metrics certificate verification, install
+  [cert-manager](https://cert-manager.io/docs/installation/).
 
 LWS supports either Kustomize or installation via a Helm chart.
 
 ### Kustomize Installation
 
-1. Enable `prometheus` in `config/default/kustomization.yaml` and uncomment all sections with 'PROMETHEUS'.
+In `config/default/kustomization.yaml`, uncomment `../prometheus` in `resources`,
+then apply the manifests from the repository root.
+
+```shell
+kubectl apply --server-side -k config/default
+```
 
 #### Kustomize Prometheus with certificates
 
-If you want to enable TLS verification for the metrics endpoint, follow the directions below.
+To verify the metrics server certificate, make the following changes before
+applying the manifests.
 
-1. Set `internalCertManagement.enable` to `false` in the LWS configuration.
-2. Comment out the `internalcert` folder in `config/default/kustomization.yaml`.
-3. Enable `cert-manager` in `config/default/kustomization.yaml` and uncomment all sections with 'CERTMANAGER'.
-4. To enable secure metrics with TLS protection, uncomment all sections with 'PROMETHEUS-WITH-CERTS'.
+1. Follow the [cert-manager Kustomize configuration](../cert_manager/#kustomize-installation).
+2. In `config/default/kustomization.yaml`, enable `cert_metrics_manager_patch.yaml`
+   to mount the metrics certificate in the controller manager.
+3. In `config/components/prometheus/kustomization.yaml`, enable the
+   `monitor_tls_patch.yaml` patch under `[PROMETHEUS-WITH-CERTS]`.
 
 ### Helm Installation
 
 #### Prometheus installation
 
-LWS can also supports helm deployment for Prometheus.
+Set `enablePrometheus` in your Helm values file and pass the file with
+`--values` when you [install LWS](../../installation/#install-by-helm) or
+[upgrade it](../../installation/#upgrade-by-helm).
 
-1. Set `enablePrometheus` in your values.yaml file to true.
+```yaml
+enablePrometheus: true
+```
+
+The chart creates the ServiceMonitor in the LWS release namespace. Check that
+your Prometheus instance selects that namespace and the ServiceMonitor's labels.
+If your instance selects a release label, set `serviceMonitor.extraLabels`
+to match it. In this example, Prometheus selects `release: platform-monitoring`.
+
+```yaml
+enablePrometheus: true
+serviceMonitor:
+  extraLabels:
+    release: platform-monitoring
+```
+
+The chart's RoleBinding references the `prometheus-k8s` and `prometheus-operator`
+ServiceAccounts in the `monitoring` namespace. If your installation uses other
+ServiceAccounts, grant them the corresponding discovery permissions in the
+LWS namespace.
+
+The Prometheus ServiceAccount also needs `get` permission on the non-resource
+URL `/metrics`. A namespaced RoleBinding cannot grant this permission, and LWS
+returns `403 Forbidden` to an authenticated scraper that lacks it. The
+`prometheus-k8s` ServiceAccount in kube-prometheus already has this permission.
+
+If your Prometheus ServiceAccount lacks this permission, bind it to the chart's
+`<fullname>-metrics-reader` ClusterRole. For example, with an LWS release named
+`lws` and a ServiceAccount named `prometheus` in `platform-monitoring`, run:
+
+```shell
+kubectl create clusterrolebinding lws-prometheus-metrics-reader \
+  --clusterrole=lws-metrics-reader \
+  --serviceaccount=platform-monitoring:prometheus
+```
+
+Replace the ClusterRole and ServiceAccount names and the ServiceAccount
+namespace as needed.
 
 #### Helm Prometheus with certificates
 
-If you want to secure the metrics endpoints with external certificates:
-
-1. Set `internalCertManagement.enable` to `false` in the LWS configuration.
-2. Set both `enableCertManager` and `enablePrometheus` to true.
-3. Provide values for the tlsConfig, see the example below:
-
-An example for your tlsConfig in the helm chart could be as follows:
+Enable both Prometheus and cert-manager in your Helm values file.
 
 ```yaml
-...
-metrics:
-  prometheusNamespace: monitoring
-# tls configs for serviceMonitor
-  serviceMonitor:
-    tlsConfig:
-      serverName: lws-controller-manager-metrics-service.lws-system.svc
-      ca:
-        secret:
-          name: lws-metrics-server-cert
-          key: ca.crt
+enablePrometheus: true
+enableCertManager: true
 ```
 
-The secrets must reference the cert manager generated secrets.
+The chart sets the ServiceMonitor's TLS server name from the metrics Service
+and release namespace. The ServiceMonitor uses the CA from the Secret that
+cert-manager populates.
+
+Wait for the metrics certificate and check the ServiceMonitor. The commands
+use release `lws` and namespace `lws-system`.
+
+```shell
+kubectl -n lws-system wait --for=condition=Ready certificate/lws-metrics-cert --timeout=5m
+kubectl -n lws-system get servicemonitor lws-controller-manager-metrics-monitor
+```
+
+In Prometheus, verify that the LWS `/metrics` targets are up.
 
 ## LWS metrics
 
@@ -76,5 +119,10 @@ Besides the [controller-runtime metrics](https://book.kubebuilder.io/reference/m
 | `lws_group_recreations_total` | `namespace`, `name`, `reason` | Groups the pod controller recreated by deleting their leader pod. `reason` is `PodRestart` when the restart policy recreated the group after a container of the group restarted or a pod of the group was deleted, and `UpgradeSplit` when an LWS upgrade split the group across PodGroups. |
 | `lws_group_restart_budget_exhausted_total` | `namespace`, `name` | Groups terminated because they used up `maxGroupRestarts`. Such a group stays down until it is recovered explicitly. |
 | `lws_group_restart_backoffs_total` | `namespace`, `name` | Group recreations delayed by `restartBackoff`. |
+| `lws_disaggregatedset_slice_rollouts_started_total` | `namespace`, `name` | Slice rollouts that started: a DisaggregatedSet slice began to roll to another revision. A rollout of a DisaggregatedSet with 10 slices counts 10 times. |
+| `lws_disaggregatedset_slice_rollouts_completed_total` | `namespace`, `name` | Slice rollouts that completed: the slice's old revisions are drained and its target revision is Ready. |
+| `lws_disaggregatedset_rollout_recovery_steps_total` | `namespace`, `name`, `reason` | DisaggregatedSet rollout steps that went past `maxSurge` or `maxUnavailable` to unblock the rollout. `reason` is `BootstrapSurge` when the step created a target replica without a free `maxSurge` slot, `AvailabilityFallback` when it retired old replicas past `maxUnavailable` to release capacity for target Pods the scheduler reports as unschedulable, and `ZeroTargetRelease` when it released a group of a role whose target is 0 past `maxUnavailable` because the scheduler keeps rejecting a peer role's replacement. |
 
-`namespace` and `name` identify the LeaderWorkerSet. Its series start at 0 when the controller first reconciles it, so that `rate()` and `increase()` see the first event, and are removed when the LeaderWorkerSet is deleted.
+`namespace` and `name` identify the LeaderWorkerSet, or the DisaggregatedSet for the `lws_disaggregatedset_*` counters. An object's series start at 0 when its controller first reconciles it and are removed when the object is deleted. `rate()` and `increase()` see the first event only if Prometheus scraped the 0 before it.
+
+A slice's rollout counts once when it starts and once when it completes, even if the controller emits its `RollingUpdateStarted` or `RollingUpdateCompleted` event again. It starts when the controller creates the slice's target revision, also while a canary holds the slice's groups on the old one. A rollback to a revision whose LeaderWorkerSets still exist counts as a start too, without a `RollingUpdateStarted` event.
