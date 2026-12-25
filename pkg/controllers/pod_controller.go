@@ -1934,11 +1934,9 @@ func constructWorkerStatefulSetApplyConfiguration(leaderPod corev1.Pod, lws lead
 	if topologyKey := leaderPod.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; topologyKey != "" {
 		podAnnotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
 	}
-	if subGroupPolicy := currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy; subGroupPolicy != nil {
+	if subGroupPolicy := currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy; subGroupPolicy != nil && subGroupPolicy.SubGroupSize != nil {
 		podAnnotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey] = string(ptr.Deref(subGroupPolicy.Type, leaderworkerset.SubGroupPolicyTypeLeaderWorker))
-		if subGroupPolicy.SubGroupSize != nil {
-			podAnnotations[leaderworkerset.SubGroupSizeAnnotationKey] = strconv.Itoa(int(*subGroupPolicy.SubGroupSize))
-		}
+		podAnnotations[leaderworkerset.SubGroupSizeAnnotationKey] = strconv.Itoa(int(*subGroupPolicy.SubGroupSize))
 		if topologyKey := leaderPod.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey]; topologyKey != "" {
 			podAnnotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] = topologyKey
 		}

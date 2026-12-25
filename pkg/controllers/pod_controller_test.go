@@ -4352,6 +4352,9 @@ func TestConstructWorkerStatefulSetNilSubGroupSize(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sample-0",
 			Namespace: "default",
+			Annotations: map[string]string{
+				leaderworkerset.SubGroupExclusiveKeyAnnotationKey: "rack",
+			},
 			Labels: map[string]string{
 				leaderworkerset.SetNameLabelKey:         "test-sample",
 				leaderworkerset.WorkerIndexLabelKey:     "0",
@@ -4367,10 +4370,13 @@ func TestConstructWorkerStatefulSetNilSubGroupSize(t *testing.T) {
 		t.Fatalf("constructWorkerStatefulSetApplyConfiguration() unexpected error: %v", err)
 	}
 	annotations := stsConfig.Spec.Template.Annotations
-	if got := annotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey]; got != string(leaderworkerset.SubGroupPolicyTypeLeaderWorker) {
-		t.Errorf("subgroup-policy-type annotation = %q, want %q", got, string(leaderworkerset.SubGroupPolicyTypeLeaderWorker))
-	}
-	if _, ok := annotations[leaderworkerset.SubGroupSizeAnnotationKey]; ok {
-		t.Errorf("unexpected %q annotation when SubGroupSize is nil", leaderworkerset.SubGroupSizeAnnotationKey)
+	for _, key := range []string{
+		leaderworkerset.SubGroupPolicyTypeAnnotationKey,
+		leaderworkerset.SubGroupSizeAnnotationKey,
+		leaderworkerset.SubGroupExclusiveKeyAnnotationKey,
+	} {
+		if _, ok := annotations[key]; ok {
+			t.Errorf("unexpected %q annotation when SubGroupSize is nil", key)
+		}
 	}
 }

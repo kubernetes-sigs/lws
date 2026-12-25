@@ -2586,11 +2586,9 @@ func buildLeaderPodTemplateApplyConfiguration(lws *leaderworkerset.LeaderWorkerS
 	if topologyKey, ok := utils.ExclusiveTopologyKey(lws); ok {
 		podAnnotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
 	}
-	if subGroupPolicy := lws.Spec.LeaderWorkerTemplate.SubGroupPolicy; subGroupPolicy != nil {
+	if subGroupPolicy := lws.Spec.LeaderWorkerTemplate.SubGroupPolicy; subGroupPolicy != nil && subGroupPolicy.SubGroupSize != nil {
 		podAnnotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey] = string(ptr.Deref(subGroupPolicy.Type, leaderworkerset.SubGroupPolicyTypeLeaderWorker))
-		if subGroupPolicy.SubGroupSize != nil {
-			podAnnotations[leaderworkerset.SubGroupSizeAnnotationKey] = strconv.Itoa(int(*subGroupPolicy.SubGroupSize))
-		}
+		podAnnotations[leaderworkerset.SubGroupSizeAnnotationKey] = strconv.Itoa(int(*subGroupPolicy.SubGroupSize))
 		if topologyKey, ok := utils.SubGroupExclusiveTopologyKey(lws); ok {
 			podAnnotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] = topologyKey
 		}
