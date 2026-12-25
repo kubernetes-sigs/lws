@@ -896,7 +896,7 @@ func TestCountedRolloutsSkipOnlyRepeats(t *testing.T) {
 	assert.Empty(t, counted.sets, "a set without entries is dropped")
 }
 
-func TestRetargetNeedsACountedEvent(t *testing.T) {
+func TestRetargetNeedsAPreviousObservation(t *testing.T) {
 	var counted countedRollouts
 	ds := testManagerDS("test")
 	ds.UID = ""
@@ -905,6 +905,9 @@ func TestRetargetNeedsACountedEvent(t *testing.T) {
 	assert.False(t, counted.retarget(ds, 1, "B"), "nothing was counted for slice 1")
 	assert.True(t, counted.retarget(ds, 0, "B"))
 	assert.False(t, counted.retarget(ds, 0, "B"), "a repeated start is not counted")
+	ds.UID = "new-uid"
+	assert.False(t, counted.retarget(ds, 0, "A"), "a new UID does not inherit the previous target")
+	assert.True(t, counted.retarget(ds, 0, "B"), "a second target for the new UID counts")
 }
 
 func TestCleanupDrainedLWSRetainsAtMostOneMarker(t *testing.T) {
