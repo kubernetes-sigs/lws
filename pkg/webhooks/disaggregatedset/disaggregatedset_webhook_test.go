@@ -388,6 +388,16 @@ func TestChildAdmissionConstraints(t *testing.T) {
 }
 
 func TestRoleSchedulingChildAdmission(t *testing.T) {
+	tierKey := schedulerprovider.VolcanoNetworkTopologyTierAnnotationKey
+	modeKey := schedulerprovider.VolcanoNetworkTopologyModeAnnotationKey
+	// The LeaderWorkerSet webhook checks the topology annotations with or
+	// without spec.scheduling.
+	topologyOnly := func(annotations map[string]string) func(*disaggv1.DisaggregatedSet) {
+		return func(ds *disaggv1.DisaggregatedSet) {
+			ds.Spec.Roles[0].Spec.Scheduling = nil
+			ds.Spec.Roles[0].Annotations = annotations
+		}
+	}
 	for _, tc := range []struct {
 		name     string
 		gate     bool
@@ -408,6 +418,15 @@ func TestRoleSchedulingChildAdmission(t *testing.T) {
 				SchedulingPolicy: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingPolicy{Basic: &schedulingv1alpha3.WorkloadCompositePodGroupBasicSchedulingPolicy{}},
 			}
 		}, "spec.roles[0].spec.scheduling.replica.schedulingPolicy: Forbidden: the Volcano provider does not support Basic policy"},
+		{"volcano topology", false, schedulerprovider.Volcano, topologyOnly(map[string]string{tierKey: "1", modeKey: "hard"}), ""},
+		{"volcano topology mode without tier", false, schedulerprovider.Volcano, topologyOnly(map[string]string{modeKey: "hard"}), modeKey + " requires " + tierKey},
+		{"volcano topology with invalid tier", false, schedulerprovider.Volcano, topologyOnly(map[string]string{tierKey: "rack"}), "spec.roles[0].metadata.annotations: Invalid value"},
+		{"volcano topology with invalid mode", false, schedulerprovider.Volcano, topologyOnly(map[string]string{tierKey: "1", modeKey: "Hard"}), modeKey + " must be hard or soft"},
+		{"volcano scheduling with invalid topology tier", true, schedulerprovider.Volcano, func(ds *disaggv1.DisaggregatedSet) {
+			ds.Spec.Roles[0].Annotations = map[string]string{tierKey: "rack"}
+		}, "spec.roles[0].metadata.annotations: Invalid value"},
+		{"volcano topology without a provider", false, "", topologyOnly(map[string]string{tierKey: "rack"}), ""},
+		{"volcano topology with the kubernetes provider", false, schedulerprovider.Kubernetes, topologyOnly(map[string]string{tierKey: "rack"}), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.WorkloadAwareScheduling, tc.gate)
@@ -504,6 +523,46 @@ func TestRoleSchedulingChildAdmission(t *testing.T) {
 		_, err = hook.ValidateUpdate(t.Context(), added, sliced)
 		require.ErrorContains(t, err, "spec.roles[0].spec.scheduling: Forbidden: requires the WorkloadAwareScheduling feature gate")
 		_, err = hook.ValidateUpdate(t.Context(), sliced, added)
+		require.NoError(t, err)
+	})
+
+	t.Run("volcano topology update", func(t *testing.T) {
+		old := &disaggv1.DisaggregatedSet{ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: "default"}}
+		old.Spec.Roles = []disaggv1.DisaggregatedRoleSpec{{Name: "prefill", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{
+			Spec: leaderworkerset.LeaderWorkerSetSpec{Replicas: ptr.To[int32](2), LeaderWorkerTemplate: leaderworkerset.LeaderWorkerTemplate{Size: ptr.To[int32](2)}},
+		}}}
+		hook := &DisaggregatedSetWebhook{SchedulerProvider: schedulerprovider.Volcano}
+
+		// Role annotations are part of the revision, so this creates a new child.
+		invalid := old.DeepCopy()
+		invalid.Spec.Roles[0].Annotations = map[string]string{modeKey: "hard"}
+		require.NotEqual(t, disaggutils.ComputeRevision(old.Spec.Roles), disaggutils.ComputeRevision(invalid.Spec.Roles))
+		_, err := hook.ValidateUpdate(t.Context(), old, invalid)
+		require.ErrorContains(t, err, "spec.roles[0].metadata.annotations: Invalid value: LeaderWorkerSet default/model-0-"+disaggutils.ComputeRevision(invalid.Spec.Roles)+"-prefill: "+modeKey+" requires "+tierKey)
+
+		// A stored invalid value does not block updates that create no child.
+		scaled := invalid.DeepCopy()
+		scaled.Spec.Roles[0].Spec.Replicas = ptr.To[int32](3)
+		_, err = hook.ValidateUpdate(t.Context(), invalid, scaled)
+		require.NoError(t, err)
+
+		// A new slice or a template change in another role creates a new child.
+		sliced := invalid.DeepCopy()
+		sliced.Spec.Slices = ptr.To[int32](2)
+		_, err = hook.ValidateUpdate(t.Context(), invalid, sliced)
+		require.ErrorContains(t, err, "spec.roles[0].metadata.annotations: Invalid value")
+
+		pair := invalid.DeepCopy()
+		pair.Spec.Roles = append(pair.Spec.Roles, *old.Spec.Roles[0].DeepCopy())
+		pair.Spec.Roles[1].Name = "decode"
+		sibling := pair.DeepCopy()
+		sibling.Spec.Roles[1].Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
+		_, err = hook.ValidateUpdate(t.Context(), pair, sibling)
+		require.ErrorContains(t, err, "spec.roles[0].metadata.annotations: Invalid value")
+
+		fixed := invalid.DeepCopy()
+		fixed.Spec.Roles[0].Annotations[tierKey] = "1"
+		_, err = hook.ValidateUpdate(t.Context(), invalid, fixed)
 		require.NoError(t, err)
 	})
 }

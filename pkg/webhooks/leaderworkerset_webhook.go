@@ -280,13 +280,15 @@ func (r *LeaderWorkerSetWebhook) validateVolcanoTopology(oldLws, lws *v1.LeaderW
 	return nil
 }
 
-// ValidateSchedulingOnCreate runs the spec.scheduling checks that ValidateCreate
-// applies to lws, for a parent controller that creates LeaderWorkerSets from an
-// embedded template. Error paths are rooted at templatePath, the path of the
-// template's metadata and spec in the parent object.
+// ValidateSchedulingOnCreate runs the spec.scheduling and Volcano topology
+// annotation checks that ValidateCreate applies to lws, for a parent controller
+// that creates LeaderWorkerSets from an embedded template. Error paths are
+// rooted at templatePath, the path of the template's metadata and spec in the
+// parent object.
 func ValidateSchedulingOnCreate(ctx context.Context, templatePath *field.Path, provider schedulerprovider.ProviderType, restMapper meta.RESTMapper, lws *v1.LeaderWorkerSet) field.ErrorList {
 	hook := &LeaderWorkerSetWebhook{SchedulerProvider: provider, RESTMapper: restMapper}
 	allErrs := hook.validateScheduling(ctx, nil, lws)
+	allErrs = append(allErrs, hook.validateVolcanoTopology(nil, lws)...)
 	for _, err := range allErrs {
 		err.Field = templatePath.String() + "." + err.Field
 	}
