@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -3309,4 +3310,208 @@ func TestBudgetHistoryDoesNotPruneAnUnobservedWrite(t *testing.T) {
 	r.LWSManager.reader, r.LWSManager.pending = o, o
 	require.NoError(t, r.syncMaxUnavailable(t.Context(), ds, map[string]int{}))
 	require.Equal(t, 2, rememberedMaxUnavailable(ds)["removed"])
+}
+
+// rejectingTestCluster drives Reconcile against a fake API server that rejects
+// every template with a "rejected" image. Such an LWS never gets a leader
+// workload; every other LWS immediately runs Ready groups.
+type rejectingTestCluster struct {
+	t  *testing.T
+	c  client.Client
+	r  *DisaggregatedSetReconciler
+	ds *disaggregatedsetv1.DisaggregatedSet
+}
+
+func newRejectingTestCluster(t *testing.T, ds *disaggregatedsetv1.DisaggregatedSet) *rejectingTestCluster {
+	t.Helper()
+	ds.Annotations = map[string]string{disaggregatedsetv1.RevisionHashVersionAnnotationKey: disaggregatedsetv1.RevisionHashVersion}
+	c := interceptor.NewClient(newTestClient(ds), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			if object.GetUID() == "" {
+				object.SetUID(types.UID(object.GetName())) // The fake client assigns none.
+			}
+			return c.Create(ctx, object, opts...)
+		},
+	})
+	r := newTestReconciler(c)
+	r.LWSManager = NewLeaderWorkerSetManager(c)
+	r.LWSManager.pending = testPendingWrites(c)
+	return &rejectingTestCluster{t: t, c: c, r: r, ds: ds}
+}
+
+func (tc *rejectingTestCluster) list() []leaderworkersetv1.LeaderWorkerSet {
+	tc.t.Helper()
+	list := &leaderworkersetv1.LeaderWorkerSetList{}
+	require.NoError(tc.t, tc.c.List(tc.t.Context(), list))
+	return list.Items
+}
+
+// update sets the image of every role, but rejects only decode, and returns the
+// new revision.
+func (tc *rejectingTestCluster) update(image string, mutate func(*disaggregatedsetv1.DisaggregatedSet)) string {
+	tc.t.Helper()
+	require.NoError(tc.t, tc.c.Get(tc.t.Context(), client.ObjectKeyFromObject(tc.ds), tc.ds))
+	for i := range tc.ds.Spec.Roles {
+		role := &tc.ds.Spec.Roles[i]
+		roleImage := image
+		if role.Name != testRoleDecode {
+			roleImage = strings.ReplaceAll(image, "rejected", "accepted")
+		}
+		role.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers = []corev1.Container{{Name: "worker", Image: roleImage}}
+	}
+	if mutate != nil {
+		mutate(tc.ds)
+	}
+	require.NoError(tc.t, tc.c.Update(tc.t.Context(), tc.ds))
+	return disaggregatedsetutils.ComputeDisaggregatedSetRevision(tc.ds)
+}
+
+func (tc *rejectingTestCluster) reconcile() {
+	tc.t.Helper()
+	ctx := tc.t.Context()
+	_, err := tc.r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.ds)})
+	require.NoError(tc.t, err)
+	for _, lws := range tc.list() {
+		replicas := getLWSReplicas(&lws)
+		if strings.HasPrefix(lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image, "rejected") {
+			require.Zero(tc.t, replicas, "a rejected revision must not be scaled")
+			lws.Status.ObservedGeneration = lws.Generation
+			require.NoError(tc.t, tc.c.Status().Update(ctx, &lws))
+			continue
+		}
+		snapshot, err := replicagroups.Observe(ctx, tc.c, &lws)
+		require.NoError(tc.t, err)
+		if (snapshot.LeaderStatefulSet != nil || snapshot.LeaderDeployment != nil) && int32(len(snapshot.Groups)) == replicas {
+			continue // Keep the sub-role labels of running groups.
+		}
+		lws.Status.ObservedGeneration = lws.Generation
+		lws.Status.Replicas, lws.Status.ReadyReplicas, lws.Status.UpdatedReplicas = replicas, replicas, replicas
+		require.NoError(tc.t, tc.c.Status().Update(ctx, &lws))
+		require.NoError(tc.t, tc.c.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(lws.Namespace), client.MatchingLabels{leaderworkersetv1.SetNameLabelKey: lws.Name}))
+		for _, object := range replicaGroupObjects(&lws, replicas, replicas)[1:] {
+			if rs, ok := object.(*appsv1.ReplicaSet); ok {
+				rs.Status.Replicas = replicas
+			}
+			require.NoError(tc.t, client.IgnoreNotFound(tc.c.Delete(ctx, object.DeepCopyObject().(client.Object))))
+			require.NoError(tc.t, tc.c.Create(ctx, object))
+		}
+	}
+}
+
+// requireServing checks that revision alone runs both roles in every slice.
+func (tc *rejectingTestCluster) requireServing(revision string) {
+	tc.t.Helper()
+	serving := 0
+	for _, lws := range tc.list() {
+		if lws.Labels[disaggregatedsetv1.RevisionLabelKey] == revision {
+			require.EqualValues(tc.t, 2, getLWSReplicas(&lws), lws.Name)
+			serving++
+		} else {
+			require.Zero(tc.t, getLWSReplicas(&lws), lws.Name)
+		}
+	}
+	require.Equal(tc.t, 2*int(disaggregatedsetutils.GetSlices(tc.ds)), serving)
+}
+
+func rejectingTestRoles(identity leaderworkersetv1.GroupIdentityType) (prefill, decode disaggregatedsetv1.DisaggregatedRoleSpec) {
+	decode = makeRoleSpec(testRoleDecode, 2, corev1.PodSpec{}, intstr.FromInt32(1), intstr.FromInt32(0))
+	decode.Spec.GroupIdentity = identity
+	decode.Spec.LeaderWorkerTemplate.Size = ptr.To[int32](1)
+	prefill = *decode.DeepCopy()
+	prefill.Name = testRolePrefill
+	return prefill, decode
+}
+
+// The API server can reject a template that passed the CRD schema and both
+// webhooks. Its child LWS then has no leader workload and never gets one.
+func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		images []string // Rolled out in order.
+		slices int32    // Above one, roll them out one at a time.
+		canary bool     // Roll out the rejected templates as a canary.
+	}{
+		{name: "accepted then changed", images: []string{"healthy", "changed", "fixed"}},
+		{name: "rejected then fixed", images: []string{"healthy", "rejected", "fixed"}},
+		{name: "rejected then rolled back", images: []string{"healthy", "rejected", "healthy"}},
+		{name: "rejected twice then fixed", images: []string{"healthy", "rejected", "rejected-again", "fixed"}},
+		{name: "rejected on creation then fixed", images: []string{"rejected", "fixed"}},
+		{name: "rejected on creation twice then fixed", images: []string{"rejected", "rejected-again", "fixed"}},
+		{name: "rejected on creation then fixed with waiting slices", images: []string{"rejected", "fixed"}, slices: 2},
+		{name: "rejected canary then fixed", images: []string{"healthy", "rejected", "fixed"}, canary: true},
+		{name: "rejected canary then rolled back", images: []string{"healthy", "rejected", "healthy"}, canary: true},
+	} {
+		for _, identity := range []leaderworkersetv1.GroupIdentityType{leaderworkersetv1.GroupIdentityOrdinal, leaderworkersetv1.GroupIdentityHash} {
+			for _, partitioned := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/partitioned=%t", tc.name, identity, partitioned), func(t *testing.T) {
+					prefill, decode := rejectingTestRoles(identity)
+					if partitioned {
+						decode.Spec.Replicas = nil
+						decode.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+							{Name: "long", Replicas: ptr.To[int32](1)}, {Name: "short", Replicas: ptr.To[int32](1)},
+						}
+					}
+					ds := newTestDisaggregatedSet(prefill, decode)
+					if tc.slices > 1 {
+						ds.Spec.Slices = ptr.To(tc.slices)
+						setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+						// Waiting slices then follow the demand on their old revision.
+						ds.Spec.ScalingPolicy = &disaggregatedsetv1.DisaggregatedSetScalingPolicy{ScaleUpDuringRollout: disaggregatedsetv1.RolloutScalingImmediate}
+					}
+					cluster := newRejectingTestCluster(t, ds)
+					serving := ""
+					for _, image := range tc.images {
+						revision := cluster.update(image, func(ds *disaggregatedsetv1.DisaggregatedSet) {
+							if tc.canary {
+								var canary *disaggregatedsetv1.DisaggregatedSetCanary
+								if strings.HasPrefix(image, "rejected") {
+									canary = &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](50)}
+								}
+								ds.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{Canary: canary}
+							}
+							if tc.slices > 1 && partitioned {
+								// Waiting slices see higher demand together with the fix.
+								replicas := int32(1)
+								if strings.HasPrefix(image, "rejected") {
+									replicas = 0
+								}
+								ds.Spec.Roles[1].SubRoles[1].Replicas = &replicas
+							}
+						})
+						for range 40 {
+							cluster.reconcile()
+						}
+						if !strings.HasPrefix(image, "rejected") {
+							serving = revision
+						}
+						if serving != "" {
+							cluster.requireServing(serving)
+						}
+					}
+					for _, lws := range cluster.list() {
+						require.Equal(t, serving, lws.Labels[disaggregatedsetv1.RevisionLabelKey], "old revisions must be removed")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A drained LWS may still have Pods hidden behind its missing leader workload.
+func TestMissingLeaderWorkloadBlocksOnlyStartedLWS(t *testing.T) {
+	for name, tc := range map[string]struct {
+		receipt string
+		want    error
+	}{
+		"never started": {receipt: unscaledReceiptPrefix + "receipt"},
+		"drained":       {receipt: "receipt", want: errReplicaGroupsPending},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lws := revisionLWS("old", testRolePrefill, 0, 0, time.Time{}, 2)
+			lws.Annotations[observationReceiptAnnotation] = tc.receipt
+			manager, _, _ := newObservedTestManager(t, lws)
+			_, err := manager.observeReadiness(t.Context(), []*leaderworkersetv1.LeaderWorkerSet{lws})
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }

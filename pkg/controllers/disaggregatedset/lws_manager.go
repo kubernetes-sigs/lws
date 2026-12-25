@@ -238,6 +238,23 @@ func (manager *LeaderWorkerSetManager) observeRolloutReadiness(ctx context.Conte
 	return cached.observe(ctx, manager, workloads, false)
 }
 
+// targetStarted keeps the target at zero until every leader workload exists.
+func (readiness rolloutReadiness) targetStarted(target disaggregatedsetutils.RevisionRoles) error {
+	for _, lws := range target.Roles {
+		if neverStarted(readiness[lws.Name].snapshot) {
+			return fmt.Errorf("waiting for the leader workload of %s: %w", lws.Name, errReplicaGroupsPending)
+		}
+	}
+	return nil
+}
+
+// neverStarted reports an LWS that has no leader workload and never had Pods,
+// for example because the API server rejects its template. An old revision in
+// this state has nothing to drain, and its native scaling can never be observed.
+func neverStarted(s *replicagroups.Snapshot) bool {
+	return s != nil && s.LeaderStatefulSet == nil && s.LeaderDeployment == nil && isUnscaledCreation(s.LWS)
+}
+
 func (readiness rolloutReadiness) role(revision disaggregatedsetutils.RevisionRoles, name string) replicaReadiness {
 	parent, child := roleParts(name)
 	lws := revision.Roles[parent]
@@ -444,7 +461,7 @@ func (manager *LeaderWorkerSetManager) observeCachedReadiness(ctx context.Contex
 			!lws.DeletionTimestamp.IsZero() || !snapshot.LWS.DeletionTimestamp.IsZero() {
 			return nil, fmt.Errorf("LeaderWorkerSet %s: %w", lws.Name, errReplicaGroupsPending)
 		}
-		if manager.pending != nil && !snapshot.DeletionsObserved() {
+		if manager.pending != nil && !snapshot.DeletionsObserved() && !neverStarted(snapshot) {
 			return nil, fmt.Errorf("waiting for native scaling of %s: %w", lws.Name, errReplicaGroupsPending)
 		}
 		availability := snapshot.Availability()
@@ -701,6 +718,17 @@ func (manager *LeaderWorkerSetManager) scaleWaitingUnpartitioned(ctx context.Con
 		getLWSReplicas(leaderWorkerSet) != getLWSReplicas(observed) || !leaderWorkerSet.DeletionTimestamp.IsZero() ||
 		leaderWorkerSet.Annotations[subRoleReplicasAnnotation] != "" {
 		return errReplicaGroupsPending
+	}
+	if manager.pending != nil && isUnscaledCreation(leaderWorkerSet) {
+		// The first growth retires the bootstrap marker. Without it, a rejected
+		// template could no longer be told apart from Pods still to be drained.
+		snapshot, err := replicagroups.Observe(ctx, manager.reader, leaderWorkerSet)
+		if err != nil {
+			return err
+		}
+		if neverStarted(snapshot) {
+			return errReplicaGroupsPending
+		}
 	}
 
 	before := leaderWorkerSet.DeepCopy()
