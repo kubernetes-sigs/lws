@@ -1331,6 +1331,12 @@ func TestRetargetedSliceCountsEachTarget(t *testing.T) {
 // has its LWS objects, which records no start event, counts a start and a
 // completion.
 func TestRollbackCountsAsRollout(t *testing.T) {
+	t.Run("same manager", func(t *testing.T) { checkRollbackCounts(t, false) })
+	t.Run("manager takeover", func(t *testing.T) { checkRollbackCounts(t, true) })
+}
+
+func checkRollbackCounts(t *testing.T, takeover bool) {
+	t.Helper()
 	ds := newTwoRoleTestDisaggregatedSet([2]int32{1, 1}, [2]int{1, 1}, [2]int{})
 	desired := resolveDesiredReplicasByRole(ds, nil)
 	fakeClient := newTestClient(revisionLWSObjects("A", [2]int32{1, 1}, [2]int32{1, 1}, [2]int32{1, 1}, time.Now())...)
@@ -1339,11 +1345,15 @@ func TestRollbackCountsAsRollout(t *testing.T) {
 	completed := metrics.DisaggregatedSetSliceRolloutsCompletedTotal.WithLabelValues(ds.Namespace, ds.Name)
 	startedBefore, completedBefore := testutil.ToFloat64(started), testutil.ToFloat64(completed)
 
-	// The first reconcile creates B's LWS objects, the second starts to grow them.
-	for range 2 {
-		_, _, err := reconcileTestTransition(t.Context(), executor, ds, "B", desired)
-		require.NoError(t, err)
+	_, _, err := reconcileTestTransition(t.Context(), executor, ds, "B", desired)
+	require.NoError(t, err)
+	if takeover {
+		// The new manager must observe the in-flight B without replaying its start.
+		executor = newTestExecutor(fakeClient)
 	}
+	_, completeB, err := reconcileTestTransition(t.Context(), executor, ds, "B", desired)
+	require.NoError(t, err)
+	require.False(t, completeB)
 	require.Equal(t, 1.0, testutil.ToFloat64(started)-startedBefore, "rollouts started before the rollback")
 	complete := false
 	for range 20 {

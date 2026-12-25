@@ -66,8 +66,8 @@ type countedRolloutEvent struct {
 	revision string
 }
 
-// countedRollouts remembers the last rollout event counted for each rolling
-// slice: a reconcile on a stale cache repeats the event, the count must not.
+// countedRollouts remembers the last observed rollout for each rolling slice.
+// A reconcile on a stale cache repeats the event, the count must not.
 // A slice has no entry at steady state.
 type countedRollouts struct {
 	mu   sync.Mutex
@@ -83,6 +83,11 @@ func (c *countedRollouts) first(ds *disaggregatedsetv1.DisaggregatedSet, slice i
 	if c.sets[set][slice] == event {
 		return false
 	}
+	c.storeLocked(set, slice, event)
+	return true
+}
+
+func (c *countedRollouts) storeLocked(set types.NamespacedName, slice int, event countedRolloutEvent) {
 	if c.sets == nil {
 		c.sets = make(map[types.NamespacedName]map[int]countedRolloutEvent)
 	}
@@ -90,22 +95,20 @@ func (c *countedRollouts) first(ds *disaggregatedsetv1.DisaggregatedSet, slice i
 		c.sets[set] = make(map[int]countedRolloutEvent)
 	}
 	c.sets[set][slice] = event
-	return true
 }
 
-// retarget reports whether the last event counted for the slice was for
-// another revision, and records a start of revision if so.
+// retarget remembers an in-flight revision on takeover without replaying its
+// start. Only a change from a revision observed for the same slice and UID counts.
 func (c *countedRollouts) retarget(ds *disaggregatedsetv1.DisaggregatedSet, slice int, revision string) bool {
 	set := client.ObjectKeyFromObject(ds)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	slices := c.sets[set]
-	last, found := slices[slice]
-	if !found || last.uid != ds.UID || last.revision == revision {
+	last, found := c.sets[set][slice]
+	if found && last.uid == ds.UID && last.revision == revision {
 		return false
 	}
-	slices[slice] = countedRolloutEvent{uid: ds.UID, reason: EventReasonRollingUpdateStarted, revision: revision}
-	return true
+	c.storeLocked(set, slice, countedRolloutEvent{uid: ds.UID, reason: EventReasonRollingUpdateStarted, revision: revision})
+	return found && last.uid == ds.UID
 }
 
 // forget drops the slice's entry, so that its next rollout counts even when
