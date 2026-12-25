@@ -3740,6 +3740,77 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", func() {
 		gomega.Expect(deletingLWS.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey]).To(gomega.Equal(countsBefore))
 	})
 
+	ginkgo.It("does not count a group as ready while another LeaderWorkerSet uses the name of its workers", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "worker-sts-conflict-"}}
+		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(testing.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		})
+		createWithLeaders := func(name string, replicas int) *leaderworkerset.LeaderWorkerSet {
+			lws := wrappers.BuildLeaderWorkerSet(ns.Name).Name(name).Replica(replicas).Size(2).Obj()
+			gomega.Expect(k8sClient.Create(ctx, lws)).To(gomega.Succeed())
+			var leaderSts appsv1.StatefulSet
+			testing.GetLeaderStatefulset(ctx, lws, k8sClient, &leaderSts)
+			gomega.Expect(testing.CreateLeaderPods(ctx, leaderSts, k8sClient, lws, 0, replicas)).To(gomega.Succeed())
+			return lws
+		}
+		markStatefulSetReady := func(name string) {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var sts appsv1.StatefulSet
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns.Name}, &sts)).To(gomega.Succeed())
+				sts.Status.Replicas = *sts.Spec.Replicas
+				sts.Status.ReadyReplicas = *sts.Spec.Replicas
+				sts.Status.AvailableReplicas = *sts.Spec.Replicas
+				g.Expect(k8sClient.Status().Update(ctx, &sts)).To(gomega.Succeed())
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		}
+		// testing.SetLeaderPodToReady deletes the StatefulSet named after the
+		// leader, which here belongs to the other LeaderWorkerSet.
+		markLeaderReady := func(name string) {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var pod corev1.Pod
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns.Name}, &pod)).To(gomega.Succeed())
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				g.Expect(k8sClient.Status().Update(ctx, &pod)).To(gomega.Succeed())
+			}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		}
+
+		// The leader StatefulSet of "vllm-1" has the name that the workers of
+		// group 1 of "vllm" need.
+		other := createWithLeaders("vllm-1", 1)
+		markStatefulSetReady("vllm-1")
+		lws := createWithLeaders("vllm", 2)
+		testing.ValidateEvent(ctx, k8sClient, "FailedCreate", corev1.EventTypeWarning,
+			"worker statefulset "+ns.Name+"/vllm-1 is not controlled by leader pod vllm-1", ns.Name)
+
+		markStatefulSetReady("vllm-0")
+		markLeaderReady("vllm-1")
+		markLeaderReady("vllm-0")
+		oneGroupReady := func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), lws)).To(gomega.Succeed())
+			g.Expect(lws.Status.ReadyReplicas).To(gomega.Equal(int32(1)))
+			g.Expect(lws.Status.UpdatedReplicas).To(gomega.Equal(int32(1)))
+			g.Expect(meta.IsStatusConditionTrue(lws.Status.Conditions, string(leaderworkerset.LeaderWorkerSetAvailable))).To(gomega.BeFalse())
+		}
+		gomega.Eventually(oneGroupReady, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		gomega.Consistently(oneGroupReady, 3*time.Second, testing.Interval).Should(gomega.Succeed())
+
+		// envtest does not run the garbage collector, so delete the StatefulSet too.
+		gomega.Expect(k8sClient.Delete(ctx, other)).To(gomega.Succeed())
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), other))
+		}, testing.Timeout, testing.Interval).Should(gomega.BeTrue())
+		gomega.Expect(k8sClient.Delete(ctx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vllm-1", Namespace: ns.Name}})).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var workers appsv1.StatefulSet
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "vllm-1", Namespace: ns.Name}, &workers)).To(gomega.Succeed())
+			g.Expect(metav1.GetControllerOf(&workers)).To(gomega.HaveField("Kind", "Pod"))
+		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
+		markStatefulSetReady("vllm-1")
+		testing.ExpectLeaderWorkerSetAvailable(ctx, k8sClient, lws, "All replicas are ready")
+	})
+
 	ginkgo.Context("with gang scheduling enabled", ginkgo.Ordered, func() {
 		ginkgo.Context("with volcano scheduler provider", ginkgo.Ordered, func() {
 			var previousProvider schedulerprovider.SchedulerProvider

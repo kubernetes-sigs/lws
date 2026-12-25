@@ -500,8 +500,10 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		log.V(2).Info("waiting for old worker statefulset to be completely deleted before creating a new one", "workerSts", workerSts.Name)
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
-	if err == nil && hashIdentity && !metav1.IsControlledBy(&workerSts, &pod) {
-		// Two groups whose keys share an 8 character prefix get the same host name.
+	if err == nil && !metav1.IsControlledBy(&workerSts, &pod) && !controlledByPreviousLeader(&workerSts, &pod) {
+		// In ordinal mode another LeaderWorkerSet can use the name, e.g. the leader
+		// statefulset of "foo-1" and the workers of group 1 of "foo". In hash mode
+		// two groups whose keys share an 8 character prefix get the same host name.
 		err = fmt.Errorf("worker statefulset %s/%s is not controlled by leader pod %s", workerSts.Namespace, workerSts.Name, pod.Name)
 		r.Record.Eventf(&leaderWorkerSet, &pod, corev1.EventTypeWarning, FailedCreate, Create, "%s", err.Error())
 		return ctrl.Result{}, err
@@ -1885,6 +1887,14 @@ func (r *PodReconciler) deleteWorkerStatefulSetIfExists(ctx context.Context, lea
 		return err
 	}
 	return nil
+}
+
+// controlledByPreviousLeader returns true if workerSts belongs to an earlier pod
+// with the name of leader. The garbage collector deletes such a statefulset, and
+// its delete event enqueues leader.
+func controlledByPreviousLeader(workerSts *appsv1.StatefulSet, leader *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(workerSts)
+	return owner != nil && owner.Kind == "Pod" && owner.Name == leader.Name && owner.UID != leader.UID
 }
 
 // setControllerReferenceWithStatefulSet set controller reference for the StatefulSet

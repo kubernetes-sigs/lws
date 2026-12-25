@@ -1442,11 +1442,13 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 		noWorkerSts := groupSize == 1
 		var sts appsv1.StatefulSet
 		if !noWorkerSts {
-			if err := r.Get(ctx, client.ObjectKey{Namespace: lws.Namespace, Name: workerStatefulSetName(&pod)}, &sts); err != nil {
-				if client.IgnoreNotFound(err) != nil {
-					log.Error(err, "Fetching worker statefulSet")
-					return false, false, err
-				}
+			err := r.Get(ctx, client.ObjectKey{Namespace: lws.Namespace, Name: workerStatefulSetName(&pod)}, &sts)
+			if client.IgnoreNotFound(err) != nil {
+				log.Error(err, "Fetching worker statefulSet")
+				return false, false, err
+			}
+			// A StatefulSet of another owner is not this group's workers.
+			if err != nil || !isControlledByUID(&sts, pod.UID) {
 				// The worker StatefulSet is created from the leader's revision,
 				// so until it exists the leader alone decides rollout progress.
 				// Skipping the group outright would drop an old-revision group
