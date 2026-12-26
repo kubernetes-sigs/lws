@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	appsapplyv1 "k8s.io/client-go/applyconfigurations/apps/v1"
 	coreapplyv1 "k8s.io/client-go/applyconfigurations/core/v1"
@@ -2125,6 +2126,137 @@ func TestPodReconcilerWaitsForStaleHeadlessService(t *testing.T) {
 			}
 			if provider.calls != 1 {
 				t.Fatalf("PodGroup reconciliation calls = %d, want 1", provider.calls)
+			}
+		})
+	}
+}
+
+func TestPodReconcilerWorkerStatefulSetNameTaken(t *testing.T) {
+	ctx := context.Background()
+	const leaderName = "test-lws-1"
+	podKind := corev1.SchemeGroupVersion.WithKind("Pod")
+	controlledBy := func(owner metav1.Object, gvk schema.GroupVersionKind) []metav1.OwnerReference {
+		return []metav1.OwnerReference{*metav1.NewControllerRef(owner, gvk)}
+	}
+	ownershipEvent := "Warning FailedCreate worker statefulset default/test-lws-1 is not controlled by leader pod test-lws-1"
+
+	tests := []struct {
+		name        string
+		owners      []metav1.OwnerReference
+		terminating bool
+		wantResult  ctrl.Result
+		wantErr     bool
+		wantEvents  []string
+	}{
+		{
+			name: "leader statefulset of another LeaderWorkerSet",
+			owners: controlledBy(&leaderworkerset.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{Name: leaderName, UID: "other-lws"}},
+				leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet")),
+			wantErr:    true,
+			wantEvents: []string{ownershipEvent},
+		},
+		{
+			name:       "statefulset without a controller",
+			wantErr:    true,
+			wantEvents: []string{ownershipEvent},
+		},
+		{
+			name:       "statefulset of a pod with another name",
+			owners:     controlledBy(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other-pod"}}, podKind),
+			wantErr:    true,
+			wantEvents: []string{ownershipEvent},
+		},
+		{
+			name: "terminating leader statefulset of another LeaderWorkerSet",
+			owners: controlledBy(&leaderworkerset.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{Name: leaderName, UID: "other-lws"}},
+				leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet")),
+			terminating: true,
+			wantResult:  ctrl.Result{RequeueAfter: time.Second},
+		},
+		{
+			// The garbage collector has not reached it yet. This is not a conflict.
+			name:   "statefulset of the previous leader pod",
+			owners: controlledBy(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: leaderName, UID: "previous-leader"}}, podKind),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lws := wrappers.BuildBasicLeaderWorkerSet("test-lws", "default").Replica(2).Size(2).Obj()
+			lws.UID = "current-lws"
+			k8sClient := fake.NewClientBuilder().WithScheme(lwsStatusScheme(t)).WithObjects(lws).Build()
+			revision, err := revisionutils.NewRevision(ctx, k8sClient, lws, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			leader := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: leaderName, Namespace: lws.Namespace, UID: "current-leader",
+					Labels: map[string]string{
+						leaderworkerset.SetNameLabelKey:         lws.Name,
+						leaderworkerset.WorkerIndexLabelKey:     "0",
+						leaderworkerset.GroupIndexLabelKey:      "1",
+						leaderworkerset.GroupUniqueHashLabelKey: "current-group",
+						leaderworkerset.RevisionKey:             revisionutils.GetRevisionKey(revision),
+					},
+				},
+				Spec: corev1.PodSpec{Hostname: leaderName, Subdomain: lws.Name},
+			}
+			existing := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: leaderName, Namespace: lws.Namespace, OwnerReferences: tc.owners},
+				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)},
+			}
+			if tc.terminating {
+				existing.Finalizers = []string{"leaderworkerset.sigs.k8s.io/test"}
+			}
+			for _, obj := range []client.Object{revision, leader, existing} {
+				if err := k8sClient.Create(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.terminating {
+				if err := k8sClient.Delete(ctx, existing); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(existing), existing); err != nil {
+				t.Fatal(err)
+			}
+
+			recorder := events.NewFakeRecorder(10)
+			reconciler := PodReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Record: recorder}
+			req := podReconcileRequestForPod(leader, false)
+			result, err := reconciler.reconcilePod(ctx, req)
+			if (err != nil) != tc.wantErr || result != tc.wantResult {
+				t.Fatalf("reconcilePod() = %+v, %v, want %+v, error %t", result, err, tc.wantResult, tc.wantErr)
+			}
+			if diff := cmp.Diff(tc.wantEvents, podCtrlDrainEvents(recorder)); diff != "" {
+				t.Errorf("unexpected events (-want +got):\n%s", diff)
+			}
+			var got appsv1.StatefulSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(existing), &got); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(existing, &got); diff != "" {
+				t.Errorf("existing statefulset was modified (-want +got):\n%s", diff)
+			}
+
+			// The workers are created once the name is free.
+			got.Finalizers = nil
+			if err := k8sClient.Update(ctx, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := k8sClient.Delete(ctx, &got); client.IgnoreNotFound(err) != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.reconcilePod(ctx, req); err != nil {
+				t.Fatalf("reconcilePod() error = %v after the name is free", err)
+			}
+			var workers appsv1.StatefulSet
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(existing), &workers); err != nil {
+				t.Fatal(err)
+			}
+			if !metav1.IsControlledBy(&workers, leader) {
+				t.Errorf("worker statefulset owners = %+v, want leader pod %s", workers.OwnerReferences, leader.Name)
 			}
 		})
 	}

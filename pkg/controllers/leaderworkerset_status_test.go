@@ -546,6 +546,42 @@ func TestUpdateConditions(t *testing.T) {
 			wantConditions:      []string{string(leaderworkerset.LeaderWorkerSetAvailable)},
 		},
 		{
+			name: "the worker statefulset name is taken by another LeaderWorkerSet, the group has no workers",
+			lws:  wrappers.BuildLeaderWorkerSet("default").Replica(2).Size(2).Obj(),
+			objs: func() []client.Object {
+				lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+				objs := []client.Object{lwsStatusLeaderPod(lws, 0, currentRevision, true), lwsStatusWorkerSts(lws, 0, currentRevision, true)}
+				leader, sts := lwsStatusLeaderPod(lws, 1, currentRevision, true), lwsStatusWorkerSts(lws, 1, currentRevision, true)
+				leader.UID = "leader-uid"
+				other := &leaderworkerset.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{Name: sts.Name, UID: "other-lws-uid"}}
+				sts.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(other, leaderworkerset.GroupVersion.WithKind("LeaderWorkerSet"))}
+				return append(objs, leader, sts)
+			}(),
+			wantUpdate:          true,
+			wantUpdateDone:      false,
+			wantReadyReplicas:   1,
+			wantUpdatedReplicas: 1,
+			wantConditions:      []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+		{
+			name: "the worker statefulset belongs to the previous leader pod, the group has no workers",
+			lws:  wrappers.BuildLeaderWorkerSet("default").Replica(2).Size(2).Obj(),
+			objs: func() []client.Object {
+				lws := wrappers.BuildLeaderWorkerSet("default").Obj()
+				objs := []client.Object{lwsStatusLeaderPod(lws, 0, currentRevision, true), lwsStatusWorkerSts(lws, 0, currentRevision, true)}
+				leader, sts := lwsStatusLeaderPod(lws, 1, currentRevision, true), lwsStatusWorkerSts(lws, 1, currentRevision, true)
+				leader.UID = "leader-uid"
+				previous := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: leader.Name, UID: "previous-leader-uid"}}
+				sts.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(previous, corev1.SchemeGroupVersion.WithKind("Pod"))}
+				return append(objs, leader, sts)
+			}(),
+			wantUpdate:          true,
+			wantUpdateDone:      false,
+			wantReadyReplicas:   1,
+			wantUpdatedReplicas: 1,
+			wantConditions:      []string{string(leaderworkerset.LeaderWorkerSetProgressing)},
+		},
+		{
 			name: "leader pod with an unparsable group index surfaces an error",
 			lws:  wrappers.BuildLeaderWorkerSet("default").Replica(1).Size(2).Obj(),
 			objs: func() []client.Object {
