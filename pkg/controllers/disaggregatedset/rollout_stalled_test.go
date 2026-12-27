@@ -276,13 +276,23 @@ func TestReconcileReportsRolloutStalled(t *testing.T) {
 			createdAt := time.Now()
 			objects := append([]client.Object{ds}, revisionLWSObjects("old", [2]int32{2, 0}, [2]int32{2, 0}, [2]int32{2, 0}, createdAt)...)
 			objects = append(objects, revisionLWSObjects(revision, [2]int32{}, [2]int32{}, [2]int32{0, 2}, createdAt.Add(time.Hour))...)
-			c := newTestClient(objects...)
+			failPodLists := false
+			c := interceptor.NewClient(newTestClient(objects...), interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok && failPodLists {
+					return fmt.Errorf("pod list failed")
+				}
+				return c.List(ctx, list, opts...)
+			}})
 			r := newTestReconciler(c)
 			recorder := r.Record.(*events.FakeRecorder)
 			reconcile := func() (string, *metav1.Condition) {
 				emitted := ""
 				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
-				require.NoError(t, err)
+				if failPodLists {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
 				for len(recorder.Events) > 0 {
 					emitted += <-recorder.Events + "\n"
 				}
@@ -328,6 +338,18 @@ func TestReconcileReportsRolloutStalled(t *testing.T) {
 			assert.Contains(t, progressing.Message, "no replica change for roles "+strings.Join(roles, ", ")+" fits the rollout constraints")
 			assert.Equal(t, 1, strings.Count(emitted, corev1.EventTypeWarning+" "+EventReasonRolloutStalled+" "+progressing.Message), emitted)
 			assert.NotContains(t, emitted, EventReasonRevisionDrainBlocked)
+
+			// A slice that cannot be evaluated does not end the stall, so the
+			// next successful pass does not report it again.
+			message := progressing.Message
+			failPodLists = true
+			emitted, progressing = reconcile()
+			assert.Equal(t, reasonRolloutStalled, progressing.Reason)
+			assert.Equal(t, message, progressing.Message)
+			failPodLists = false
+			events, progressing := reconcile()
+			assert.Equal(t, reasonRolloutStalled, progressing.Reason)
+			assert.NotContains(t, emitted+events, EventReasonRolloutStalled)
 
 			// The group recovers, so the rollout moves again.
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(leader), leader))

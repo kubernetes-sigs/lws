@@ -877,6 +877,16 @@ func rolloutStalled(ds *disaggregatedsetv1.DisaggregatedSet) bool {
 	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == reasonRolloutStalled
 }
 
+// previousStallMessage returns the message of a stall already reported for
+// this generation and revision, or "" if there is none.
+func previousStallMessage(ds *disaggregatedsetv1.DisaggregatedSet, revision string) string {
+	c := meta.FindStatusCondition(ds.Status.Conditions, string(disaggregatedsetv1.DisaggregatedSetProgressing))
+	if !rolloutStalled(ds) || c.ObservedGeneration != ds.Generation || ds.Status.TargetRevision != revision {
+		return ""
+	}
+	return c.Message
+}
+
 func progressingReason(ds *disaggregatedsetv1.DisaggregatedSet) string {
 	if c := meta.FindStatusCondition(ds.Status.Conditions, string(disaggregatedsetv1.DisaggregatedSetProgressing)); c != nil && c.Status == metav1.ConditionTrue {
 		return c.Reason
