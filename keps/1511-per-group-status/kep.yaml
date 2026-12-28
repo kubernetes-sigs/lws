@@ -1,0 +1,13 @@
+title: Per-Group Lifecycle Status
+kep-number: 1511
+authors:
+  - almogtavor
+status: provisional
+creation-date: 2026-12-27
+reviewers:
+  - ahg-g
+approvers:
+  - ahg-g
+see-also:
+  - /keps/898-group-identity
+stage: alpha
