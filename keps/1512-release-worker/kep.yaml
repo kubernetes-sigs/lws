@@ -1,0 +1,13 @@
+title: Release a Single Worker
+kep-number: 1512
+authors:
+  - almogtavor
+status: provisional
+creation-date: 2026-12-27
+reviewers:
+  - ahg-g
+approvers:
+  - ahg-g
+see-also:
+  - /keps/552-worker-resizing
+stage: alpha
