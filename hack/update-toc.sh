@@ -18,8 +18,17 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-# keep in sync with hack/verify-toc.sh
 TOOL_VERSION=b8c54a57d69f29386d055584e595f38d65ce2a1f
+
+if [[ $# -eq 0 ]]; then
+  failure="Failed generating TOC."
+elif [[ $# -eq 1 && $1 == --dryrun ]]; then
+  echo "Checking table of contents are up to date..."
+  failure="Table of content not up to date."
+else
+  echo "Usage: $0 [--dryrun]" >&2
+  exit 2
+fi
 
 # cd to the root path
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -43,10 +52,9 @@ GO111MODULE=on GOBIN="${TMP_DIR}" go install "sigs.k8s.io/mdtoc@${TOOL_VERSION}"
 export PATH="${TMP_DIR}:${PATH}"
 cd "${ROOT}"
 
-# Update tables of contents if necessary.
 find keps -name '*.md' \
     | grep -Fxvf hack/.notableofcontents \
-    | xargs mdtoc --inplace --max-depth=5  || (
-      echo "Failed generating TOC. If this failed silently and you are on mac, try 'brew install grep'"
+    | xargs mdtoc --inplace --max-depth=5 "$@" || (
+      echo "$failure If this failed silently and you are on mac, try 'brew install grep'"
       exit 1
     )

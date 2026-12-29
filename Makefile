@@ -473,7 +473,7 @@ toc-update:
 
 .PHONY: toc-verify
 toc-verify:
-	./hack/verify-toc.sh
+	./hack/update-toc.sh --dryrun
 
 .PHONY: generate-apiref
 generate-apiref: genref
