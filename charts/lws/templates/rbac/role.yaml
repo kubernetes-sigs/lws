@@ -226,6 +226,12 @@ rules:
   - apiGroups:
       - scheduling.k8s.io
     resources:
+      - compositepodgroups
+    verbs:
+      - get
+  - apiGroups:
+      - scheduling.k8s.io
+    resources:
       - podgroups
       - workloads
     verbs:
