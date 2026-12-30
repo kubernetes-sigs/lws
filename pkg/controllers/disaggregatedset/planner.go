@@ -86,6 +86,51 @@ func ComputeNextStep(state RolloutState) *UpdateStep {
 	return &UpdateStep{Past: past, New: slicesClone(state.Target.SpecReplicas), Kind: UnavailableFallbackStep}
 }
 
+// stalledRoles names the roles a rollout cannot finish when ComputeNextStep
+// found no step and nothing that is still starting can change the planner
+// input. Every issued group of every revision must be Ready, except target
+// groups of a role in held: the scheduler keeps rejecting them or they
+// exhausted their restart budget, and the availability fallback has nothing
+// left to drain for them. Groups that are still starting or terminating can
+// unblock the rollout, so it returns nil.
+func stalledRoles(state RolloutState, roleNames []string, held []bool) []string {
+	if !validRolloutState(state) || len(roleNames) != len(state.Config) || len(held) != len(state.Config) {
+		return nil
+	}
+	revisions := append([]RevisionState{state.ActiveOld.RevisionState}, state.ParkedOld...)
+	for _, revision := range revisions {
+		if !slices.Equal(revision.SpecReplicas, revision.RawReadyReplicas) || !slices.Equal(revision.SpecReplicas, revision.ReadyReplicas) {
+			return nil
+		}
+	}
+	target := state.Target
+	for i := range roleNames {
+		if target.RawReadyReplicas[i] != target.ReadyReplicas[i] ||
+			target.SpecReplicas[i] != target.ReadyReplicas[i] && !held[i] {
+			return nil
+		}
+	}
+	// Issued replacements that only wait for the scheduler leave the planner
+	// nothing to do. That is a capacity wait, not a stalled rollout.
+	var blocked []string
+	planned := false
+	for i, name := range roleNames {
+		old := state.ActiveOld.SpecReplicas[i]
+		for _, revision := range state.ParkedOld {
+			old += revision.SpecReplicas[i]
+		}
+		unplanned := old > 0 || target.SpecReplicas[i] != target.DesiredReplicas[i]
+		planned = planned || unplanned
+		if unplanned || target.ReadyReplicas[i] < target.SpecReplicas[i] {
+			blocked = append(blocked, name)
+		}
+	}
+	if !planned {
+		return nil
+	}
+	return blocked
+}
+
 func (plan rolloutPlan) changes(step *UpdateStep) bool {
 	return anyChange(step.Past, step.New, plan.snapshot.ActiveOld.SpecReplicas, plan.snapshot.Target.SpecReplicas)
 }

@@ -182,6 +182,8 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// A pending slice has not yet been evaluated; takeover alone does not
 	// mean an existing canary hold ended.
 	observationPending := false
+	// A slice that failed or is pending reported no stall this pass.
+	sliceUnevaluated := false
 	// Scaler reconciliation should normally resolve every desired role. A target
 	// can remain unresolved only when a generated scaler cannot be created or
 	// adopted because its name is occupied by an object this DS does not own.
@@ -221,8 +223,10 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			if errors.Is(err, errReplicaGroupsPending) {
 				sliceResult, err = ctrl.Result{RequeueAfter: time.Second}, nil
 				observationPending = true
+				sliceUnevaluated = true
 			}
 			if err != nil {
+				sliceUnevaluated = true
 				errs = append(errs, fmt.Errorf("slice %d: %w", slice, err))
 				continue
 			}
@@ -243,9 +247,17 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if observationPending && len(errs) == 0 && executor.rollingSlices == executor.heldSlices {
 		canaryHeld = nil // No evaluated slice disproves the previous hold.
 	}
+	stalledMessages := executor.stalledMessages
+	if sliceUnevaluated {
+		// No evaluated slice disproves the previous stall. Ending it here would
+		// report the same stall again on the next complete pass.
+		if previous := previousStallMessage(disaggregatedSet, revision); previous != "" {
+			stalledMessages = []string{previous}
+		}
+	}
 	// Observe status after workload writes, including slices that failed to
 	// reconcile. DisaggregatedSet and scaler counts come from the same aggregate.
-	if statusErr := r.updateStatus(ctx, disaggregatedSet, roleNames, revision, desiredReplicasByRole, scalers, canaryHeld, executor.canaryMessage); errors.Is(statusErr, errStatusPending) || errors.Is(statusErr, errReplicaGroupsPending) {
+	if statusErr := r.updateStatus(ctx, disaggregatedSet, roleNames, revision, desiredReplicasByRole, scalers, canaryHeld, executor.canaryMessage, stalledMessages); errors.Is(statusErr, errStatusPending) || errors.Is(statusErr, errReplicaGroupsPending) {
 		result = earliestRequeue(result, ctrl.Result{RequeueAfter: time.Second})
 	} else if statusErr != nil {
 		return ctrl.Result{}, errors.Join(reconcileErr, fmt.Errorf("failed to update status: %w", statusErr))
