@@ -3497,6 +3497,51 @@ func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
 	}
 }
 
+// A rejected canary keeps the only rollout slot, so it must not reach the next
+// slice. Once the template is fixed, the new revision reaches every slice.
+func TestRejectedCanaryHoldsRolloutSlot(t *testing.T) {
+	for _, identity := range []leaderworkersetv1.GroupIdentityType{leaderworkersetv1.GroupIdentityOrdinal, leaderworkersetv1.GroupIdentityHash} {
+		t.Run(string(identity), func(t *testing.T) {
+			prefill, decode := rejectingTestRoles(identity)
+			decode.Spec.Replicas = nil
+			decode.SubRoles = []disaggregatedsetv1.DisaggregatedSubRoleSpec{
+				{Name: "long", Replicas: ptr.To[int32](1)}, {Name: "short", Replicas: ptr.To[int32](1)},
+			}
+			ds := newTestDisaggregatedSet(prefill, decode)
+			ds.Spec.Slices = ptr.To[int32](3)
+			setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
+			cluster := newRejectingTestCluster(t, ds)
+			// rollOut applies the image, waits for the rollout to settle and returns the revision.
+			rollOut := func(image string, canary *disaggregatedsetv1.DisaggregatedSetCanary) string {
+				revision := cluster.update(image, func(ds *disaggregatedsetv1.DisaggregatedSet) {
+					ds.Spec.RolloutStrategy.Canary = canary
+				})
+				for range 60 {
+					cluster.reconcile()
+				}
+				return revision
+			}
+
+			healthy := rollOut("healthy", nil)
+			cluster.requireServing(healthy)
+
+			rejected := rollOut("rejected", &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](50)})
+			cluster.requireServing(healthy)
+			var reached []string
+			for _, lws := range cluster.list() {
+				if lws.Labels[disaggregatedsetv1.RevisionLabelKey] == rejected {
+					reached = append(reached, lws.Labels[disaggregatedsetv1.RoleLabelKey]+"/"+lws.Labels[disaggregatedsetv1.SliceLabelKey])
+				}
+			}
+			require.ElementsMatch(t, []string{testRolePrefill + "/0", testRoleDecode + "/0"}, reached)
+
+			fixed := rollOut("fixed", nil)
+			cluster.requireServing(fixed)
+			require.Len(t, cluster.list(), 6, "old revisions must be removed")
+		})
+	}
+}
+
 // A drained LWS may still have Pods hidden behind its missing leader workload.
 func TestMissingLeaderWorkloadBlocksOnlyStartedLWS(t *testing.T) {
 	for name, tc := range map[string]struct {

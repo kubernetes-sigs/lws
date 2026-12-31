@@ -319,6 +319,10 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 	if err != nil {
 		return sliceRolling
 	}
+	// A target without a leader workload still holds its rollout slot.
+	if readiness.targetStarted(*workloads.new) != nil {
+		return sliceRolling
+	}
 	if executor.prefetchedReadiness == nil {
 		executor.prefetchedReadiness = make(cachedReadiness)
 	}
