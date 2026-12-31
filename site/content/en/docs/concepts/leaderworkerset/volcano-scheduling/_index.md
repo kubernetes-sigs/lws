@@ -74,8 +74,16 @@ are still allowed, including scaling. Invalid values stop PodGroup creation.
 For workloads with `spec.scheduling`, the LWS controller also reports
 `WorkloadSchedulingCreated=False` with reason `InvalidSchedulingConfiguration`.
 
+You can also set these annotations in `spec.roles[].metadata.annotations` of a
+DisaggregatedSet. Its webhook rejects invalid values on create and on updates
+that create new LeaderWorkerSets.
+
 ## Existing workloads
 
 Annotation updates do not change current PodGroups or restart their pods. LWS
 applies the new values only when it creates new PodGroups. To change the
 topology policy for the whole workload, create a new LWS.
+
+For a DisaggregatedSet, changing these annotations on a role starts a rollout:
+the controller creates new LeaderWorkerSets for every role and replaces the
+existing pods.

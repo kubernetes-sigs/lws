@@ -441,42 +441,43 @@ func (w *DisaggregatedSetWebhook) validateComputeDomainSupport(path *field.Path)
 }
 
 // validateRoleScheduling runs the LeaderWorkerSet create checks for
-// spec.scheduling on each role, because the controller copies the role into
-// new child LeaderWorkerSets. The revision is set-wide, so a template change in
-// any role, like a higher spec.slices, creates new children for every role.
-// Other updates are reconciled in place and are skipped, so, as for a
-// LeaderWorkerSet, they stay possible after the feature gate or the scheduler
-// provider is turned off.
+// spec.scheduling and the Volcano topology annotations on each role, because the
+// controller copies the role into new child LeaderWorkerSets. The revision is
+// set-wide, so a template change in any role, like a higher spec.slices, creates
+// new children for every role. Other updates are reconciled in place and are
+// skipped, so, as for a LeaderWorkerSet, they stay possible after the feature
+// gate or the scheduler provider is turned off.
 func (w *DisaggregatedSetWebhook) validateRoleScheduling(ctx context.Context, obj, oldObj *disaggv1.DisaggregatedSet) field.ErrorList {
 	hasScheduling := slices.ContainsFunc(obj.Spec.Roles, func(role disaggv1.DisaggregatedRoleSpec) bool {
 		return role.Spec.Scheduling != nil
 	})
-	if !hasScheduling {
+	// The Volcano topology annotations apply without spec.scheduling.
+	if !hasScheduling && w.SchedulerProvider != schedulerprovider.Volcano {
 		return nil
 	}
+	revision := disaggregatedsetutils.ComputeDisaggregatedSetRevision(obj)
 	if oldObj != nil &&
 		disaggregatedsetutils.GetSlices(obj) <= disaggregatedsetutils.GetSlices(oldObj) &&
-		disaggregatedsetutils.ComputeDisaggregatedSetRevision(obj) == disaggregatedsetutils.ComputeDisaggregatedSetRevision(oldObj) {
+		revision == disaggregatedsetutils.ComputeDisaggregatedSetRevision(oldObj) {
 		return nil
 	}
 	var allErrs field.ErrorList
 	for i := range obj.Spec.Roles {
 		role := &obj.Spec.Roles[i]
-		if role.Spec.Scheduling == nil {
-			continue
-		}
-		allErrs = append(allErrs, webhooks.ValidateSchedulingOnCreate(ctx, field.NewPath("spec", "roles").Index(i), w.SchedulerProvider, w.RESTMapper, schedulingChild(obj, role))...)
+		allErrs = append(allErrs, webhooks.ValidateSchedulingOnCreate(ctx, field.NewPath("spec", "roles").Index(i), w.SchedulerProvider, w.RESTMapper, schedulingChild(obj, role, revision))...)
 	}
 	return allErrs
 }
 
 // schedulingChild returns the parts of a child LeaderWorkerSet that the
-// scheduling checks read, as LeaderWorkerSetManager.Create builds it: the role
-// annotations, the DisaggregatedSet as controller owner, and the role spec with
-// no replicas.
-func schedulingChild(obj *disaggv1.DisaggregatedSet, role *disaggv1.DisaggregatedRoleSpec) *leaderworkerset.LeaderWorkerSet {
+// scheduling checks read, as LeaderWorkerSetManager.Create builds it for the
+// first slice: the name and namespace, the role annotations, the
+// DisaggregatedSet as controller owner, and the role spec with no replicas.
+func schedulingChild(obj *disaggv1.DisaggregatedSet, role *disaggv1.DisaggregatedRoleSpec, revision string) *leaderworkerset.LeaderWorkerSet {
 	child := &leaderworkerset.LeaderWorkerSet{
 		ObjectMeta: metav1.ObjectMeta{
+			Name:            disaggregatedsetutils.GenerateName(obj.Name, 0, revision, role.Name),
+			Namespace:       obj.Namespace,
 			Annotations:     role.Annotations,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(obj, disaggv1.GroupVersion.WithKind("DisaggregatedSet"))},
 		},
