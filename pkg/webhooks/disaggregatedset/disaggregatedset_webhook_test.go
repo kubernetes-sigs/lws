@@ -552,13 +552,13 @@ func TestRoleSchedulingChildAdmission(t *testing.T) {
 		_, err = hook.ValidateUpdate(t.Context(), invalid, sliced)
 		require.ErrorContains(t, err, "spec.roles[0].metadata.annotations: Invalid value")
 
-		pair := invalid.DeepCopy()
-		pair.Spec.Roles = append(pair.Spec.Roles, *old.Spec.Roles[0].DeepCopy())
-		pair.Spec.Roles[1].Name = "decode"
+		pair := old.DeepCopy()
+		pair.Spec.Roles[0].Name = "decode"
+		pair.Spec.Roles = append(pair.Spec.Roles, *invalid.Spec.Roles[0].DeepCopy())
 		sibling := pair.DeepCopy()
-		sibling.Spec.Roles[1].Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
+		sibling.Spec.Roles[0].Spec.LeaderWorkerTemplate.Size = ptr.To[int32](3)
 		_, err = hook.ValidateUpdate(t.Context(), pair, sibling)
-		require.ErrorContains(t, err, "spec.roles[0].metadata.annotations: Invalid value")
+		require.ErrorContains(t, err, "spec.roles[1].metadata.annotations: Invalid value")
 
 		fixed := invalid.DeepCopy()
 		fixed.Spec.Roles[0].Annotations[tierKey] = "1"
