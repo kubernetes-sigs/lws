@@ -22,11 +22,25 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
+
+// workloadOwner returns the owner references a workload controller sets on the
+// pods it creates.
+func workloadOwner(kind, name string) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       kind,
+		Name:       name,
+		UID:        "owner-uid",
+		Controller: ptr.To(true),
+	}}
+}
 
 // ordinalPod builds an ordinal-identity pod as the statefulset controller would
 // submit it, before admission fills in the derived labels.
@@ -37,10 +51,11 @@ func ordinalPod(name string, annotations, labels map[string]string) *corev1.Pod 
 	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        name,
-			Namespace:   "default",
-			Labels:      base,
-			Annotations: annotations,
+			Name:            name,
+			Namespace:       "default",
+			Labels:          base,
+			Annotations:     annotations,
+			OwnerReferences: workloadOwner("StatefulSet", "test-lws"),
 		},
 		Spec: corev1.PodSpec{
 			Subdomain:  "test-lws",
@@ -112,6 +127,46 @@ func TestPodWebhookDefaultSkipsNonLWSPods(t *testing.T) {
 
 	require.NoError(t, webhook.Default(context.Background(), pod))
 	assert.Equal(t, original, pod)
+}
+
+func TestPodWebhookDefaultSkipsPodsWithoutGroupWorkload(t *testing.T) {
+	// vCluster copies pods to the host cluster with the LeaderWorkerSet labels
+	// and annotations, but with a translated name and without the StatefulSet or
+	// ReplicaSet that created them.
+	const syncedName = "test-lws-0-x-default-x-vcluster"
+	size := map[string]string{leaderworkerset.SizeAnnotationKey: "2"}
+	leaderLabels := map[string]string{leaderworkerset.WorkerIndexLabelKey: "0"}
+
+	pods := map[string]func() *corev1.Pod{
+		"ordinal leader": func() *corev1.Pod { return ordinalPod(syncedName, size, leaderLabels) },
+		"worker":         func() *corev1.Pod { return ordinalPod(syncedName, size, nil) },
+		"hash leader":    func() *corev1.Pod { return hashLeaderPod("test-lws", nil) },
+	}
+	notController := workloadOwner("StatefulSet", "test-lws")
+	notController[0].Controller = nil
+	otherGroup := workloadOwner("StatefulSet", "test-lws")
+	otherGroup[0].APIVersion = "example.com/v1"
+	service := workloadOwner("Service", "vcluster")
+	service[0].APIVersion = "v1"
+	owners := map[string][]metav1.OwnerReference{
+		"no owner":                       nil,
+		"a Service owner":                service,
+		"a StatefulSet of another group": otherGroup,
+		"a non-controller StatefulSet":   notController,
+	}
+
+	for podName, makePod := range pods {
+		for ownerName, refs := range owners {
+			t.Run(podName+" with "+ownerName, func(t *testing.T) {
+				pod := makePod()
+				pod.OwnerReferences = refs
+				original := pod.DeepCopy()
+
+				require.NoError(t, (&PodWebhook{}).Default(context.Background(), pod))
+				assert.Equal(t, original, pod)
+			})
+		}
+	}
 }
 
 func TestPodWebhookDefaultLeaderAddress(t *testing.T) {

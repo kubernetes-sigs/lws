@@ -74,10 +74,11 @@ var _ = ginkgo.Describe("AutoComputeDomain controller lifecycle", func() {
 		}
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        podName,
-				Namespace:   sts.Namespace,
-				Labels:      labels,
-				Annotations: annotations,
+				Name:            podName,
+				Namespace:       sts.Namespace,
+				Labels:          labels,
+				Annotations:     annotations,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
 			},
 			Spec: *sts.Spec.Template.Spec.DeepCopy(),
 		}
@@ -255,13 +256,15 @@ var _ = ginkgo.Describe("AutoComputeDomain controller lifecycle", func() {
 		}, testing.Timeout, testing.Interval).Should(gomega.Succeed())
 
 		const holdFinalizer = "lws.test/pod-hold"
+		rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: lws.Name + "-rs", UID: "rs-uid"}}
 		leader := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: lws.Name + "-rs-",
-				Namespace:    ns.Name,
-				Labels:       maps.Clone(deploy.Spec.Template.Labels),
-				Annotations:  maps.Clone(deploy.Spec.Template.Annotations),
-				Finalizers:   []string{holdFinalizer},
+				GenerateName:    lws.Name + "-rs-",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))},
+				Namespace:       ns.Name,
+				Labels:          maps.Clone(deploy.Spec.Template.Labels),
+				Annotations:     maps.Clone(deploy.Spec.Template.Annotations),
+				Finalizers:      []string{holdFinalizer},
 			},
 			Spec: *deploy.Spec.Template.Spec.DeepCopy(),
 		}

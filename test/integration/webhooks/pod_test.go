@@ -23,6 +23,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,6 +37,17 @@ import (
 	testutils "sigs.k8s.io/lws/test/testutils"
 	"sigs.k8s.io/lws/test/wrappers"
 )
+
+// setWorkloadOwner makes a LeaderWorkerSet pod look like it was created by the
+// StatefulSet controller. The pod webhook ignores pods without such an owner.
+func setWorkloadOwner(pod *corev1.Pod) {
+	setName, found := pod.Labels[leaderworkerset.SetNameLabelKey]
+	if !found {
+		return
+	}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: setName, UID: "sts-uid"}}
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
+}
 
 var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", func() {
 	// Each test runs in a separate namespace.
@@ -61,6 +73,7 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 			// Create LeaderWorkerSet pods
 			ginkgo.By("creating lws pod")
 			expectedPod := tc.makePod(ns)
+			setWorkloadOwner(&expectedPod)
 			gomega.Expect(k8sClient.Create(ctx, &expectedPod)).To(gomega.Succeed())
 			var gotPod corev1.Pod
 			gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: expectedPod.Namespace, Name: expectedPod.Name}, &gotPod)).To(gomega.Succeed())
@@ -966,6 +979,26 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 		}),
 	)
 
+	ginkgo.It("admits a pod synced from a virtual cluster without changing it", func() {
+		labels := map[string]string{
+			leaderworkerset.SetNameLabelKey:     "test",
+			leaderworkerset.WorkerIndexLabelKey: "0",
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-0-x-default-x-vcluster",
+				Namespace:   ns.Name,
+				Labels:      labels,
+				Annotations: map[string]string{leaderworkerset.SizeAnnotationKey: "2"},
+			},
+			Spec: wrappers.MakeLeaderPodSpec(),
+		}
+		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
+		gomega.Expect(pod.Labels).To(gomega.Equal(labels))
+		gomega.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+		gomega.Expect(testutils.HasLWSEnvVarsPopulated(*pod)).To(gomega.BeFalse())
+	})
+
 	type testValidationCase struct {
 		makePod               func(ns *corev1.Namespace) corev1.Pod
 		podCreationShouldFail bool
@@ -978,6 +1011,7 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 			// create pod
 			ginkgo.By("creating Lws pod")
 			pod := tc.makePod(ns)
+			setWorkloadOwner(&pod)
 			// Verify lws created successfully.
 			ginkgo.By("checking that pod creation succeeds")
 			if tc.podCreationShouldFail {
@@ -1035,6 +1069,7 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 
 			ginkgo.DescribeTable("gang scheduling webhook tests", func(tc gangSchedulingTestcase) {
 				pod := tc.makePod(ns)
+				setWorkloadOwner(pod)
 				gomega.Expect(k8sClient.Create(ctx, pod)).Should(gomega.Succeed())
 				var fetchedPod corev1.Pod
 				gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, &fetchedPod)).Should(gomega.Succeed())
