@@ -83,3 +83,7 @@ that create new LeaderWorkerSets.
 Annotation updates do not change current PodGroups or restart their pods. LWS
 applies the new values only when it creates new PodGroups. To change the
 topology policy for the whole workload, create a new LWS.
+
+For a DisaggregatedSet, changing these annotations on a role starts a rollout:
+the controller creates new LeaderWorkerSets for every role and replaces the
+existing pods.
