@@ -140,6 +140,7 @@ var _ = ginkgo.Describe("AutoComputeDomain webhook admission and mutation", func
 				},
 			},
 		}
+		setWorkloadOwner(leaderPod)
 		gomega.Expect(k8sClient.Create(ctx, leaderPod)).To(gomega.Succeed())
 		cdName := leaderPod.Annotations[leaderworkersetv1.ComputeDomainNameAnnotationKey]
 		gomega.Expect(cdName).To(gomega.HavePrefix("valid-lws-abcde-rev1-0-"))

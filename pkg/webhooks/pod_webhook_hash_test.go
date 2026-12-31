@@ -43,7 +43,8 @@ func hashLeaderPod(lwsName string, extraAnnotations map[string]string) *corev1.P
 				leaderworkerset.SetNameLabelKey:     lwsName,
 				leaderworkerset.WorkerIndexLabelKey: "0",
 			},
-			Annotations: annotations,
+			Annotations:     annotations,
+			OwnerReferences: workloadOwner("ReplicaSet", lwsName),
 		},
 		Spec: corev1.PodSpec{
 			// The leader Deployment's pod template carries the shared headless
@@ -157,8 +158,9 @@ func TestHashWorkerSubGroupKeyFromGroupKey(t *testing.T) {
 	groupKey := genGroupUniqueKey("default", "some-random-input")
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "hash-sub-x2kkp-1",
-			Namespace: "default",
+			Name:            "hash-sub-x2kkp-1",
+			Namespace:       "default",
+			OwnerReferences: workloadOwner("StatefulSet", "hash-sub-x2kkp"),
 			Labels: map[string]string{
 				leaderworkerset.SetNameLabelKey:         "hash-sub",
 				leaderworkerset.GroupIndexLabelKey:      groupKey,
@@ -205,8 +207,9 @@ func TestGroupReplacementGateInjection(t *testing.T) {
 
 	ordinalLeader := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "ordinal-0",
-			Namespace: "default",
+			Name:            "ordinal-0",
+			Namespace:       "default",
+			OwnerReferences: workloadOwner("StatefulSet", "ordinal"),
 			Labels: map[string]string{
 				leaderworkerset.SetNameLabelKey:     "ordinal",
 				leaderworkerset.WorkerIndexLabelKey: "0",

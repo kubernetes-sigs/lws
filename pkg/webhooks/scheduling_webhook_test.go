@@ -236,8 +236,9 @@ func TestValidateSchedulingUpdate(t *testing.T) {
 		pw := NewPodWebhook(nil)
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-lws-0",
-				Namespace: "default",
+				Name:            "test-lws-0",
+				Namespace:       "default",
+				OwnerReferences: workloadOwner("StatefulSet", "test-lws"),
 				Labels: map[string]string{
 					leaderworkerset.SetNameLabelKey:     "test-lws",
 					leaderworkerset.WorkerIndexLabelKey: "0",

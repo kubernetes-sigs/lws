@@ -196,8 +196,9 @@ func TestPodWebhookComputeDomainInjection(t *testing.T) {
 	makeLeader := func(hashMode bool) *corev1.Pod {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "model-0",
-				Namespace: "default",
+				Name:            "model-0",
+				Namespace:       "default",
+				OwnerReferences: workloadOwner("StatefulSet", "model"),
 				Labels: map[string]string{
 					v1.SetNameLabelKey:     "model",
 					v1.WorkerIndexLabelKey: "0",
@@ -226,6 +227,7 @@ func TestPodWebhookComputeDomainInjection(t *testing.T) {
 		if hashMode {
 			pod.Name = ""
 			pod.GenerateName = "model-abc-"
+			pod.OwnerReferences = workloadOwner("ReplicaSet", "model-abc")
 			pod.Annotations[v1.GroupIdentityAnnotationKey] = string(v1.GroupIdentityHash)
 		}
 		return pod
@@ -284,8 +286,9 @@ func TestPodWebhookComputeDomainInjection(t *testing.T) {
 		// Worker pod joins leader's ComputeDomain.
 		worker := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "model-0-1",
-				Namespace: "default",
+				Name:            "model-0-1",
+				Namespace:       "default",
+				OwnerReferences: workloadOwner("StatefulSet", "model-0"),
 				Labels: map[string]string{
 					v1.SetNameLabelKey:         "model",
 					v1.GroupIndexLabelKey:      "0",

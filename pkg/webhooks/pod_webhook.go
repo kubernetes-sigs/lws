@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"strconv"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -90,6 +92,13 @@ func (p *PodWebhook) Default(ctx context.Context, pod *corev1.Pod) error {
 	// if pod is not part of leaderworkerset, skip
 	_, found := pod.Labels[leaderworkerset.SetNameLabelKey]
 	if !found {
+		return nil
+	}
+	// The labels alone do not prove that this cluster's LeaderWorkerSet created
+	// the pod: tools such as vCluster copy pods, labels included, to a host
+	// cluster under another name and owner.
+	if !controlledByGroupWorkload(pod) {
+		log.V(2).Info("Skipping pod that is not controlled by a StatefulSet or ReplicaSet")
 		return nil
 	}
 	size, exist := pod.Annotations[leaderworkerset.SizeAnnotationKey]
@@ -245,6 +254,21 @@ func (p *PodWebhook) Default(ctx context.Context, pod *corev1.Pod) error {
 	podutils.AddDisaggregatedSetVariables(pod)
 
 	return nil
+}
+
+// controlledByGroupWorkload reports whether the pod's controller is of a kind
+// that creates LeaderWorkerSet pods: a StatefulSet for workers and ordinal
+// leaders, or the ReplicaSet of the leader Deployment for hash leaders.
+func controlledByGroupWorkload(pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil || gv.Group != appsv1.GroupName {
+		return false
+	}
+	return owner.Kind == "StatefulSet" || owner.Kind == "ReplicaSet"
 }
 
 func genGroupUniqueKey(ns string, podName string) string {
