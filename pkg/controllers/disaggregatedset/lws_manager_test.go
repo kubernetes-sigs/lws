@@ -3375,8 +3375,10 @@ func (tc *rejectingTestCluster) reconcile() {
 		replicas := getLWSReplicas(&lws)
 		if strings.HasPrefix(lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image, "rejected") {
 			require.Zero(tc.t, replicas, "a rejected revision must not be scaled")
-			lws.Status.ObservedGeneration = lws.Generation
-			require.NoError(tc.t, tc.c.Status().Update(ctx, &lws))
+			if lws.Status.ObservedGeneration != lws.Generation {
+				lws.Status.ObservedGeneration = lws.Generation
+				require.NoError(tc.t, tc.c.Status().Update(ctx, &lws))
+			}
 			continue
 		}
 		snapshot, err := replicagroups.Observe(ctx, tc.c, &lws)
@@ -3396,6 +3398,29 @@ func (tc *rejectingTestCluster) reconcile() {
 			require.NoError(tc.t, tc.c.Create(ctx, object))
 		}
 	}
+}
+
+// settle reconciles until three rounds in a row write nothing.
+func (tc *rejectingTestCluster) settle() {
+	tc.t.Helper()
+	previous, unchanged := "", 0
+	for range 60 {
+		tc.reconcile()
+		ds := &disaggregatedsetv1.DisaggregatedSet{}
+		require.NoError(tc.t, tc.c.Get(tc.t.Context(), client.ObjectKeyFromObject(tc.ds), ds))
+		current := ds.ResourceVersion
+		for _, lws := range tc.list() {
+			current += " " + lws.Name + "/" + lws.ResourceVersion
+		}
+		if current != previous {
+			previous, unchanged = current, 0
+			continue
+		}
+		if unchanged++; unchanged == 3 {
+			return
+		}
+	}
+	require.Fail(tc.t, "the rollout did not settle")
 }
 
 // requireServing checks that revision alone runs both roles in every slice.
@@ -3480,9 +3505,7 @@ func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
 								ds.Spec.Roles[1].SubRoles[1].Replicas = &replicas
 							}
 						})
-						for range 40 {
-							cluster.reconcile()
-						}
+						cluster.settle()
 						if !strings.HasPrefix(image, "rejected") {
 							serving = revision
 						}
@@ -3518,9 +3541,7 @@ func TestRejectedCanaryHoldsRolloutSlot(t *testing.T) {
 				revision := cluster.update(image, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 					ds.Spec.RolloutStrategy.Canary = canary
 				})
-				for range 60 {
-					cluster.reconcile()
-				}
+				cluster.settle()
 				return revision
 			}
 
