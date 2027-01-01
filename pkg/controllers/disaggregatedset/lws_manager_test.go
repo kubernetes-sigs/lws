@@ -3429,7 +3429,7 @@ func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
 		name   string
 		images []string // Rolled out in order.
 		slices int32    // Above one, roll them out one at a time.
-		canary bool     // Roll out the rejected templates as a canary.
+		canary bool     // Roll out the rejected templates as a canary; with slices, the fix too.
 	}{
 		{name: "accepted then changed", images: []string{"healthy", "changed", "fixed"}},
 		{name: "rejected then fixed", images: []string{"healthy", "rejected", "fixed"}},
@@ -3438,6 +3438,7 @@ func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
 		{name: "rejected on creation then fixed", images: []string{"rejected", "fixed"}},
 		{name: "rejected on creation twice then fixed", images: []string{"rejected", "rejected-again", "fixed"}},
 		{name: "rejected on creation then fixed with waiting slices", images: []string{"rejected", "fixed"}, slices: 2},
+		{name: "rejected on creation then fixed as a canary with waiting slices", images: []string{"rejected", "fixed"}, slices: 2, canary: true},
 		{name: "rejected canary then fixed", images: []string{"healthy", "rejected", "fixed"}, canary: true},
 		{name: "rejected canary then rolled back", images: []string{"healthy", "rejected", "healthy"}, canary: true},
 	} {
@@ -3452,6 +3453,7 @@ func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
 						}
 					}
 					ds := newTestDisaggregatedSet(prefill, decode)
+					ds.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{}
 					if tc.slices > 1 {
 						ds.Spec.Slices = ptr.To(tc.slices)
 						setMaxConcurrentSlices(ds, ptr.To(intstr.FromInt32(1)))
@@ -3464,10 +3466,10 @@ func TestRejectedTemplateDoesNotBlockNextRevision(t *testing.T) {
 						revision := cluster.update(image, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 							if tc.canary {
 								var canary *disaggregatedsetv1.DisaggregatedSetCanary
-								if strings.HasPrefix(image, "rejected") {
+								if strings.HasPrefix(image, "rejected") || tc.slices > 1 {
 									canary = &disaggregatedsetv1.DisaggregatedSetCanary{Percent: ptr.To[int32](50)}
 								}
-								ds.Spec.RolloutStrategy = &disaggregatedsetv1.DisaggregatedSetRolloutStrategy{Canary: canary}
+								ds.Spec.RolloutStrategy.Canary = canary
 							}
 							if tc.slices > 1 && partitioned {
 								// Waiting slices see higher demand together with the fix.

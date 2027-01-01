@@ -719,17 +719,6 @@ func (manager *LeaderWorkerSetManager) scaleWaitingUnpartitioned(ctx context.Con
 		leaderWorkerSet.Annotations[subRoleReplicasAnnotation] != "" {
 		return errReplicaGroupsPending
 	}
-	if manager.pending != nil && isUnscaledCreation(leaderWorkerSet) {
-		// The first growth retires the bootstrap marker. Without it, a rejected
-		// template could no longer be told apart from Pods still to be drained.
-		snapshot, err := replicagroups.Observe(ctx, manager.reader, leaderWorkerSet)
-		if err != nil {
-			return err
-		}
-		if neverStarted(snapshot) {
-			return errReplicaGroupsPending
-		}
-	}
 
 	before := leaderWorkerSet.DeepCopy()
 	leaderWorkerSet.Spec.Replicas = ptr.To(int32(replicas))
