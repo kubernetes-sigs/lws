@@ -481,7 +481,11 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 		if newRevision != nil {
 			target = *newRevision
 		}
-		if _, err := r.LWSManager.observeRolloutReadiness(ctx, oldRevisions, target, executor.prefetchedReadiness); err != nil {
+		readiness, err := r.LWSManager.observeRolloutReadiness(ctx, oldRevisions, target, executor.prefetchedReadiness)
+		if err == nil {
+			err = readiness.targetStarted(target)
+		}
+		if err != nil {
 			if errors.Is(err, errReplicaGroupsPending) {
 				// Hash replacement groups may need routing labels to start.
 				// Finish that work while waiting; syncSubRoles still prevents

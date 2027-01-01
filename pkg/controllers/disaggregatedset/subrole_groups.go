@@ -19,6 +19,7 @@ package disaggregatedset
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -379,7 +380,11 @@ func (m *LeaderWorkerSetManager) syncSubRoles(ctx context.Context, ds *disaggv1.
 	if err := m.saveSubRoles(ctx, state); err != nil {
 		return state, err // Observe metadata publication before assignment or planning.
 	}
-	if err := m.syncSubRoleAssignments(ctx, state); err != nil || update.target == nil {
+	err = m.syncSubRoleAssignments(ctx, state)
+	if update.target == nil && errors.Is(err, errReplicaGroupsPending) && neverStarted(state.snapshot) {
+		return state, nil // Nothing to assign; only scaling needs the leader workload.
+	}
+	if err != nil || update.target == nil {
 		return state, err
 	}
 	target, decreasing := maps.Clone(update.target), false

@@ -31,6 +31,7 @@ import (
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/replicagroups"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 )
 
@@ -319,6 +320,10 @@ func (r *DisaggregatedSetReconciler) classifyCanarySlice(
 	if err != nil {
 		return sliceRolling
 	}
+	// A target without a leader workload still holds its rollout slot.
+	if readiness.targetStarted(*workloads.new) != nil {
+		return sliceRolling
+	}
 	if executor.prefetchedReadiness == nil {
 		executor.prefetchedReadiness = make(cachedReadiness)
 	}
@@ -574,6 +579,20 @@ func (r *DisaggregatedSetReconciler) reconcileWaitingSlice(
 	activeOld, ok = singleActiveWaitingRevision(oldRevisions, newRevision)
 	if !ok {
 		return ctrl.Result{}, nil
+	}
+	// Leave the whole revision alone while one role never started. Growth would clear
+	// that role's unscaled receipt or make the revision the baseline of a canary.
+	for _, lws := range activeOld.Roles {
+		if !isUnscaledCreation(lws) {
+			continue
+		}
+		snapshot, err := replicagroups.Observe(ctx, r.LWSManager.reader, lws)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if neverStarted(snapshot) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 	}
 
 	result := ctrl.Result{}
